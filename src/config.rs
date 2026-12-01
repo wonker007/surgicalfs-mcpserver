@@ -127,6 +127,14 @@ pub struct ServerConfig {
     /// of 0 therefore rejects every tool call.
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
+    /// OAuth 2.1 authorization-server surface on the data plane (`src/oauth.rs`).
+    /// "off" (default) = no OAuth routes (discovery probes 404). "auto_approve" =
+    /// serve discovery metadata + dynamic client registration + `/authorize` +
+    /// `/token`, approving every authorization WITHOUT a login — exists only to
+    /// satisfy the Claude.ai connector validator, which insists on OAuth even for
+    /// open servers. It adds no protection: the edge IP allowlist stays the boundary.
+    #[serde(default = "default_oauth_mode")]
+    pub oauth_mode: String,
 }
 
 /// Structured-logging settings (DOC-002 §6.2). Added in Stage 2 (ACT-DRAFT-C).
@@ -341,6 +349,13 @@ fn default_max_concurrent_requests() -> usize {
     10
 }
 
+fn default_oauth_mode() -> String {
+    "off".to_string()
+}
+
+/// Accepted `[server] oauth_mode` values.
+pub const OAUTH_MODES: &[&str] = &["off", "auto_approve"];
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -350,6 +365,7 @@ impl Default for ServerConfig {
             auth_token: String::new(),
             request_timeout_secs: default_request_timeout_secs(),
             max_concurrent_requests: default_max_concurrent_requests(),
+            oauth_mode: default_oauth_mode(),
         }
     }
 }
@@ -395,6 +411,13 @@ impl Config {
             toml::from_str(&content).with_context(|| "Failed to parse config TOML")?;
         if config.security.allowed_directories.is_empty() {
             anyhow::bail!("Config must specify at least one allowed_directory");
+        }
+        if !OAUTH_MODES.contains(&config.server.oauth_mode.as_str()) {
+            anyhow::bail!(
+                "Unknown server.oauth_mode '{}'. Valid values: {:?}",
+                config.server.oauth_mode,
+                OAUTH_MODES
+            );
         }
         // Validate tool category names if specified
         if let Some(ref categories) = config.tools.enable {

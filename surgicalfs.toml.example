@@ -53,6 +53,23 @@
 #
 # auth_token = ""
 
+# OAuth 2.1 surface for the Claude.ai web connector (default: "off").
+# Claude.ai's custom-connector validator runs OAuth discovery + dynamic client
+# registration even against servers that need no auth, and fails with
+# "Couldn't register with <server>'s sign-in service" when none is offered.
+# - "off": no OAuth routes (discovery probes return 404).
+# - "auto_approve": serves /.well-known/oauth-protected-resource[/mcp],
+#   /.well-known/oauth-authorization-server, /register, /authorize, /token.
+#   Every authorization is granted WITHOUT a login, and /mcp does not check
+#   the issued tokens — this is NOT authentication. Keep your edge protection
+#   (e.g. a Cloudflare WAF IP allowlist for Anthropic's outbound ranges). Note
+#   /authorize is opened in the user's BROWSER, so an IP-allowlist rule must
+#   exempt exactly that path, e.g.:
+#     (not ip.src in {<anthropic ranges>}) and (http.request.uri.path ne "/authorize")
+#   Redirect URIs are restricted to Claude's callbacks and loopback addresses.
+#   Leave auth_token empty with auto_approve (OAuth clients can't send it).
+# oauth_mode = "off"
+
 # Per-request timeout in seconds (default: 120).
 # Aborts hung tool calls with a JSON-RPC error instead of blocking forever.
 # request_timeout_secs = 120

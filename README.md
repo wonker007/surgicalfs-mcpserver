@@ -287,6 +287,19 @@ When set, requests must include `Authorization: Bearer <token>`. When empty (def
 
 **Client compatibility:** Bearer auth works with Claude Desktop (via `headers` in JSON config), Claude Code (`authorization_token`), and API consumers. Claude.ai's web connector does not support custom headers; use network-level auth (IP allowlists, Cloudflare Access) for that client.
 
+#### Claude.ai web connector and OAuth (`oauth_mode`)
+
+Claude.ai's custom-connector setup runs OAuth discovery and dynamic client registration even against servers that require no authentication, and fails with *"Couldn't register with … sign-in service"* when none is offered. Set `oauth_mode = "auto_approve"` to serve a minimal OAuth 2.1 surface (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/token`; PKCE S256 required; redirect URIs limited to Claude's callbacks and loopback):
+
+```toml
+[server]
+oauth_mode = "auto_approve"   # default: "off"
+```
+
+> **This is not authentication.** Every authorization is approved without a login and `/mcp` does not validate the issued tokens. Keep network-level protection in place. `/authorize` is opened in the user's browser, so an IP-allowlist rule must exempt exactly that path — e.g. Cloudflare: `(not ip.src in {<provider ranges>}) and (http.request.uri.path ne "/authorize")`.
+
+Every HTTP request on the data plane is also recorded in the structured log (`target: "access"`: method, path, status, client IP, user-agent, MCP protocol version — never bodies, query strings, or token values), which makes connector failures diagnosable by path.
+
 See `surgicalfs.toml.example` for the full `[server]` configuration reference, including `request_timeout_secs` and `max_concurrent_requests`.
 
 ### Control plane
@@ -588,7 +601,7 @@ This ensures that even if a tool produces a large result, the context window imp
 ```bash
 cargo build              # Debug build
 cargo build --release    # Optimized, stripped, LTO-enabled release build
-cargo test               # Run all tests (~375 tests)
+cargo test               # Run all tests (~408 tests)
 cargo clippy             # Lint (zero warnings policy)
 cargo fmt                # Format
 cargo audit              # Dependency vulnerability scan (zero advisories)

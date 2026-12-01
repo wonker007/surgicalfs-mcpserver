@@ -13,6 +13,7 @@ mod errors;
 mod handler;
 mod lifecycle;
 mod metrics;
+mod oauth;
 mod pathguard;
 mod redact;
 mod response_budget;
@@ -433,6 +434,19 @@ async fn run_http(
     } else {
         tracing::info!("MCP auth: bearer (from {auth_src})");
     }
+    let oauth_enabled = cfg.server.oauth_mode == "auto_approve";
+    if oauth_enabled {
+        tracing::warn!(
+            "OAuth: AUTO-APPROVE surface enabled (/.well-known/*, /register, /authorize, /token) \
+             - every authorization is granted without login; NOT an auth boundary."
+        );
+        if !auth_token.is_empty() {
+            tracing::warn!(
+                "OAuth auto-approve + static bearer token: OAuth-issued tokens will NOT pass the \
+                 static /mcp bearer check, so OAuth clients (Claude.ai) will be rejected."
+            );
+        }
+    }
 
     // Mint an inert `Peer<RoleServer>` once. No tool method reads it, but rmcp's
     // `call_tool`/`list_tools` require a `RequestContext` that carries one
@@ -478,6 +492,16 @@ async fn run_http(
         .layer(DefaultBodyLimit::max(1_048_576))
         .route("/health", get(health_handler))
         .with_state(app_state);
+    // OAuth surface (opt-in, `[server] oauth_mode`): discovery + DCR + authorize
+    // + token for the Claude.ai connector validator. Off → those paths 404.
+    let mcp_app = if oauth_enabled {
+        mcp_app.merge(oauth::router())
+    } else {
+        mcp_app
+    };
+    // Access log wraps everything incl. unmatched paths (404s such as OAuth
+    // discovery probes) — `Router::layer` also applies to the fallback.
+    let mcp_app = mcp_app.layer(axum::middleware::from_fn(handler::access_log));
 
     // Control-plane router (Stage 3): localhost-only operator surface on a
     // separate listener (DEC-DRAFT-A). Never routed through the Cloudflare Tunnel.
@@ -488,7 +512,12 @@ async fn run_http(
         .await
         .map_err(|e| anyhow::anyhow!("failed to bind MCP listener on {bind}: {e}"))?;
     tracing::info!(
-        "MCP data plane ready (stateless JSON-RPC) on http://{bind} (routes: /mcp, /health)"
+        "MCP data plane ready (stateless JSON-RPC) on http://{bind} (routes: /mcp, /health{})",
+        if oauth_enabled {
+            ", OAuth auto-approve"
+        } else {
+            ""
+        }
     );
     let ctl_listener = tokio::net::TcpListener::bind(&control_bind)
         .await

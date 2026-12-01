@@ -39,6 +39,57 @@ pub struct AppState {
     pub auth_token: String,
 }
 
+/// Data-plane access log (middleware on the `/mcp` + `/health` router). One
+/// `target: "access"` line per HTTP request with ONLY request metadata: method,
+/// path, status, latency, client IP (`CF-Connecting-IP`, set by the tunnel),
+/// user-agent, `Accept`, `MCP-Protocol-Version`, and whether an `Authorization`
+/// header was present (never its value). No bodies, query strings, or arguments.
+/// Exists so connector failures (e.g. OAuth discovery probes 404ing) are visible
+/// by path instead of only as cloudflared status-code counts.
+pub async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    // Extract owned copies in a block so no borrow of `req` (whose body is
+    // `!Sync`) lives across the `.await` — the future must stay `Send`.
+    let (client_ip, user_agent, accept, protocol_version, has_auth) = {
+        let headers = req.headers();
+        let hdr = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        };
+        (
+            hdr("cf-connecting-ip"),
+            hdr("user-agent"),
+            hdr("accept"),
+            hdr("mcp-protocol-version"),
+            headers.contains_key(header::AUTHORIZATION),
+        )
+    };
+
+    let resp = next.run(req).await;
+
+    tracing::info!(
+        target: "access",
+        %method,
+        path = path.as_str(),
+        status = resp.status().as_u16(),
+        ms = start.elapsed().as_millis() as u64,
+        client_ip = client_ip.as_str(),
+        user_agent = user_agent.as_str(),
+        accept = accept.as_str(),
+        mcp_protocol_version = protocol_version.as_str(),
+        has_auth,
+        "http request"
+    );
+    resp
+}
+
 /// Bearer check. Empty configured token = auth disabled (pass-through),
 /// matching DEC-DRAFT-F and the Stage 1 middleware semantics.
 fn bearer_ok(configured_token: &str, auth_header: Option<&str>) -> bool {
@@ -84,6 +135,26 @@ pub async fn mcp_handler(
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+
+    // JSON-RPC method + (initialize only) the client's protocol version and name.
+    // Never logs params beyond these — tool arguments stay out of the log. Values
+    // are client-controlled: bounded to 100 chars and logged as `&str` fields
+    // (Debug-escaped by tracing, so no CR/LF/ESC injection).
+    let clip = |s: &str| s.chars().take(100).collect::<String>();
+    let rpc_method = clip(method);
+    if method == "initialize" {
+        let field = |ptr: &str| clip(params.pointer(ptr).and_then(|v| v.as_str()).unwrap_or("-"));
+        tracing::info!(
+            target: "access",
+            rpc_method = rpc_method.as_str(),
+            protocol_version = field("/protocolVersion").as_str(),
+            client_name = field("/clientInfo/name").as_str(),
+            client_version = field("/clientInfo/version").as_str(),
+            "rpc"
+        );
+    } else {
+        tracing::info!(target: "access", rpc_method = rpc_method.as_str(), "rpc");
+    }
 
     match method {
         "initialize" => handle_initialize(&state, id, &params),
