@@ -160,6 +160,7 @@ fn make_config(allowed: &Path) -> Config {
             allowed_directories: vec![allowed.to_string_lossy().to_string()],
             follow_symlinks: false,
             max_file_size: 5_242_880,
+            max_pdf_file_size: None,
             read_only: false,
         },
         search: SearchConfig::default(),

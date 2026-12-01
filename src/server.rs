@@ -1278,8 +1278,24 @@ impl ServerHandler for SurgicalFsServer {
         // prevent any request-timeout layer from firing). `block_in_place` keeps
         // `&self` valid (no `'static` requirement) and requires the multi-thread
         // runtime that both transports use (`#[tokio::main]`).
+        //
+        // A panicking tool body is caught and returned as a JSON-RPC error. Left
+        // uncaught it unwinds through the HTTP handler, hyper drops the connection,
+        // and the tunnel reports "Bad Gateway" with nothing in the metrics or logs
+        // (seen with pdf_extract on malformed PDFs).
         let result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.tool_router.call(tcc))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::runtime::Handle::current().block_on(self.tool_router.call(tcc))
+            }))
+            .unwrap_or_else(|payload| {
+                let msg = crate::tools::document::panic_message(&*payload);
+                tracing::error!("Tool '{tool_name}' panicked: {msg}");
+                Err(rmcp::ErrorData::new(
+                    rmcp::model::ErrorCode::INTERNAL_ERROR,
+                    format!("Tool '{tool_name}' failed with an internal error: {msg}"),
+                    None,
+                ))
+            })
         });
 
         // Metrics are always recorded. NOTE: `success` reflects the protocol-level

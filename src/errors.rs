@@ -98,7 +98,7 @@ impl SurgicalError {
         )
     }
 
-    pub fn file_too_large(path: &str, size: u64, max: u64) -> Self {
+    pub fn file_too_large(path: &str, size: u64, max: u64, config_key: &str) -> Self {
         let size_mb = size as f64 / 1_048_576.0;
         let max_mb = max as f64 / 1_048_576.0;
         Self::new(
@@ -107,7 +107,10 @@ impl SurgicalError {
                 "File '{}' is {:.1}MB, exceeding the {:.1}MB limit.",
                 path, size_mb, max_mb
             ),
-            "Use file_read_lines for partial access, or increase max_file_size in config.",
+            format!(
+                "Use file_read_lines for partial access, or increase {} in config.",
+                config_key
+            ),
         )
     }
 

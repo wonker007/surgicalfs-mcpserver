@@ -143,6 +143,30 @@
       <div style="font-size:12px;color:var(--text-dim)">After changing the token, restart the server for it to take effect, then update your MCP client's Authorization header to match.</div>
     </div>
   </div>
+  <!-- File size limits (applied live via /admin/limits — no restart) -->
+  <div class="section" id="limitsPanel">
+    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>File Size Limits</span>
+      <span id="limitsStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">—</span>
+    </div>
+    <div class="auth-box">
+      <div class="limits-grid">
+        <label for="limMax">All files <span class="lim-key">max_file_size</span></label>
+        <span><input id="limMax" class="mini-select lim-input" type="number" min="1" max="1024" step="any" oninput="limitsMaxChanged()"> MB</span>
+        <label for="limPdf">PDF tools <span class="lim-key">max_pdf_file_size</span></label>
+        <span>
+          <input id="limPdf" class="mini-select lim-input" type="number" min="1" max="1024" step="any"> MB
+          <label class="lim-inherit"><input type="checkbox" id="limPdfInherit" onchange="limitsInheritChanged()"> same as all files</label>
+        </span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+        <button class="srv-btn" onclick="limitsApply()">Apply</button>
+        <button class="srv-btn" onclick="limitsReset()">Reset to Config</button>
+      </div>
+      <div id="limitsResult"></div>
+      <div style="font-size:12px;color:var(--text-dim)">Changes take effect on the next tool call — no restart — and persist across restarts (<code>surgicalfs-limits.json</code>). Config defaults: <span id="limitsDefaults">—</span></div>
+    </div>
+  </div>
   <!-- Tool inventory -->
   <div class="section">
     <div class="section-title">Tool inventory <span id="toolSummary" style="color:var(--text-muted);font-weight:400;font-size:13px"></span></div>

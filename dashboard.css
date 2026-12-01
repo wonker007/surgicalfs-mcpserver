@@ -268,3 +268,13 @@ body { font-family: var(--font-sans); background: var(--bg); color: var(--text);
   padding: 8px 12px; margin: 8px 0; display: flex; align-items: center; gap: 8px;
 }
 .token-box .tok { flex: 1; color: var(--accent); }
+
+/* File size limits panel */
+.limits-grid {
+  display: grid; grid-template-columns: max-content 1fr; gap: 8px 14px;
+  align-items: center; font-size: 13px;
+}
+.lim-key { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); margin-left: 4px; }
+.lim-input { width: 90px; cursor: text; color: var(--text); }
+.lim-input:disabled { opacity: 0.5; cursor: not-allowed; }
+.lim-inherit { margin-left: 12px; font-size: 12px; color: var(--text-muted); cursor: pointer; }

@@ -79,6 +79,15 @@ follow_symlinks = false
 # partial-read tools like file_read_lines or json_query.
 max_file_size = 5_242_880
 
+# Maximum file size in bytes for the PDF tools (pdf_info, pdf_extract).
+# PDFs are often larger than text files; when unset, max_file_size applies.
+# max_pdf_file_size = 41_943_040
+
+# In HTTP mode both limits can also be changed live from the dashboard's
+# "File Size Limits" panel (no restart). Those changes are saved to a
+# surgicalfs-limits.json sidecar next to this file, which overrides these values
+# at boot; "Reset to Config" deletes it.
+
 # Read-only mode: disable all write/mutation tools (default: false)
 # Can also be set via CLI: surgicalfs-mcp --read-only
 # read_only = false

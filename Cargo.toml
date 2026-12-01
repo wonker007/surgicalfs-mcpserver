@@ -36,7 +36,7 @@ walkdir = "2"
 ignore = "0.4"
 dunce = "1"
 csv = "1"
-pdf-extract = "0.7"
+pdf-extract = "0.12"
 dotext = "0.1"
 calamine = { version = "0.26", features = ["chrono"] }
 clap = { version = "4", features = ["derive"] }

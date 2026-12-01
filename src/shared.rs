@@ -14,6 +14,7 @@ use crate::analytics::AnalyticsStore;
 use crate::config::Config;
 use crate::lifecycle::ActivityTracker;
 use crate::metrics::MetricsRegistry;
+use crate::pathguard::SizeLimits;
 use crate::search_backend::SearchBackend;
 
 /// Why the HTTP server is shutting down. Carried by the `run_http` watch channel
@@ -92,6 +93,19 @@ pub struct SharedState {
     /// presentation-vs-content split, and the daily JSONL audit log. Recorded into
     /// only from the HTTP handler (`handler.rs`); inert under stdio.
     pub analytics: AnalyticsStore,
+
+    /// Live file-size limits. `run_http` hands this `Arc` to the `PathGuard`
+    /// (`with_size_limits`), so `POST /admin/limits` changes take effect on the
+    /// next tool call. Seeded from the TOML, then overlaid by the limits sidecar.
+    pub size_limits: Arc<SizeLimits>,
+
+    /// `surgicalfs-limits.json` path, derived like `state_file_path`; `None` when
+    /// the config source is unknown (limit changes are then live-only).
+    pub limits_file_path: Option<PathBuf>,
+
+    /// Serializes `POST /admin/limits` across the sidecar write AND the live store,
+    /// so concurrent changes can't leave the file and the atomics disagreeing.
+    pub limits_lock: Mutex<()>,
 }
 
 impl SharedState {
@@ -164,6 +178,31 @@ impl SharedState {
                 .count()
         );
 
+        // File-size limits: TOML values, overlaid by the limits sidecar if present
+        // and valid (a corrupt / out-of-range sidecar is logged and ignored).
+        let size_limits = Arc::new(SizeLimits::new(
+            config.security.max_file_size,
+            config.security.max_pdf_file_size,
+        ));
+        let limits_file_path = source_path
+            .as_ref()
+            .map(|p| crate::state::limits_sidecar_path(Some(p.as_path())));
+        if let Some(ref lfp) = limits_file_path {
+            match crate::state::read_limits_sidecar(lfp) {
+                Ok(Some(sc)) => {
+                    size_limits.set(sc.max_file_size, sc.max_pdf_file_size);
+                    tracing::info!(
+                        "Loaded size limits from {} (max_file_size={}, max_pdf_file_size={:?})",
+                        lfp.display(),
+                        sc.max_file_size,
+                        sc.max_pdf_file_size
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("Ignoring limits sidecar: {e}"),
+            }
+        }
+
         // 256 buffered events; with no subscribers, sends are dropped (intended).
         let (event_tx, _) = broadcast::channel(256);
 
@@ -181,6 +220,9 @@ impl SharedState {
             tool_descriptions: RwLock::new(HashMap::new()),
             shutdown_tx,
             analytics: AnalyticsStore::new(&config.analytics, &config.security.allowed_directories),
+            size_limits,
+            limits_file_path,
+            limits_lock: Mutex::new(()),
         }
     }
 }
@@ -211,6 +253,10 @@ pub struct ConfigSnapshot {
     /// Process start instant — set when `SharedState` is built. `/health` reports
     /// `uptime_secs` as its elapsed time.
     pub start_time: Instant,
+    /// TOML `[security]` size limits (the boot defaults that `POST /admin/limits`
+    /// `reset` restores). The LIVE values are in `SharedState::size_limits`.
+    pub max_file_size: u64,
+    pub max_pdf_file_size: Option<u64>,
 }
 
 impl ConfigSnapshot {
@@ -228,6 +274,8 @@ impl ConfigSnapshot {
             version: env!("CARGO_PKG_VERSION"),
             max_concurrent_requests: config.server.max_concurrent_requests,
             start_time: Instant::now(),
+            max_file_size: config.security.max_file_size,
+            max_pdf_file_size: config.security.max_pdf_file_size,
         }
     }
 }
@@ -432,6 +480,52 @@ mod tests {
             "read-only must strip write tools"
         );
         assert!(enabled.contains("file_info"), "read tool should survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limits_sidecar_overlays_toml_and_bad_sidecar_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-limits-overlay-{}-{}",
+            std::process::id(),
+            crate::state::generate_ctl_token().get(..8).unwrap_or("x")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cfg, source) = cfg_with_source(&dir);
+
+        // No sidecar → TOML values.
+        let shared = SharedState::new(&cfg, Some(source.clone()), None);
+        assert_eq!(
+            shared.size_limits.max_file_size(),
+            cfg.security.max_file_size
+        );
+        assert_eq!(shared.size_limits.pdf_override(), None);
+
+        // Valid sidecar → overlaid; the snapshot keeps the TOML defaults.
+        let sidecar = dir.join("surgicalfs-limits.json");
+        crate::state::write_limits_sidecar(
+            &sidecar,
+            &crate::state::LimitsSidecar {
+                max_file_size: 20 << 20,
+                max_pdf_file_size: Some(40 << 20),
+            },
+        )
+        .unwrap();
+        let shared = SharedState::new(&cfg, Some(source.clone()), None);
+        assert_eq!(shared.size_limits.max_file_size(), 20 << 20);
+        assert_eq!(shared.size_limits.pdf_override(), Some(40 << 20));
+        assert_eq!(
+            shared.config_snapshot.max_file_size,
+            cfg.security.max_file_size
+        );
+
+        // Out-of-range sidecar → ignored, TOML values stand.
+        std::fs::write(&sidecar, r#"{"max_file_size": 1}"#).unwrap();
+        let shared = SharedState::new(&cfg, Some(source), None);
+        assert_eq!(
+            shared.size_limits.max_file_size(),
+            cfg.security.max_file_size
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,12 +1,72 @@
 use crate::errors::{ErrorCode, SurgicalError, SurgicalResult};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Live file-size limits. Atomics so the control plane (`POST /admin/limits`) can
+/// change them at runtime: every `PathGuard` clone holding the same `Arc` sees the
+/// new values on its next check, with no restart. The two values are independent,
+/// so `Relaxed` ordering is sufficient.
+#[derive(Debug)]
+pub struct SizeLimits {
+    /// `[security] max_file_size` — applies to every size-checked tool.
+    max_file_size: AtomicU64,
+    /// `[security] max_pdf_file_size` for `pdf_info`/`pdf_extract`. `0` = unset,
+    /// i.e. PDFs follow `max_file_size`.
+    max_pdf_file_size: AtomicU64,
+}
+
+impl SizeLimits {
+    /// Bounds accepted for a runtime change (`POST /admin/limits`) or a limits
+    /// sidecar: 1 MiB ..= 1 GiB. Tools read whole files into memory, so the
+    /// ceiling guards against an accidental multi-GB limit.
+    pub const MIN: u64 = 1 << 20;
+    pub const MAX: u64 = 1 << 30;
+
+    pub fn in_bounds(value: u64) -> bool {
+        (Self::MIN..=Self::MAX).contains(&value)
+    }
+
+    pub fn new(max_file_size: u64, max_pdf_file_size: Option<u64>) -> Self {
+        Self {
+            max_file_size: AtomicU64::new(max_file_size),
+            max_pdf_file_size: AtomicU64::new(max_pdf_file_size.unwrap_or(0)),
+        }
+    }
+
+    /// Replace both limits. `None` for the PDF limit = follow `max_file_size`.
+    pub fn set(&self, max_file_size: u64, max_pdf_file_size: Option<u64>) {
+        self.max_file_size.store(max_file_size, Ordering::Relaxed);
+        self.max_pdf_file_size
+            .store(max_pdf_file_size.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size.load(Ordering::Relaxed)
+    }
+
+    /// The PDF override, or `None` when PDFs follow `max_file_size`.
+    pub fn pdf_override(&self) -> Option<u64> {
+        match self.max_pdf_file_size.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// The limit actually enforced for PDFs.
+    pub fn effective_pdf_file_size(&self) -> u64 {
+        self.pdf_override().unwrap_or_else(|| self.max_file_size())
+    }
+}
 
 /// Security guard that validates all file paths against an allowlist.
 #[derive(Debug, Clone)]
 pub struct PathGuard {
     allowed_dirs: Vec<PathBuf>,
     follow_symlinks: bool,
-    max_file_size: u64,
+    /// Live size limits, shared (via `Arc`) by every clone and — in HTTP mode —
+    /// by `SharedState`, so control-plane changes apply immediately.
+    limits: Arc<SizeLimits>,
 }
 
 impl PathGuard {
@@ -29,8 +89,22 @@ impl PathGuard {
         Ok(Self {
             allowed_dirs,
             follow_symlinks,
-            max_file_size,
+            limits: Arc::new(SizeLimits::new(max_file_size, None)),
         })
+    }
+
+    /// Override the PDF size limit. `None` keeps it equal to `max_file_size`.
+    pub fn with_max_pdf_file_size(self, max_pdf_file_size: Option<u64>) -> Self {
+        self.limits
+            .set(self.limits.max_file_size(), max_pdf_file_size);
+        self
+    }
+
+    /// Replace this guard's limits with a shared handle (HTTP mode: the
+    /// `SharedState` instance the control plane mutates).
+    pub fn with_size_limits(mut self, limits: Arc<SizeLimits>) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Validate a path against the allowlist. Returns the canonicalized path.
@@ -125,6 +199,19 @@ impl PathGuard {
 
     /// Check file size against the configured maximum.
     pub fn check_size(&self, path: &Path) -> SurgicalResult<u64> {
+        Self::check_size_against(path, self.limits.max_file_size(), "max_file_size")
+    }
+
+    /// Check a PDF's size against the PDF limit (`max_pdf_file_size`).
+    pub fn check_pdf_size(&self, path: &Path) -> SurgicalResult<u64> {
+        Self::check_size_against(
+            path,
+            self.limits.effective_pdf_file_size(),
+            "max_pdf_file_size",
+        )
+    }
+
+    fn check_size_against(path: &Path, max: u64, config_key: &str) -> SurgicalResult<u64> {
         let metadata = std::fs::metadata(path).map_err(|e| {
             SurgicalError::io_error(
                 &e,
@@ -132,11 +219,12 @@ impl PathGuard {
             )
         })?;
         let size = metadata.len();
-        if size > self.max_file_size {
+        if size > max {
             return Err(SurgicalError::file_too_large(
                 &path.display().to_string(),
                 size,
-                self.max_file_size,
+                max,
+                config_key,
             ));
         }
         Ok(size)
@@ -170,7 +258,7 @@ impl PathGuard {
     }
 
     pub fn max_file_size(&self) -> u64 {
-        self.max_file_size
+        self.limits.max_file_size()
     }
 }
 
@@ -246,6 +334,64 @@ mod tests {
 
         let result = guard.check_size(&test_file);
         assert!(result.is_err());
+
+        fs::remove_file(&test_file).ok();
+    }
+
+    #[test]
+    fn test_pdf_size_check_override() {
+        let temp = std::env::temp_dir();
+        let temp_str = temp.to_string_lossy().to_string();
+        let test_file = temp.join("surgicalfs_test_pdf_size.pdf");
+        fs::write(&test_file, "twenty bytes of data").unwrap(); // 20 bytes
+
+        // Unset: the PDF limit falls back to max_file_size.
+        let guard = PathGuard::new(std::slice::from_ref(&temp_str), false, 10).unwrap();
+        assert!(guard.check_pdf_size(&test_file).is_err());
+
+        // Override above the global limit: PDFs pass, other files still fail.
+        let guard = guard.with_max_pdf_file_size(Some(40));
+        assert_eq!(guard.check_pdf_size(&test_file).unwrap(), 20);
+        assert!(guard.check_size(&test_file).is_err());
+
+        // Override below the file size: rejected, suggestion names the PDF key.
+        let guard = PathGuard::new(&[temp_str], false, 1_000)
+            .unwrap()
+            .with_max_pdf_file_size(Some(10));
+        let err = guard.check_pdf_size(&test_file).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::FileTooLarge);
+        assert!(err.0.suggestion.contains("max_pdf_file_size"));
+        assert!(guard.check_size(&test_file).is_ok());
+
+        fs::remove_file(&test_file).ok();
+    }
+
+    #[test]
+    fn test_shared_limits_apply_live_to_clones() {
+        let temp = std::env::temp_dir();
+        let temp_str = temp.to_string_lossy().to_string();
+        let test_file = temp.join("surgicalfs_test_live_limits.pdf");
+        fs::write(&test_file, "twenty bytes of data").unwrap(); // 20 bytes
+
+        let limits = Arc::new(SizeLimits::new(10, None));
+        let guard = PathGuard::new(&[temp_str], false, 1_000)
+            .unwrap()
+            .with_size_limits(limits.clone());
+        let clone = guard.clone();
+        assert!(clone.check_size(&test_file).is_err());
+        assert!(clone.check_pdf_size(&test_file).is_err()); // follows global
+
+        // A change through the shared handle is seen by every clone immediately.
+        limits.set(10, Some(40));
+        assert!(clone.check_size(&test_file).is_err());
+        assert!(clone.check_pdf_size(&test_file).is_ok());
+        assert_eq!(limits.pdf_override(), Some(40));
+
+        limits.set(100, None);
+        assert!(guard.check_size(&test_file).is_ok());
+        assert_eq!(guard.max_file_size(), 100);
+        assert_eq!(limits.pdf_override(), None);
+        assert_eq!(limits.effective_pdf_file_size(), 100);
 
         fs::remove_file(&test_file).ok();
     }

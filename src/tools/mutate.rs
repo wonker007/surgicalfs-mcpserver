@@ -858,6 +858,7 @@ mod tests {
                 allowed_directories: vec![std::env::temp_dir().to_string_lossy().to_string()],
                 follow_symlinks: false,
                 max_file_size: 5_242_880,
+                max_pdf_file_size: None,
                 read_only: false,
             },
             search: Default::default(),

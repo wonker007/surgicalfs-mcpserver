@@ -32,6 +32,9 @@ pub struct SecurityConfig {
     pub follow_symlinks: bool,
     #[serde(default = "default_max_file_size")]
     pub max_file_size: u64,
+    /// Size limit for the PDF tools. `None` = use `max_file_size`.
+    #[serde(default)]
+    pub max_pdf_file_size: Option<u64>,
     #[serde(default)]
     pub read_only: bool,
 }
@@ -426,6 +429,7 @@ impl Config {
                 allowed_directories: dirs,
                 follow_symlinks: false,
                 max_file_size: default_max_file_size(),
+                max_pdf_file_size: None,
                 read_only: false,
             },
             search: SearchConfig::default(),
@@ -499,10 +503,24 @@ head_lines = 100
         let config: Config = toml::from_str(toml_str).unwrap();
         assert!(config.security.follow_symlinks);
         assert_eq!(config.security.max_file_size, 1_000_000);
+        assert_eq!(config.security.max_pdf_file_size, None); // default: use max_file_size
         assert_eq!(config.search.max_results, 50);
         assert_eq!(config.defaults.head_lines, 100);
         assert_eq!(config.defaults.tail_lines, 50); // default
         assert_eq!(config.runtime.idle_timeout_secs, 0); // default: idle-reap off
+    }
+
+    #[test]
+    fn test_max_pdf_file_size_parses() {
+        let toml_str = r#"
+[security]
+allowed_directories = ["C:\\Test"]
+max_file_size = 20_971_520
+max_pdf_file_size = 41_943_040
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.security.max_file_size, 20_971_520);
+        assert_eq!(config.security.max_pdf_file_size, Some(41_943_040));
     }
 
     #[test]

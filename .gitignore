@@ -12,3 +12,5 @@ surgicalfs-state.json
 surgicalfs-auth.token
 # Logging-config sidecar (Phase 4) — runtime state, never git-tracked.
 surgicalfs-logging.json
+# File-size-limits sidecar (dashboard /admin/limits) — runtime state, never git-tracked.
+surgicalfs-limits.json

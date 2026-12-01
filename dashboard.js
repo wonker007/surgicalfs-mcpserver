@@ -775,6 +775,66 @@ function copyToken() {
   if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => { el.textContent = t + '  ✓ copied'; }, () => {});
 }
 
+// ── File size limits (live via /admin/limits — no restart) ──
+const MiB = 1048576;
+let LIMITS = null; // last /admin/limits response (bounds for client-side validation)
+function fmtMiB(b) { const v = b / MiB; return Number.isInteger(v) ? String(v) : v.toFixed(2); }
+async function loadLimits() {
+  try {
+    const d = await fetch('/admin/limits', { headers: HEADERS }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+    renderLimits(d);
+  } catch (e) { $('limitsStatus').textContent = 'status unavailable'; }
+}
+function renderLimits(d) {
+  LIMITS = d;
+  const inherit = d.max_pdf_file_size == null;
+  $('limMax').value = fmtMiB(d.max_file_size);
+  $('limPdf').value = fmtMiB(d.effective_pdf_file_size);
+  $('limPdf').disabled = inherit;
+  $('limPdfInherit').checked = inherit;
+  $('limitsStatus').textContent = 'live: ' + fmtMiB(d.max_file_size) + ' MB · PDF ' + fmtMiB(d.effective_pdf_file_size)
+    + ' MB · source: ' + d.source + (d.persisted ? '' : ' (not persisted)');
+  const c = d.config;
+  $('limitsDefaults').textContent = fmtMiB(c.max_file_size) + ' MB · PDF '
+    + (c.max_pdf_file_size == null ? 'same as all files' : fmtMiB(c.max_pdf_file_size) + ' MB');
+}
+function limitsMaxChanged() { if ($('limPdfInherit').checked) $('limPdf').value = $('limMax').value; }
+function limitsInheritChanged() {
+  const inherit = $('limPdfInherit').checked;
+  $('limPdf').disabled = inherit;
+  if (inherit) $('limPdf').value = $('limMax').value;
+}
+function limitsMsg(text, color) {
+  $('limitsResult').innerHTML = `<div style="color:${color};font-size:12.5px;margin:8px 0">${escHtml(text)}</div>`;
+}
+async function limitsPost(body, okText) {
+  try {
+    const r = await fetch('/admin/limits', {
+      method: 'POST', headers: { ...HEADERS, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error((await r.text()) || r.status);
+    renderLimits(await r.json());
+    limitsMsg(okText, 'var(--text-muted)');
+  } catch (e) { limitsMsg('Change failed: ' + (e && e.message), 'var(--danger)'); }
+}
+function limitsApply() {
+  const toBytes = id => Math.round(parseFloat($(id).value) * MiB);
+  const max = toBytes('limMax');
+  const pdf = $('limPdfInherit').checked ? null : toBytes('limPdf');
+  const lo = LIMITS ? LIMITS.min : MiB, hi = LIMITS ? LIMITS.max : 1024 * MiB;
+  const bad = v => !Number.isFinite(v) || v < lo || v > hi;
+  if (bad(max) || (pdf !== null && bad(pdf))) {
+    limitsMsg('Limits must be between ' + fmtMiB(lo) + ' and ' + fmtMiB(hi) + ' MB.', 'var(--danger)');
+    return;
+  }
+  limitsPost({ action: 'set', max_file_size: max, max_pdf_file_size: pdf },
+    'Applied — in effect for the next tool call (no restart needed).');
+}
+function limitsReset() {
+  if (confirm('Reset file size limits to the config (surgicalfs.toml) values?'))
+    limitsPost({ action: 'reset' }, 'Reset to the config values (no restart needed).');
+}
+
 // ── Init ──
 poll();
 loadReady(); // sets READ_ONLY, then loads the tool inventory
@@ -782,4 +842,5 @@ startEvents();
 loadAnalytics(); // on-demand load (refreshed via the button, not the poll timer)
 loadLogs();      // on-demand (Refresh button), loaded once at start
 loadAuth();      // auth status
+loadLimits();    // live file size limits
 setRefreshInterval(POLL_MS); // starts both the poll and tool-inventory timers

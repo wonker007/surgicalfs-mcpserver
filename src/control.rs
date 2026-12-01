@@ -36,6 +36,7 @@ use std::time::Duration;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::pathguard::SizeLimits;
 use crate::shared::SharedState;
 
 // ─── Auth middleware ─────────────────────────────────────────────────────────
@@ -921,6 +922,121 @@ async fn admin_logging_post_handler(
     }
 }
 
+// ─── File-size limits (live — no restart) ─────────────────────────────────────
+
+/// Live limits, the TOML defaults, and the accepted bounds — the body of both
+/// `GET` and `POST /admin/limits`. `source` is `"sidecar"` only when a valid
+/// `surgicalfs-limits.json` is on disk (the same check boot applies).
+fn limits_status(shared: &SharedState) -> serde_json::Value {
+    let l = &shared.size_limits;
+    let cs = &shared.config_snapshot;
+    let from_sidecar = shared
+        .limits_file_path
+        .as_deref()
+        .is_some_and(|p| matches!(crate::state::read_limits_sidecar(p), Ok(Some(_))));
+    json!({
+        "max_file_size": l.max_file_size(),
+        "max_pdf_file_size": l.pdf_override(),
+        "effective_pdf_file_size": l.effective_pdf_file_size(),
+        "config": {
+            "max_file_size": cs.max_file_size,
+            "max_pdf_file_size": cs.max_pdf_file_size,
+        },
+        "source": if from_sidecar { "sidecar" } else { "config" },
+        "persisted": shared.limits_file_path.is_some(),
+        "min": SizeLimits::MIN,
+        "max": SizeLimits::MAX,
+        "restart_required": false,
+    })
+}
+
+/// `GET /admin/limits` — the live file-size limits.
+async fn admin_limits_get_handler(
+    State(shared): State<Arc<SharedState>>,
+) -> Json<serde_json::Value> {
+    Json(limits_status(&shared))
+}
+
+/// `POST /admin/limits` request. `set` takes byte values; `max_pdf_file_size`
+/// absent/null = PDFs follow `max_file_size`. `reset` takes no values.
+#[derive(serde::Deserialize)]
+struct LimitsRequest {
+    action: String,
+    max_file_size: Option<u64>,
+    max_pdf_file_size: Option<u64>,
+}
+
+/// `POST /admin/limits` — change the size limits LIVE (the `SizeLimits` atomics
+/// are shared with the PathGuard, so the next tool call sees them) and persist
+/// them to the limits sidecar so they survive a restart. `reset` deletes the
+/// sidecar and restores the TOML values. The sidecar is written BEFORE the live
+/// store, so a failed write leaves the running limits unchanged; `limits_lock`
+/// serializes the pair across concurrent requests.
+async fn admin_limits_post_handler(
+    State(shared): State<Arc<SharedState>>,
+    Json(req): Json<LimitsRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _guard = shared.limits_lock.lock().await;
+    let write_err = |e: std::io::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("limits sidecar update failed: {e}"),
+        )
+    };
+    match req.action.as_str() {
+        "set" => {
+            let max = req.max_file_size.ok_or((
+                StatusCode::BAD_REQUEST,
+                "'set' requires max_file_size (bytes).".to_string(),
+            ))?;
+            if !SizeLimits::in_bounds(max)
+                || !req.max_pdf_file_size.is_none_or(SizeLimits::in_bounds)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Limits must be between {} and {} bytes (1 MiB – 1 GiB).",
+                        SizeLimits::MIN,
+                        SizeLimits::MAX
+                    ),
+                ));
+            }
+            if let Some(ref path) = shared.limits_file_path {
+                crate::state::write_limits_sidecar(
+                    path,
+                    &crate::state::LimitsSidecar {
+                        max_file_size: max,
+                        max_pdf_file_size: req.max_pdf_file_size,
+                    },
+                )
+                .map_err(write_err)?;
+            }
+            shared.size_limits.set(max, req.max_pdf_file_size);
+            tracing::info!(
+                "Size limits changed via control plane: max_file_size={max},                  max_pdf_file_size={:?}",
+                req.max_pdf_file_size
+            );
+        }
+        "reset" => {
+            if let Some(ref path) = shared.limits_file_path {
+                crate::state::clear_limits_sidecar(path).map_err(write_err)?;
+            }
+            let cs = &shared.config_snapshot;
+            shared
+                .size_limits
+                .set(cs.max_file_size, cs.max_pdf_file_size);
+            tracing::info!("Size limits reset to config defaults via control plane");
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown action: {other}. Use 'set' or 'reset'."),
+            ))
+        }
+    }
+    Ok(Json(limits_status(&shared)))
+}
+
 // ─── Dashboard assets (Phase 4: CSS/JS externalized from the HTML) ─────────────
 
 /// `Cache-Control: no-cache` for all three dashboard responses — the browser may
@@ -997,6 +1113,10 @@ pub fn control_router(shared: Arc<SharedState>, ctl_token: String, control_bind:
         .route(
             "/admin/logging",
             get(admin_logging_get_handler).post(admin_logging_post_handler),
+        )
+        .route(
+            "/admin/limits",
+            get(admin_limits_get_handler).post(admin_limits_post_handler),
         )
         .route("/analytics", get(analytics_handler))
         .route("/analytics/export", get(analytics_export_handler))
@@ -2018,5 +2138,121 @@ mod tests {
             "pending differs from running → restart required"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── /admin/limits (live file-size limits) ──
+
+    /// SharedState with config source `dir/surgicalfs.toml` (limits sidecar → dir).
+    fn shared_with_source(dir: &std::path::Path) -> Arc<SharedState> {
+        let cfg = crate::config::Config::from_directories(vec![dir.to_string_lossy().to_string()])
+            .unwrap();
+        Arc::new(SharedState::new(
+            &cfg,
+            Some(dir.join("surgicalfs.toml")),
+            None,
+        ))
+    }
+
+    async fn post_limits(shared: Arc<SharedState>, body: &str) -> (StatusCode, serde_json::Value) {
+        let router = control_router(shared, TOK.to_string(), "127.0.0.1:9787");
+        let resp = router
+            .oneshot(post_req("/admin/limits", Some(TOK), true, body))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    #[tokio::test]
+    async fn admin_limits_get_reports_config_defaults() {
+        let resp = app()
+            .oneshot(req("/admin/limits", Some(TOK), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["max_file_size"], 5_242_880);
+        assert!(v["max_pdf_file_size"].is_null());
+        assert_eq!(v["effective_pdf_file_size"], 5_242_880);
+        assert_eq!(v["config"]["max_file_size"], 5_242_880);
+        assert_eq!(v["source"], "config");
+        assert_eq!(v["persisted"], false); // no config source → live-only
+        assert_eq!(v["restart_required"], false);
+    }
+
+    #[tokio::test]
+    async fn admin_limits_requires_auth() {
+        let resp = app()
+            .oneshot(post_req(
+                "/admin/limits",
+                None,
+                true,
+                r#"{"action":"reset"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_limits_set_applies_live_and_persists_then_reset_restores() {
+        let dir = unique_dir("limits");
+        let shared = shared_with_source(&dir);
+        let sidecar = dir.join("surgicalfs-limits.json");
+
+        let (st, v) = post_limits(
+            shared.clone(),
+            r#"{"action":"set","max_file_size":20971520,"max_pdf_file_size":41943040}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        // Live: the shared atomics (what the PathGuard reads) changed.
+        assert_eq!(shared.size_limits.max_file_size(), 20_971_520);
+        assert_eq!(shared.size_limits.pdf_override(), Some(41_943_040));
+        assert_eq!(v["source"], "sidecar");
+        assert_eq!(v["persisted"], true);
+        assert_eq!(v["restart_required"], false);
+        // Persisted: the sidecar reloads to the same values.
+        let sc = crate::state::read_limits_sidecar(&sidecar)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sc.max_file_size, 20_971_520);
+        assert_eq!(sc.max_pdf_file_size, Some(41_943_040));
+
+        // null PDF limit → PDFs follow the global limit.
+        let (st, v) = post_limits(
+            shared.clone(),
+            r#"{"action":"set","max_file_size":10485760,"max_pdf_file_size":null}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(v["max_pdf_file_size"].is_null());
+        assert_eq!(v["effective_pdf_file_size"], 10_485_760);
+
+        // Reset: sidecar removed, TOML values restored live.
+        let (st, v) = post_limits(shared.clone(), r#"{"action":"reset"}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!sidecar.exists(), "reset must delete the sidecar");
+        assert_eq!(shared.size_limits.max_file_size(), 5_242_880);
+        assert_eq!(shared.size_limits.pdf_override(), None);
+        assert_eq!(v["source"], "config");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admin_limits_rejects_bad_requests_without_changing_limits() {
+        let shared = test_shared();
+        for body in [
+            r#"{"action":"set","max_file_size":1024}"#, // below 1 MiB
+            r#"{"action":"set","max_file_size":2147483648}"#, // above 1 GiB
+            r#"{"action":"set","max_file_size":10485760,"max_pdf_file_size":0}"#,
+            r#"{"action":"set"}"#, // missing max_file_size
+            r#"{"action":"bogus"}"#,
+        ] {
+            let (st, _) = post_limits(shared.clone(), body).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert_eq!(shared.size_limits.max_file_size(), 5_242_880);
+        assert_eq!(shared.size_limits.pdf_override(), None);
     }
 }

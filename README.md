@@ -204,6 +204,9 @@ SurgicalFS looks for `surgicalfs.toml` in this order:
 allowed_directories = ["/home/yourname/projects"]
 follow_symlinks = false        # default: false
 max_file_size = 5242880        # bytes, default: 5MB
+# max_pdf_file_size = 41943040 # bytes, PDF tools only; default: max_file_size
+                               # Both limits are also adjustable live from the
+                               # dashboard (HTTP mode; saved to surgicalfs-limits.json).
 
 [search]
 ripgrep_path = "auto"          # "auto" (PATH → beside exe → native fallback), or explicit path
@@ -306,6 +309,8 @@ HTTP mode starts a second listener for operator monitoring and control (default 
 | `/admin/auth` | POST | Generate, set, or clear the MCP auth token |
 | `/admin/logging` | GET | File-logging status and source |
 | `/admin/logging` | POST | Enable or disable file logging (sidecar override) |
+| `/admin/limits` | GET | Live file-size limits (`max_file_size`, `max_pdf_file_size`) and config defaults |
+| `/admin/limits` | POST | Set limits live — no restart — or reset to config (sidecar override) |
 | `/logs` | GET | Structured log file list + tail of current log |
 | `/logs/download` | GET | Download a specific log file |
 | `/analytics` | GET | Aggregated analytics (session/day/week/month rollups) |
@@ -396,8 +401,8 @@ SurgicalFS provides 47 tools across 11 categories: surgical operations purpose-b
 
 | Tool | Description |
 |------|-------------|
-| `pdf_info` | Page count and file size without extracting text |
-| `pdf_extract` | Extract text by page range, one string per page |
+| `pdf_info` | Page count, file size, and title/author/creator/producer — without extracting text |
+| `pdf_extract` | Extract text by page range, one string per page. Only the requested pages are parsed; a page that cannot be parsed is reported individually (`error`) instead of failing the call |
 | `docx_extract` | Extract text from `.docx` with offset/max_chars pagination |
 
 ### Spreadsheets (3 tools)

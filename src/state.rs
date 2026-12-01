@@ -321,6 +321,71 @@ pub fn clear_logging_sidecar(path: &Path) -> std::io::Result<()> {
     }
 }
 
+// ─── File-size limits sidecar ────────────────────────────────────────────────
+//
+// `surgicalfs-limits.json` next to the config: a runtime overlay of `[security]
+// max_file_size` / `max_pdf_file_size` written by `POST /admin/limits`. Unlike the
+// logging sidecar it is also applied LIVE (the limits are atomics), and read at
+// boot by `SharedState::new` (TOML = boot default, sidecar = runtime overlay, as
+// DEC-DRAFT-C). Holds no secrets.
+
+/// On-disk size-limit override. `max_pdf_file_size: None` = PDFs follow
+/// `max_file_size`.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LimitsSidecar {
+    pub max_file_size: u64,
+    #[serde(default)]
+    pub max_pdf_file_size: Option<u64>,
+}
+
+/// Derive the limits sidecar path: next to the config file, or in the temp dir.
+pub fn limits_sidecar_path(config_path: Option<&Path>) -> PathBuf {
+    if let Some(cfg) = config_path {
+        if let Some(parent) = cfg.parent() {
+            return parent.join("surgicalfs-limits.json");
+        }
+    }
+    std::env::temp_dir().join("surgicalfs-limits.json")
+}
+
+/// Write the limits sidecar atomically (`.tmp` → rename).
+pub fn write_limits_sidecar(path: &Path, limits: &LimitsSidecar) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(limits).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read the limits sidecar. `Ok(None)` if absent; `Err` if unreadable, corrupt,
+/// or out of bounds (the caller logs and falls back to the TOML values).
+pub fn read_limits_sidecar(path: &Path) -> Result<Option<LimitsSidecar>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let sc: LimitsSidecar = serde_json::from_str(&content)
+        .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+    let in_bounds = crate::pathguard::SizeLimits::in_bounds;
+    if !in_bounds(sc.max_file_size) || !sc.max_pdf_file_size.is_none_or(in_bounds) {
+        return Err(format!("out-of-range limits in {}", path.display()));
+    }
+    Ok(Some(sc))
+}
+
+/// Delete the limits sidecar (reset to the TOML values). Succeeds if absent.
+pub fn clear_limits_sidecar(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,5 +687,50 @@ mod tests {
         keep.apply_analytics_fallback();
         assert_eq!(keep.analytics_log_dir, "C:\\other");
         assert_eq!(keep.analytics_retention_days, 45);
+    }
+
+    #[test]
+    fn limits_sidecar_roundtrip_bounds_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-limits-sidecar-{}-{}",
+            std::process::id(),
+            generate_ctl_token().get(..8).unwrap_or("x")
+        ));
+        let path = limits_sidecar_path(Some(&dir.join("surgicalfs.toml")));
+        assert_eq!(path, dir.join("surgicalfs-limits.json"));
+
+        // Absent → Ok(None); clearing an absent sidecar succeeds.
+        assert_eq!(read_limits_sidecar(&path), Ok(None));
+        assert!(clear_limits_sidecar(&path).is_ok());
+
+        // Round trip, with and without a PDF override.
+        let sc = LimitsSidecar {
+            max_file_size: 20 << 20,
+            max_pdf_file_size: Some(40 << 20),
+        };
+        write_limits_sidecar(&path, &sc).unwrap();
+        assert_eq!(read_limits_sidecar(&path), Ok(Some(sc)));
+        let inherit = LimitsSidecar {
+            max_file_size: 8 << 20,
+            max_pdf_file_size: None,
+        };
+        write_limits_sidecar(&path, &inherit).unwrap();
+        assert_eq!(read_limits_sidecar(&path), Ok(Some(inherit)));
+
+        // Out-of-range or corrupt → Err (caller falls back to TOML).
+        std::fs::write(&path, r#"{"max_file_size": 10}"#).unwrap();
+        assert!(read_limits_sidecar(&path).is_err());
+        std::fs::write(
+            &path,
+            r#"{"max_file_size": 2097152, "max_pdf_file_size": 99999999999}"#,
+        )
+        .unwrap();
+        assert!(read_limits_sidecar(&path).is_err());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_limits_sidecar(&path).is_err());
+
+        clear_limits_sidecar(&path).unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

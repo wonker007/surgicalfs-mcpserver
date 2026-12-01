@@ -178,7 +178,8 @@ async fn main() -> Result<()> {
         cfg.security.follow_symlinks,
         cfg.security.max_file_size,
     )
-    .map_err(|e| anyhow::anyhow!("{}", e.0.message))?;
+    .map_err(|e| anyhow::anyhow!("{}", e.0.message))?
+    .with_max_pdf_file_size(cfg.security.max_pdf_file_size);
 
     match transport.as_str() {
         // stdio path is UNCHANGED: it returns `Result<()>` and `main` exits
@@ -356,6 +357,10 @@ async fn run_http(
         config_path,
         Some(shutdown_tx.clone()),
     ));
+
+    // Share the live size limits (TOML + limits sidecar) with the PathGuard, so
+    // `POST /admin/limits` changes apply to the next tool call without a restart.
+    let path_guard = path_guard.with_size_limits(shared.size_limits.clone());
 
     // Process metrics sampler (HTTP mode only): refreshes RSS + handle count
     // every 10s into `shared.metrics`, and bridges each sample onto the SSE bus
