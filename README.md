@@ -161,25 +161,19 @@ Add to Zed's settings under `context_servers`:
 
 #### Remote access (ChatGPT, Gemini, claude.ai web/mobile, and other HTTP clients)
 
-SurgicalFS uses stdio transport natively. To expose it over HTTP for web-based clients, use [supergateway](https://github.com/nichochar/supergateway) to bridge stdio to streamable HTTP, then put it behind a reverse tunnel (Cloudflare Tunnel, ngrok, etc.):
+SurgicalFS serves HTTP natively — no bridge process needed. Start it with the HTTP transport and put it behind a reverse tunnel (Cloudflare Tunnel, ngrok, etc.):
 
 ```bash
-npx supergateway --stdio "/path/to/surgicalfs-mcp" --port 8080 --outputTransport streamableHttp
+surgicalfs-mcp --config /path/to/surgicalfs.toml --transport http --bind 127.0.0.1:8787
 ```
 
-Then point your tunnel at `localhost:8080` and register the public URL in your client's MCP integration settings.
-
-> **Windows + stateless gateways — prevent orphaned processes:** In supergateway's default *stateless* `streamableHttp` mode, a fresh server process is spawned per request and is **not** reliably reaped on Windows (the gateway's `child.kill()` targets the `cmd.exe` shell wrapper, and it never closes the child's stdin — so stdin-EOF never arrives while the gateway is alive). These children accumulate until the gateway exhausts its handles and the endpoint goes dark. Pass `--idle-timeout-secs` so each child self-reaps once idle:
->
-> ```bash
-> npx supergateway --stdio "/path/to/surgicalfs-mcp --idle-timeout-secs 30" --port 8080 --outputTransport streamableHttp
-> ```
->
-> Use a small value (e.g. `30`) for stateless mode, where each child is single-shot. For `--stateful` supergateway (one reused process per session), use a value **larger** than the longest expected mid-conversation pause (e.g. `600`) so a session isn't reaped during think-time.
+Then point your tunnel at `localhost:8787` and register `https://<your-public-host>/mcp` in your client's MCP integration settings. See [Remote Access (HTTP Transport)](#remote-access-http-transport) for the full reference.
 
 > **Note:** AI providers make outbound connections to your MCP endpoint — `localhost` URLs won't work from hosted clients. A tunnel or public-facing server is required.
 
-> **Security:** MCP over HTTP has no built-in authentication. Anyone who discovers your tunnel URL can call any tool and read/write files within your allowed directories. Secure your tunnel with IP allowlisting (e.g., Cloudflare WAF rules restricting to your AI provider's IP ranges), VPN, or equivalent access controls before exposing to the internet. The `--read-only` flag provides an additional safety layer for remote deployments.
+> **Security:** an exposed endpoint gives every caller your tools — read/write access to your allowed directories — unless you authenticate it. For clients that can send headers (Claude Desktop, Claude Code, API), set a bearer token (`[server] auth_token`). For the **claude.ai web connector**, which only speaks OAuth, use `oauth_mode = "full"` (Google sign-in; see [Claude.ai web connector and OAuth](#claudeai-web-connector-and-oauth-oauth_mode)). Keep network-level protection as well (e.g. Cloudflare WAF rules restricting to your AI provider's IP ranges), and consider `--read-only` for remote deployments.
+
+> **Legacy (supergateway, pre-v0.5.0):** if you still bridge stdio through a stateless gateway on Windows, pass `--idle-timeout-secs 30` so each spawned child self-reaps (the gateway never closes the child's stdin, so orphans accumulate otherwise). Native `--transport http` doesn't need this.
 
 ---
 
@@ -665,6 +659,7 @@ codegen-units = 1
 
 | Version | Changes |
 |---------|---------|
+| **Unreleased** (`main`) | **Claude.ai OAuth + PDF robustness.** OAuth 2.1 for the claude.ai web connector via `[server] oauth_mode`: `auto_approve` (satisfies the connector's mandatory OAuth discovery/registration; no login — not authentication) and `full` (real authentication: Google sign-in for allowlisted accounts, consent page, PKCE on both legs, HMAC-signed access tokens, hashed rotating refresh tokens with reuse detection; `/mcp` requires a valid token). Dashboard "Claude.ai OAuth" panel (`/admin/oauth`) switches Off / Auto-approve / Full and can sign out all clients. Data-plane access log (`target: "access"`). Separate PDF size limit (`[security] max_pdf_file_size`) and live file-size limits from the dashboard (`/admin/limits`, no restart). PDF extraction no longer surfaces library panics as HTTP 502s (pdf-extract 0.12, per-page fallback). New dependencies: reqwest (rustls), hmac. 431 tests, 47 tools (unchanged). |
 | **v0.6.0** | **Dashboard & analytics overhaul.** Control-plane dashboard enhanced with: an analytics subsystem (per-tool/per-repo byte and token tracking, presentation-vs-content split, configurable JSONL audit log with daily rotation and retention, session/day/week/month rollups, JSONL export); a vertical latency histogram with multi-period comparison (recent window from polling deltas, 24h/7d from JSONL aggregation); time-series sparklines (requests, errors, RSS, latency); an error-rate card with threshold coloring; activity-feed scroll and line-limit controls; auto-refresh interval selector; tool descriptions in the inventory (ⓘ tooltips); server restart/stop with graceful Shawl integration and recovery instructions; a structured log viewer with per-file download, retention cleanup, and a dashboard logging toggle; MCP auth-token management via a sidecar (`surgicalfs-auth.token`); a tunnel connection-trace display; and footer auth/mode status. Dashboard refactored: CSS and JS externalized into served assets (`/dashboard.css`, `/dashboard.js`). New config sections: `[analytics]` (JSONL log, retention, token estimation), `[dashboard]` (tunnel URL); `[logging] retention_days` is now active. 375 tests, 47 tools (unchanged). |
 | **v0.5.0** | **Major reliability overhaul.** Native HTTP transport replaces Node/supergateway bridge — single Rust process, zero per-request spawning. Control plane: localhost dashboard with live metrics, SSE activity stream, and runtime tool toggle. SharedState architecture: lock-free metrics (request counters, latency histogram, process self-watch), concurrency semaphore, broadcast event bus. Sidecar tool-toggle persistence (survives restart). Structured rolling-JSON logging. Atomic writes for all file mutations. Self-maintenance: orphaned temp-file sweep. Windows Service support via Shawl. 331 tests, 47 tools (unchanged). |
 | **v0.4.2** | Idle self-reap to prevent orphaned processes behind stateless `supergateway` on Windows. New `[runtime] idle_timeout_secs` config + `--idle-timeout-secs` CLI flag (default 0 = off; local clients unaffected). Lifecycle logic consolidated into `src/lifecycle.rs` with an in-flight guard so a process is never reaped mid-response. |

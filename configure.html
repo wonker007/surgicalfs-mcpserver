@@ -756,16 +756,20 @@ function generateClientConfig(client) {
     }, null, 2);
 
     case 'remote':
-      return `# Start supergateway (streamable HTTP wrapper)
-npx -y supergateway \\
-  --stdio "${bin} --config ${configPath}" \\
-  --port 8787 \\
-  --outputTransport streamableHttp \\
-  --host 127.0.0.1 \\
-  --cors
+      return `# Run SurgicalFS with its built-in HTTP transport (no bridge needed)
+${bin} --config ${configPath} --transport http --bind 127.0.0.1:8787
 
-# Then connect your MCP client to:
-# http://localhost:8787/mcp`;
+# Expose it through a tunnel / reverse proxy, then connect your MCP client to:
+#   https://<your-public-host>/mcp
+#
+# Authenticate the endpoint before exposing it (add to surgicalfs.toml):
+#   [server]
+#   auth_token = "<token>"     # clients that can send an Authorization header
+#   oauth_mode = "full"        # claude.ai web connector: Google sign-in
+#   [oauth]                    # issuer, google_client_id, google_client_secret,
+#                              # allowed_emails -- see surgicalfs.toml.example
+#
+# Local dashboard (never expose): http://127.0.0.1:9787/dashboard`;
 
     default: return '';
   }
