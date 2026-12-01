@@ -434,19 +434,78 @@ async fn run_http(
     } else {
         tracing::info!("MCP auth: bearer (from {auth_src})");
     }
-    let oauth_enabled = cfg.server.oauth_mode == "auto_approve";
-    if oauth_enabled {
-        tracing::warn!(
-            "OAuth: AUTO-APPROVE surface enabled (/.well-known/*, /register, /authorize, /token) \
-             - every authorization is granted without login; NOT an auth boundary."
-        );
-        if !auth_token.is_empty() {
+    // OAuth mode: the `surgicalfs-oauth.json` sidecar (dashboard) overrides
+    // `[server] oauth_mode` + `[oauth]`. A sidecar that EXISTS but can't be read
+    // or parsed FAILS CLOSED (full mode, misconfigured: no sign-ins, /mcp
+    // rejects OAuth tokens) — never a silent downgrade to the TOML mode, which
+    // could leave /mcp open when the operator believes full OAuth is on.
+    let config_source = shared.config_snapshot.config_source.clone();
+    let (oauth_settings, oauth_src, oauth_sidecar_error) =
+        match state::read_oauth_sidecar(&state::oauth_sidecar_path(config_source.as_deref())) {
+            Ok(sc) => {
+                let (s, src) = oauth::resolve_settings(&cfg.server.oauth_mode, &cfg.oauth, sc);
+                (s, src, None)
+            }
+            Err(e) => (
+                state::OAuthSettings {
+                    mode: "full".into(),
+                    ..Default::default()
+                },
+                "sidecar (unreadable)",
+                Some(e),
+            ),
+        };
+    let oauth_mode = oauth_settings.mode.clone();
+    let oauth_full: Option<std::sync::Arc<oauth::full::FullState>> = match oauth_mode.as_str() {
+        "auto_approve" => {
             tracing::warn!(
-                "OAuth auto-approve + static bearer token: OAuth-issued tokens will NOT pass the \
-                 static /mcp bearer check, so OAuth clients (Claude.ai) will be rejected."
+                "OAuth: AUTO-APPROVE (from {oauth_src}) - /.well-known/*, /register, /authorize, \
+                 /token; every authorization is granted without login; NOT an auth boundary."
             );
+            if !auth_token.is_empty() {
+                tracing::warn!(
+                    "OAuth auto-approve + static bearer token: OAuth-issued tokens will NOT pass \
+                     the static /mcp bearer check, so OAuth clients (Claude.ai) will be rejected."
+                );
+            }
+            None
         }
-    }
+        "full" => {
+            let fs = std::sync::Arc::new(match &oauth_sidecar_error {
+                Some(e) => oauth::full::FullState::failed(format!(
+                    "OAuth settings file is unreadable ({e}) - fix or re-save it in the dashboard"
+                )),
+                None => {
+                    // No config path → keep tokens in memory rather than in a
+                    // shared temp dir (a restart then signs clients out).
+                    let store = match config_source.as_deref() {
+                        Some(p) => oauth::store::Store::load(state::oauth_store_path(Some(p))),
+                        None => oauth::store::Store::in_memory(),
+                    };
+                    oauth::full::FullState::new(&oauth_settings, store)
+                }
+            });
+            match fs.misconfigured() {
+                None => tracing::info!(
+                    "OAuth: FULL (from {oauth_src}) - Google sign-in, issuer {}; /mcp requires a \
+                     valid access token{}",
+                    fs.issuer(),
+                    if auth_token.is_empty() { "" } else { " (or the static bearer token)" }
+                ),
+                Some(why) => tracing::error!(
+                    "OAuth: FULL mode is MISCONFIGURED ({why}) - every authorization is refused and \
+                     /mcp accepts no OAuth token until fixed (dashboard OAuth panel)"
+                ),
+            }
+            Some(fs)
+        }
+        _ => None,
+    };
+    let _ = shared.oauth.set(oauth::Runtime {
+        settings: oauth_settings,
+        source: oauth_src,
+        full: oauth_full.clone(),
+    });
 
     // Mint an inert `Peer<RoleServer>` once. No tool method reads it, but rmcp's
     // `call_tool`/`list_tools` require a `RequestContext` that carries one
@@ -482,6 +541,7 @@ async fn run_http(
         server,
         peer,
         auth_token,
+        oauth_guard: oauth_full.clone(),
     };
 
     // MCP data-plane router (unchanged): `/mcp` POST → stateless handler (auth
@@ -494,10 +554,10 @@ async fn run_http(
         .with_state(app_state);
     // OAuth surface (opt-in, `[server] oauth_mode`): discovery + DCR + authorize
     // + token for the Claude.ai connector validator. Off → those paths 404.
-    let mcp_app = if oauth_enabled {
-        mcp_app.merge(oauth::router())
-    } else {
-        mcp_app
+    let mcp_app = match (&oauth_full, oauth_mode.as_str()) {
+        (Some(fs), _) => mcp_app.merge(oauth::full::router(fs.clone())),
+        (None, "auto_approve") => mcp_app.merge(oauth::router()),
+        _ => mcp_app,
     };
     // Access log wraps everything incl. unmatched paths (404s such as OAuth
     // discovery probes) — `Router::layer` also applies to the fallback.
@@ -513,10 +573,10 @@ async fn run_http(
         .map_err(|e| anyhow::anyhow!("failed to bind MCP listener on {bind}: {e}"))?;
     tracing::info!(
         "MCP data plane ready (stateless JSON-RPC) on http://{bind} (routes: /mcp, /health{})",
-        if oauth_enabled {
-            ", OAuth auto-approve"
-        } else {
-            ""
+        match oauth_mode.as_str() {
+            "auto_approve" => ", OAuth auto-approve",
+            "full" => ", OAuth full (Google)",
+            _ => "",
         }
     );
     let ctl_listener = tokio::net::TcpListener::bind(&control_bind)

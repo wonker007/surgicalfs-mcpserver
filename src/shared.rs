@@ -106,6 +106,11 @@ pub struct SharedState {
     /// Serializes `POST /admin/limits` across the sidecar write AND the live store,
     /// so concurrent changes can't leave the file and the atomics disagreeing.
     pub limits_lock: Mutex<()>,
+
+    /// OAuth runtime (mode/settings the server booted with, plus the full-mode
+    /// state for dashboard stats and "sign out all clients"). Set once by
+    /// `run_http`; unset under stdio.
+    pub oauth: std::sync::OnceLock<crate::oauth::Runtime>,
 }
 
 impl SharedState {
@@ -223,6 +228,7 @@ impl SharedState {
             size_limits,
             limits_file_path,
             limits_lock: Mutex::new(()),
+            oauth: std::sync::OnceLock::new(),
         }
     }
 }

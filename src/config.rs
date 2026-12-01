@@ -23,6 +23,8 @@ pub struct Config {
     pub analytics: AnalyticsConfig,
     #[serde(default)]
     pub dashboard: DashboardConfig,
+    #[serde(default)]
+    pub oauth: OAuthConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,12 +129,15 @@ pub struct ServerConfig {
     /// of 0 therefore rejects every tool call.
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
-    /// OAuth 2.1 authorization-server surface on the data plane (`src/oauth.rs`).
+    /// OAuth 2.1 authorization-server surface on the data plane (`src/oauth/`).
     /// "off" (default) = no OAuth routes (discovery probes 404). "auto_approve" =
     /// serve discovery metadata + dynamic client registration + `/authorize` +
     /// `/token`, approving every authorization WITHOUT a login — exists only to
     /// satisfy the Claude.ai connector validator, which insists on OAuth even for
     /// open servers. It adds no protection: the edge IP allowlist stays the boundary.
+    /// "full" = real OAuth: `/authorize` requires Google sign-in by an allowlisted
+    /// account (`[oauth]` section) and `/mcp` requires a valid issued access token.
+    /// The `surgicalfs-oauth.json` sidecar (dashboard) overrides this at boot.
     #[serde(default = "default_oauth_mode")]
     pub oauth_mode: String,
 }
@@ -150,6 +155,48 @@ pub struct LoggingConfig {
     /// this on startup and every 5 minutes (`lifecycle::cleanup_old_log_files`).
     #[serde(default)]
     pub retention_days: u32,
+}
+
+/// Full-mode OAuth settings (`[oauth]`). Only read when `oauth_mode = "full"`.
+/// The `surgicalfs-oauth.json` sidecar (written by the dashboard) overrides the
+/// whole section at boot. `google_client_secret` is a secret: keep the TOML
+/// ACL-restricted, or set it from the dashboard (sidecar, owner-only ACL).
+#[derive(Clone, Default, Deserialize)]
+pub struct OAuthConfig {
+    /// Public origin the server is reached at, e.g. `https://mcp.example.com`
+    /// (no path, no trailing slash). Used as the OAuth issuer and to derive the
+    /// resource (`<issuer>/mcp`) and Google redirect URI
+    /// (`<issuer>/oauth/google/callback`).
+    #[serde(default)]
+    pub issuer: String,
+    /// Google Cloud "OAuth client ID" (type: Web application).
+    #[serde(default)]
+    pub google_client_id: String,
+    /// Google Cloud OAuth client secret.
+    #[serde(default)]
+    pub google_client_secret: String,
+    /// Google accounts allowed to authorize (verified email, case-insensitive).
+    #[serde(default)]
+    pub allowed_emails: Vec<String>,
+}
+
+/// Manual `Debug` so the client secret never reaches logs via `{:?}`.
+impl std::fmt::Debug for OAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthConfig")
+            .field("issuer", &self.issuer)
+            .field("google_client_id", &self.google_client_id)
+            .field(
+                "google_client_secret",
+                &if self.google_client_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("allowed_emails", &self.allowed_emails)
+            .finish()
+    }
 }
 
 /// Dashboard display settings (Phase 3). Informational only — does not affect
@@ -354,7 +401,7 @@ fn default_oauth_mode() -> String {
 }
 
 /// Accepted `[server] oauth_mode` values.
-pub const OAUTH_MODES: &[&str] = &["off", "auto_approve"];
+pub const OAUTH_MODES: &[&str] = &["off", "auto_approve", "full"];
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -464,6 +511,7 @@ impl Config {
             logging: LoggingConfig::default(),
             analytics: AnalyticsConfig::default(),
             dashboard: DashboardConfig::default(),
+            oauth: OAuthConfig::default(),
         })
     }
 

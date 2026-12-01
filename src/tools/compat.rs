@@ -653,6 +653,7 @@ mod tests {
             logging: Default::default(),
             analytics: Default::default(),
             dashboard: Default::default(),
+            oauth: Default::default(),
         }
     }
 

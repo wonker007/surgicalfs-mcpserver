@@ -143,6 +143,38 @@
       <div style="font-size:12px;color:var(--text-dim)">After changing the token, restart the server for it to take effect, then update your MCP client's Authorization header to match.</div>
     </div>
   </div>
+  <!-- Claude.ai OAuth (/admin/oauth — mode changes apply on restart) -->
+  <div class="section" id="oauthPanel">
+    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>Claude.ai OAuth</span>
+      <span id="oauthStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">—</span>
+    </div>
+    <div class="auth-box">
+      <div class="oauth-modes">
+        <label><input type="radio" name="oauthMode" value="off" onchange="oauthModeChanged()"> Off</label>
+        <label><input type="radio" name="oauthMode" value="auto_approve" onchange="oauthModeChanged()"> Auto-approve <span class="lim-key">no login · not authentication</span></label>
+        <label><input type="radio" name="oauthMode" value="full" onchange="oauthModeChanged()"> Full <span class="lim-key">Google sign-in</span></label>
+      </div>
+      <div id="oauthFullFields" class="limits-grid">
+        <label for="oaIssuer">Public URL <span class="lim-key">issuer</span></label>
+        <input id="oaIssuer" class="mini-select oa-input" placeholder="https://your-public-host" spellcheck="false">
+        <label for="oaClientId">Google client ID</label>
+        <input id="oaClientId" class="mini-select oa-input" placeholder="….apps.googleusercontent.com" spellcheck="false">
+        <label for="oaSecret">Google client secret</label>
+        <input id="oaSecret" class="mini-select oa-input" type="password" autocomplete="new-password">
+        <label for="oaEmails">Allowed Google accounts</label>
+        <input id="oaEmails" class="mini-select oa-input" placeholder="you@gmail.com, other@example.com" spellcheck="false">
+      </div>
+      <div id="oauthHints" class="oauth-hints"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+        <button class="srv-btn" onclick="oauthSave()">Save</button>
+        <button class="srv-btn" onclick="oauthClear()">Reset to Config</button>
+        <button class="srv-btn danger" id="oauthRevokeBtn" onclick="oauthRevokeAll()" title="Full mode only: invalidates every issued token immediately">Sign Out All Clients</button>
+      </div>
+      <div id="oauthResult"></div>
+      <div style="font-size:12px;color:var(--text-dim)">Saved to <code>surgicalfs-oauth.json</code>; mode and settings take effect after a server restart (Restart, top right). <b>Auto-approve</b> only satisfies Claude's connector check — anyone who can reach the server can connect. <b>Full</b> requires Google sign-in by an allowed account, and <code>/mcp</code> rejects requests without a valid token.</div>
+    </div>
+  </div>
   <!-- File size limits (applied live via /admin/limits — no restart) -->
   <div class="section" id="limitsPanel">
     <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">

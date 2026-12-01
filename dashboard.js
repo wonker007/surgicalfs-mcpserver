@@ -835,6 +835,94 @@ function limitsReset() {
     limitsPost({ action: 'reset' }, 'Reset to the config values (no restart needed).');
 }
 
+// ── Claude.ai OAuth (/admin/oauth — mode changes apply on restart) ──
+const OAUTH_LABEL = { off: 'off', auto_approve: 'auto-approve', full: 'full (Google)' };
+function oauthLabel(m) { return OAUTH_LABEL[m] || m; }
+function originOf(u) { try { return new URL(u).origin; } catch (e) { return ''; } }
+function oauthSelectedMode() {
+  const el = document.querySelector('input[name="oauthMode"]:checked');
+  return el ? el.value : 'off';
+}
+async function loadOAuth() {
+  try {
+    const d = await fetch('/admin/oauth', { headers: HEADERS }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+    renderOAuth(d, false);
+  } catch (e) { $('oauthStatus').textContent = 'status unavailable'; }
+}
+let OAUTH_STATIC = false; // effective static bearer token present (from /admin/oauth)
+function renderOAuth(d, keepForm) {
+  OAUTH_STATIC = !!d.static_auth_enabled;
+  const run = d.running, pend = d.pending;
+  const shown = pend || run || { mode: 'off', issuer: '', google_client_id: '', google_client_secret_set: false, allowed_emails: [] };
+  let s = 'running: ' + (run ? oauthLabel(run.mode) : 'n/a (stdio)');
+  if (d.full) s += ' · ' + d.full.clients + ' client(s), ' + d.full.active_refresh_tokens + ' active session(s)';
+  if (d.restart_required && pend) s += ' · pending: ' + oauthLabel(pend.mode) + ' — restart to apply';
+  const el = $('oauthStatus');
+  el.textContent = s;
+  el.style.color = (d.full && d.full.misconfigured) ? 'var(--danger)' : (d.restart_required ? 'var(--amber)' : '');
+  if (!keepForm) {
+    document.querySelectorAll('input[name="oauthMode"]').forEach(r => { r.checked = r.value === shown.mode; });
+    $('oaIssuer').value = shown.issuer || (d.tunnel_url ? originOf(d.tunnel_url) : '');
+    $('oaClientId').value = shown.google_client_id || '';
+    $('oaSecret').value = '';
+    $('oaSecret').placeholder = shown.google_client_secret_set ? '•••••• saved — leave blank to keep' : 'paste the client secret';
+    $('oaEmails').value = (shown.allowed_emails || []).join(', ');
+  }
+  $('oauthRevokeBtn').disabled = !d.full;
+  oauthModeChanged();
+  let hints = '';
+  if (d.full && d.full.misconfigured) hints += '<div style="color:var(--danger)">Full mode is misconfigured — every sign-in is refused: ' + escHtml(d.full.misconfigured) + '</div>';
+  if (d.persist_error) hints += '<div style="color:var(--danger)">' + escHtml(d.persist_error) + '</div>';
+  if (run && run.mode !== 'full' && !d.static_auth_enabled) hints += '<div style="color:var(--amber)">/mcp currently has no authentication of its own (protected only by your network/WAF rules).</div>';
+  if (run && run.mode === 'full' && d.static_auth_enabled) hints += '<div>The static MCP auth token is also accepted on /mcp alongside OAuth tokens.</div>';
+  if (d.pending_error) hints += '<div style="color:var(--danger)">Saved settings were ignored at boot: ' + escHtml(d.pending_error) + '</div>';
+  if (d.google_callback_url) hints += '<div>Google Cloud "Authorized redirect URI": <code>' + escHtml(d.google_callback_url) + '</code></div>';
+  if (d.waf_expression_hint) hints += '<div>Cloudflare WAF block rule: <code>' + escHtml(d.waf_expression_hint) + '</code></div>';
+  $('oauthHints').innerHTML = hints;
+}
+function oauthModeChanged() {
+  const full = oauthSelectedMode() === 'full';
+  $('oauthFullFields').style.opacity = full ? '1' : '0.55';
+}
+function oauthMsg(text, color) {
+  $('oauthResult').innerHTML = `<div style="color:${color};font-size:12.5px;margin:8px 0">${escHtml(text)}</div>`;
+}
+async function oauthPost(body, okText, keepForm) {
+  try {
+    const r = await fetch('/admin/oauth', {
+      method: 'POST', headers: { ...HEADERS, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error((await r.text()) || r.status);
+    const d = await r.json();
+    renderOAuth(d, keepForm);
+    if (d.persist_error) oauthMsg(d.persist_error, 'var(--danger)');
+    else oauthMsg(okText, 'var(--text-muted)');
+  } catch (e) { oauthMsg('Change failed: ' + (e && e.message), 'var(--danger)'); }
+}
+function oauthSave() {
+  const mode = oauthSelectedMode();
+  const body = {
+    action: 'set', mode,
+    issuer: $('oaIssuer').value.trim(),
+    google_client_id: $('oaClientId').value.trim(),
+    allowed_emails: $('oaEmails').value.split(/[,;\s]+/).map(x => x.trim()).filter(Boolean),
+  };
+  const secret = $('oaSecret').value;
+  if (secret) body.google_client_secret = secret;
+  if (mode === 'auto_approve' && !confirm('Auto-approve grants every sign-in WITHOUT a login — it is not authentication. Save anyway?')) return;
+  if (mode !== 'full' && !OAUTH_STATIC && !confirm('After the restart, /mcp will be UNAUTHENTICATED (no OAuth and no static token) — only your network/WAF rules will protect it. Continue?')) return;
+  oauthPost(body, 'Saved. Restart the server (Restart, top right) to apply.', false);
+}
+function oauthClear() {
+  if (confirm('Remove the dashboard OAuth settings? The surgicalfs.toml settings apply after the next restart'
+    + (OAUTH_STATIC ? '.' : ' — if that is not full mode, /mcp will be UNAUTHENTICATED.')))
+    oauthPost({ action: 'clear' }, 'Dashboard settings removed. Restart to apply the config file settings.', false);
+}
+function oauthRevokeAll() {
+  if (confirm('Sign out ALL Claude clients now? Every connected client must sign in with Google again.'))
+    oauthPost({ action: 'revoke_all' }, 'All clients signed out — effective immediately.', true);
+}
+
 // ── Init ──
 poll();
 loadReady(); // sets READ_ONLY, then loads the tool inventory
@@ -843,4 +931,5 @@ loadAnalytics(); // on-demand load (refreshed via the button, not the poll timer
 loadLogs();      // on-demand (Refresh button), loaded once at start
 loadAuth();      // auth status
 loadLimits();    // live file size limits
+loadOAuth();     // Claude.ai OAuth mode (restart-applied)
 setRefreshInterval(POLL_MS); // starts both the poll and tool-inventory timers

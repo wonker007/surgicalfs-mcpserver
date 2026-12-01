@@ -769,6 +769,209 @@ async fn admin_auth_post_handler(
     }
 }
 
+// ─── OAuth management (dashboard OAuth panel) ──────────────────────────────────
+//
+// Mode (off / auto_approve / full) + Google settings live in the
+// `surgicalfs-oauth.json` sidecar and apply on the NEXT restart (the routes and
+// the /mcp guard are built at boot). "Sign out all clients" is live. The Google
+// client secret is write-only: never returned, only reported as set/unset.
+
+/// Secret-free view of OAuth settings for the dashboard.
+fn oauth_view(s: &crate::state::OAuthSettings) -> serde_json::Value {
+    json!({
+        "mode": s.mode,
+        "issuer": s.issuer,
+        "google_client_id": s.google_client_id,
+        "google_client_secret_set": !s.google_client_secret.is_empty(),
+        "allowed_emails": s.allowed_emails,
+    })
+}
+
+/// Cloudflare WAF expression exempting exactly the browser-facing OAuth paths.
+fn oauth_waf_hint(mode: &str) -> serde_json::Value {
+    match mode {
+        "full" => json!("(not ip.src in {<provider ranges>}) and not (http.request.uri.path in {\"/authorize\" \"/oauth/google/callback\"})"),
+        "auto_approve" => json!("(not ip.src in {<provider ranges>}) and (http.request.uri.path ne \"/authorize\")"),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn oauth_status(shared: &SharedState) -> serde_json::Value {
+    let path = crate::state::oauth_sidecar_path(shared.config_snapshot.config_source.as_deref());
+    let running = shared.oauth.get();
+    let pending = crate::state::read_oauth_sidecar(&path);
+    let restart_required = match (&pending, running) {
+        (Ok(Some(p)), Some(rt)) => *p != rt.settings,
+        (Ok(Some(_)), None) => false, // stdio: OAuth is HTTP-only
+        _ => false,
+    };
+    let full = running.and_then(|rt| rt.full.as_ref()).map(|f| {
+        let (clients, refresh_tokens) = f.store.stats();
+        json!({
+            "misconfigured": f.misconfigured(),
+            "clients": clients,
+            "active_refresh_tokens": refresh_tokens,
+        })
+    });
+    // The issuer the operator is configuring (pending wins) drives the hints.
+    let target = match (&pending, running) {
+        (Ok(Some(p)), _) => Some(p.clone()),
+        (_, Some(rt)) => Some(rt.settings.clone()),
+        _ => None,
+    };
+    let (callback_url, waf_hint) = match &target {
+        Some(t) => (
+            (!t.issuer.is_empty()).then(|| {
+                format!(
+                    "{}{}",
+                    t.issuer.trim_end_matches('/'),
+                    crate::oauth::full::GOOGLE_CALLBACK_PATH
+                )
+            }),
+            oauth_waf_hint(&t.mode),
+        ),
+        None => (None, serde_json::Value::Null),
+    };
+    json!({
+        "running": running.map(|rt| oauth_view(&rt.settings)),
+        "running_source": running.map(|rt| rt.source),
+        "full": full,
+        "pending": match &pending {
+            Ok(Some(p)) => oauth_view(p),
+            _ => serde_json::Value::Null,
+        },
+        "pending_error": pending.as_ref().err(),
+        "restart_required": restart_required,
+        "google_callback_url": callback_url,
+        "waf_expression_hint": waf_hint,
+        "tunnel_url": shared.config_snapshot.tunnel_url,
+        // Effective static bearer (TOML or auth sidecar). Without one, any mode
+        // other than full leaves /mcp unauthenticated.
+        "static_auth_enabled": auth_status(shared).0,
+    })
+}
+
+/// `GET /admin/oauth` — running vs pending OAuth settings (secret-free).
+async fn admin_oauth_get_handler(
+    State(shared): State<Arc<SharedState>>,
+) -> Json<serde_json::Value> {
+    Json(oauth_status(&shared))
+}
+
+/// `POST /admin/oauth` request.
+#[derive(serde::Deserialize)]
+struct OAuthActionRequest {
+    action: String,
+    mode: Option<String>,
+    issuer: Option<String>,
+    google_client_id: Option<String>,
+    /// Absent or empty = keep the currently stored secret.
+    google_client_secret: Option<String>,
+    allowed_emails: Option<Vec<String>>,
+}
+
+/// `POST /admin/oauth` — `set` (validate + write the sidecar; restart to
+/// apply), `clear` (delete the sidecar → TOML settings on next boot), or
+/// `revoke_all` (live: rotate the token-signing key and drop every refresh
+/// token, so every Claude client must sign in again).
+async fn admin_oauth_post_handler(
+    State(shared): State<Arc<SharedState>>,
+    Json(req): Json<OAuthActionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let path = crate::state::oauth_sidecar_path(shared.config_snapshot.config_source.as_deref());
+    match req.action.as_str() {
+        "set" => {
+            // Base for omitted fields: the staged sidecar, else what's running.
+            let base = match crate::state::read_oauth_sidecar(&path) {
+                Ok(Some(p)) => p,
+                _ => shared
+                    .oauth
+                    .get()
+                    .map(|rt| rt.settings.clone())
+                    .unwrap_or_default(),
+            };
+            let mode = req.mode.unwrap_or(base.mode.clone());
+            if !crate::config::OAUTH_MODES.contains(&mode.as_str()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("mode must be one of {:?}", crate::config::OAUTH_MODES),
+                ));
+            }
+            let secret = match req.google_client_secret {
+                Some(s) if !s.is_empty() => s,
+                _ => base.google_client_secret.clone(),
+            };
+            let new = crate::state::OAuthSettings {
+                mode,
+                issuer: req
+                    .issuer
+                    .map(|i| i.trim().trim_end_matches('/').to_string())
+                    .unwrap_or(base.issuer),
+                google_client_id: req
+                    .google_client_id
+                    .map(|c| c.trim().to_string())
+                    .unwrap_or(base.google_client_id),
+                google_client_secret: secret,
+                allowed_emails: req
+                    .allowed_emails
+                    .map(|l| crate::oauth::full::normalized_emails(&l))
+                    .unwrap_or(base.allowed_emails),
+            };
+            if new.mode == "full" {
+                crate::oauth::full::validate(&new).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            }
+            crate::state::write_oauth_sidecar(&path, &new).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("write failed: {e}"),
+                )
+            })?;
+            tracing::info!(
+                mode = new.mode.as_str(),
+                "OAuth settings staged via dashboard (restart to apply)"
+            );
+            Ok(Json(oauth_status(&shared)))
+        }
+        "clear" => {
+            crate::state::clear_oauth_sidecar(&path).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("clear failed: {e}"),
+                )
+            })?;
+            Ok(Json(oauth_status(&shared)))
+        }
+        "revoke_all" => {
+            let Some(full) = shared.oauth.get().and_then(|rt| rt.full.clone()) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "full OAuth is not running; nothing to revoke".to_string(),
+                ));
+            };
+            let n = full.revoke_all();
+            tracing::warn!(
+                revoked_refresh_tokens = n,
+                "OAuth: all clients signed out via dashboard"
+            );
+            let persisted = full.store.persist().await;
+            let mut v = oauth_status(&shared);
+            v["revoked_refresh_tokens"] = json!(n);
+            if let Err(e) = persisted {
+                // Revocation is live in memory, but a restart would reload the
+                // old key/tokens from disk — tell the operator.
+                v["persist_error"] = json!(format!(
+                    "revoked in memory, but saving failed ({e}); a restart would restore the old sessions"
+                ));
+            }
+            Ok(Json(v))
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unknown action: {other}. Use 'set', 'clear', or 'revoke_all'."),
+        )),
+    }
+}
+
 // ─── Logging management (Phase 4) ──────────────────────────────────────────────
 
 /// The PENDING logging state recorded in the `surgicalfs-logging.json` sidecar,
@@ -1117,6 +1320,10 @@ pub fn control_router(shared: Arc<SharedState>, ctl_token: String, control_bind:
         .route(
             "/admin/limits",
             get(admin_limits_get_handler).post(admin_limits_post_handler),
+        )
+        .route(
+            "/admin/oauth",
+            get(admin_oauth_get_handler).post(admin_oauth_post_handler),
         )
         .route("/analytics", get(analytics_handler))
         .route("/analytics/export", get(analytics_export_handler))
@@ -1960,6 +2167,170 @@ mod tests {
             "auth sidecar should be removed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/admin/oauth`: stage → pending + restart_required, full-mode validation,
+    /// secret kept when omitted and NEVER returned, clear, revoke_all (409 unless
+    /// full is running; live when it is), and ctl auth required.
+    #[tokio::test]
+    async fn admin_oauth_lifecycle_and_no_secret_leak() {
+        use crate::state::OAuthSettings;
+        let dir = std::env::temp_dir().join(format!("sfs-ctl-oauth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = std::env::temp_dir().to_string_lossy().to_string();
+        let cfg = crate::config::Config::from_directories(vec![tmp]).unwrap();
+        let shared = Arc::new(SharedState::new(
+            &cfg,
+            Some(dir.join("surgicalfs.toml")),
+            None,
+        ));
+        let running = OAuthSettings {
+            mode: "auto_approve".into(),
+            ..Default::default()
+        };
+        assert!(shared
+            .oauth
+            .set(crate::oauth::Runtime {
+                settings: running,
+                source: "config",
+                full: None,
+            })
+            .is_ok());
+        let app = || control_router(shared.clone(), TOK.to_string(), "127.0.0.1:9787");
+        let post = |body: &str| post_req("/admin/oauth", Some(TOK), true, body);
+
+        // GET before any change.
+        let v = body_json(
+            app()
+                .oneshot(req("/admin/oauth", Some(TOK), true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["running"]["mode"], "auto_approve");
+        assert!(v["pending"].is_null());
+        assert_eq!(v["restart_required"], false);
+
+        // Full mode with an invalid issuer is refused (nothing written).
+        let resp = app()
+            .oneshot(post(r#"{"action":"set","mode":"full","issuer":"not-a-url","google_client_id":"g","google_client_secret":"s","allowed_emails":["me@example.com"]}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!dir.join("surgicalfs-oauth.json").exists());
+
+        // Valid full settings staged; the secret is never echoed.
+        let resp = app()
+            .oneshot(post(r#"{"action":"set","mode":"full","issuer":"https://mcp.example.com/","google_client_id":"g","google_client_secret":"TOP-SECRET","allowed_emails":["Me@Example.com"]}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("TOP-SECRET"), "secret leaked: {text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["pending"]["mode"], "full");
+        assert_eq!(v["pending"]["issuer"], "https://mcp.example.com");
+        assert_eq!(v["pending"]["google_client_secret_set"], true);
+        assert_eq!(v["pending"]["allowed_emails"][0], "me@example.com");
+        assert_eq!(v["restart_required"], true);
+        assert_eq!(
+            v["google_callback_url"],
+            "https://mcp.example.com/oauth/google/callback"
+        );
+
+        // Re-save without a secret keeps the stored one (and switching to auto
+        // keeps the Google settings for later).
+        let resp = app()
+            .oneshot(post(r#"{"action":"set","mode":"auto_approve"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stored = crate::state::read_oauth_sidecar(&dir.join("surgicalfs-oauth.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.mode, "auto_approve");
+        assert_eq!(stored.google_client_secret, "TOP-SECRET");
+        assert_eq!(stored.issuer, "https://mcp.example.com");
+
+        // revoke_all without full running → 409.
+        let resp = app()
+            .oneshot(post(r#"{"action":"revoke_all"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Clear → no pending.
+        let v = body_json(app().oneshot(post(r#"{"action":"clear"}"#)).await.unwrap()).await;
+        assert!(v["pending"].is_null());
+        assert!(!dir.join("surgicalfs-oauth.json").exists());
+
+        // Unknown mode / action → 400; no ctl auth → 401.
+        let resp = app()
+            .oneshot(post(r#"{"action":"set","mode":"bogus"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app().oneshot(post(r#"{"action":"nope"}"#)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app()
+            .oneshot(post_req(
+                "/admin/oauth",
+                None,
+                true,
+                r#"{"action":"clear"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// revoke_all is live when full mode is running.
+    #[tokio::test]
+    async fn admin_oauth_revoke_all_live() {
+        use crate::state::OAuthSettings;
+        let settings = OAuthSettings {
+            mode: "full".into(),
+            issuer: "https://mcp.example.com".into(),
+            google_client_id: "g".into(),
+            google_client_secret: "s".into(),
+            allowed_emails: vec!["me@example.com".into()],
+        };
+        let full = Arc::new(crate::oauth::full::FullState::new(
+            &settings,
+            crate::oauth::store::Store::in_memory(),
+        ));
+        let (tok, _) =
+            full.store
+                .mint_access_token("me@example.com", "c", "https://mcp.example.com/mcp");
+        let _rt = full.store.issue_refresh_token("c", "me@example.com");
+        assert!(full.check_bearer(Some(&format!("Bearer {tok}"))));
+        let shared = test_shared();
+        assert!(shared
+            .oauth
+            .set(crate::oauth::Runtime {
+                settings,
+                source: "sidecar",
+                full: Some(full.clone()),
+            })
+            .is_ok());
+        let app = control_router(shared, TOK.to_string(), "127.0.0.1:9787");
+        let v = body_json(
+            app.oneshot(post_req(
+                "/admin/oauth",
+                Some(TOK),
+                true,
+                r#"{"action":"revoke_all"}"#,
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(v["revoked_refresh_tokens"], 1);
+        assert_eq!(v["full"]["active_refresh_tokens"], 0);
+        assert!(!full.check_bearer(Some(&format!("Bearer {tok}"))));
     }
 
     #[tokio::test]

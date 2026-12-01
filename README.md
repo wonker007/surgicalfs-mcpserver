@@ -298,6 +298,25 @@ oauth_mode = "auto_approve"   # default: "off"
 
 > **This is not authentication.** Every authorization is approved without a login and `/mcp` does not validate the issued tokens. Keep network-level protection in place. `/authorize` is opened in the user's browser, so an IP-allowlist rule must exempt exactly that path — e.g. Cloudflare: `(not ip.src in {<provider ranges>}) and (http.request.uri.path ne "/authorize")`.
 
+**Full OAuth with Google sign-in** (`oauth_mode = "full"`) makes OAuth a real authentication boundary: `/authorize` redirects to Google, only the Google accounts you list can obtain a token, and `/mcp` rejects every request without a valid one (401 with `WWW-Authenticate` pointing at the protected-resource metadata, so clients re-authorize).
+
+```toml
+[server]
+oauth_mode = "full"
+
+[oauth]
+issuer = "https://your-public-host.example.com"   # public origin, no path
+google_client_id = "….apps.googleusercontent.com"
+google_client_secret = "…"                         # or set it in the dashboard
+allowed_emails = ["you@gmail.com"]
+```
+
+One-time Google setup: in Google Cloud Console create an **OAuth client ID** of type *Web application* with the authorized redirect URI `<issuer>/oauth/google/callback` (consent screen scopes `openid`, `email`). With an IP allowlist in front, exempt exactly the two browser-facing paths: `(not ip.src in {<provider ranges>}) and not (http.request.uri.path in {"/authorize" "/oauth/google/callback"})`.
+
+Security properties: PKCE (S256) on both the client→SurgicalFS and SurgicalFS→Google legs; the sign-in is bound to the starting browser by an HttpOnly SameSite cookie and an OIDC nonce; the Google ID token is obtained server-to-server over TLS and its issuer, audience, expiry, nonce and `email_verified` are checked before the (ASCII-only) email is matched against the allowlist; after a successful sign-in a **consent page** names the requesting connector and requires an explicit *Allow* (frame-blocked, same-browser POST), so a link someone sends you can't silently authorize their connector; authorization codes are single-use and bound to the registered client and redirect URI (`iss` is returned per RFC 9207); access tokens are HMAC-SHA256-signed with a 1-hour lifetime; refresh tokens (30 days) are stored only as SHA-256 hashes, rotate on every use, and replaying an already-rotated one revokes its whole token family. A misconfigured full mode — including an unreadable `surgicalfs-oauth.json` — fails closed (no sign-ins, `/mcp` rejects OAuth tokens) instead of failing to start or falling back to a weaker mode. State lives next to the config: `surgicalfs-oauth.json` (dashboard settings, holds the client secret) and `surgicalfs-oauth-store.json` (signing key, registered clients, refresh-token hashes) — both git-ignored.
+
+The dashboard's **Claude.ai OAuth** panel switches between Off / Auto-approve / Full and edits the Google settings (the secret is write-only); changes apply on the next restart. **Sign Out All Clients** rotates the signing key and revokes every refresh token immediately.
+
 Every HTTP request on the data plane is also recorded in the structured log (`target: "access"`: method, path, status, client IP, user-agent, MCP protocol version — never bodies, query strings, or token values), which makes connector failures diagnosable by path.
 
 See `surgicalfs.toml.example` for the full `[server]` configuration reference, including `request_timeout_secs` and `max_concurrent_requests`.
@@ -324,6 +343,8 @@ HTTP mode starts a second listener for operator monitoring and control (default 
 | `/admin/logging` | POST | Enable or disable file logging (sidecar override) |
 | `/admin/limits` | GET | Live file-size limits (`max_file_size`, `max_pdf_file_size`) and config defaults |
 | `/admin/limits` | POST | Set limits live — no restart — or reset to config (sidecar override) |
+| `/admin/oauth` | GET | Claude.ai OAuth mode (running vs staged), Google settings (secret never returned), full-mode stats |
+| `/admin/oauth` | POST | Stage mode/Google settings (restart to apply), reset to config, or sign out all clients (live) |
 | `/logs` | GET | Structured log file list + tail of current log |
 | `/logs/download` | GET | Download a specific log file |
 | `/analytics` | GET | Aggregated analytics (session/day/week/month rollups) |
@@ -601,7 +622,7 @@ This ensures that even if a tool produces a large result, the context window imp
 ```bash
 cargo build              # Debug build
 cargo build --release    # Optimized, stripped, LTO-enabled release build
-cargo test               # Run all tests (~408 tests)
+cargo test               # Run all tests (~431 tests)
 cargo clippy             # Lint (zero warnings policy)
 cargo fmt                # Format
 cargo audit              # Dependency vulnerability scan (zero advisories)

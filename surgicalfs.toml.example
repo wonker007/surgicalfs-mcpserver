@@ -68,6 +68,14 @@
 #     (not ip.src in {<anthropic ranges>}) and (http.request.uri.path ne "/authorize")
 #   Redirect URIs are restricted to Claude's callbacks and loopback addresses.
 #   Leave auth_token empty with auto_approve (OAuth clients can't send it).
+# - "full": REAL authentication. /authorize sends the user to Google sign-in and
+#   only the accounts in [oauth] allowed_emails get a token; /mcp rejects any
+#   request without a valid token (401 + WWW-Authenticate). Configure [oauth]
+#   below. Both browser-facing paths must be exempted from an IP allowlist:
+#     (not ip.src in {<anthropic ranges>}) and not (http.request.uri.path in {"/authorize" "/oauth/google/callback"})
+#   A non-empty auth_token is still accepted on /mcp alongside OAuth tokens.
+# The dashboard's "Claude.ai OAuth" panel can switch modes and edit [oauth]
+# (saved to surgicalfs-oauth.json, which overrides this file; restart to apply).
 # oauth_mode = "off"
 
 # Per-request timeout in seconds (default: 120).
@@ -269,3 +277,27 @@ truncation_mode = "smart"
 # see the end-to-end path (Claude.ai -> CF edge -> cloudflared -> local binds).
 # Empty (default) = the trace shows only the local bind addresses.
 # tunnel_url = "https://your-tunnel-host.example.com/mcp"
+
+[oauth]
+# ============================================================================
+# FULL OAUTH — GOOGLE SIGN-IN (only used when [server] oauth_mode = "full")
+# ============================================================================
+# One-time Google setup (console.cloud.google.com):
+#   1. APIs & Services -> OAuth consent screen: External; add your account as a
+#      test user (or publish the app). Scopes: openid, email.
+#   2. Credentials -> Create credentials -> OAuth client ID -> Web application.
+#      Authorized redirect URI: <issuer>/oauth/google/callback
+#   3. Copy the client ID and secret here (or into the dashboard OAuth panel).
+#
+# Public origin the server is reached at (no path, no trailing slash). Used as
+# the OAuth issuer; the resource is <issuer>/mcp.
+# issuer = "https://your-public-host.example.com"
+#
+# google_client_id = "1234567890-abc.apps.googleusercontent.com"
+#
+# SECRET: keep this file ACL-restricted, or set it from the dashboard instead
+# (stored in surgicalfs-oauth.json with an owner-only ACL).
+# google_client_secret = ""
+#
+# Google accounts allowed to sign in (verified email, case-insensitive).
+# allowed_emails = ["you@gmail.com"]

@@ -37,6 +37,10 @@ pub struct AppState {
     /// (REP-DRAFT-A). `Peer` is `Clone`, so we clone it per request.
     pub peer: Peer<RoleServer>,
     pub auth_token: String,
+    /// Full-mode OAuth guard (`oauth_mode = "full"`). When `Some`, `/mcp`
+    /// requires a valid OAuth access token — OR the static `auth_token` when one
+    /// is configured (so header-capable clients keep working).
+    pub oauth_guard: Option<std::sync::Arc<crate::oauth::full::FullState>>,
 }
 
 /// Data-plane access log (middleware on the `/mcp` + `/health` router). One
@@ -123,8 +127,26 @@ pub async fn mcp_handler(
     // Auth is checked inline (not via middleware) to avoid the axum state-type
     // conflict between a `State<String>` middleware and a `State<AppState>` route.
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !bearer_ok(&state.auth_token, auth_header) {
-        return (StatusCode::UNAUTHORIZED, "Missing or invalid bearer token").into_response();
+    match &state.oauth_guard {
+        Some(guard) => {
+            // Full OAuth: an empty static token must NOT mean "open" here.
+            let static_ok =
+                !state.auth_token.is_empty() && bearer_ok(&state.auth_token, auth_header);
+            if !static_ok && !guard.check_bearer(auth_header) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, guard.www_authenticate())],
+                    "Missing or invalid bearer token",
+                )
+                    .into_response();
+            }
+        }
+        None => {
+            if !bearer_ok(&state.auth_token, auth_header) {
+                return (StatusCode::UNAUTHORIZED, "Missing or invalid bearer token")
+                    .into_response();
+            }
+        }
     }
 
     let request: Value = match serde_json::from_str(&body) {
@@ -366,8 +388,79 @@ mod tests {
             server: std::sync::Arc::new(server::SurgicalFsServer::new(cfg, pg)),
             peer,
             auth_token: auth_token.to_string(),
+            oauth_guard: None,
         };
         (state, rs)
+    }
+
+    /// Full-mode OAuth guard: no/garbage token → 401 + WWW-Authenticate
+    /// pointing at the PRM; a valid issued token passes; an empty static token
+    /// does NOT open /mcp; a configured static token still works; a token whose
+    /// subject is no longer allowlisted is rejected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_oauth_guard_on_mcp() {
+        let settings = crate::state::OAuthSettings {
+            mode: "full".into(),
+            issuer: "https://mcp.example.com".into(),
+            google_client_id: "gid".into(),
+            google_client_secret: "gsecret".into(),
+            allowed_emails: vec!["me@example.com".into()],
+        };
+        let guard = std::sync::Arc::new(crate::oauth::full::FullState::new(
+            &settings,
+            crate::oauth::store::Store::in_memory(),
+        ));
+        let (good, _) =
+            guard
+                .store
+                .mint_access_token("me@example.com", "cid", "https://mcp.example.com/mcp");
+        let (stranger, _) =
+            guard
+                .store
+                .mint_access_token("x@example.com", "cid", "https://mcp.example.com/mcp");
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+        let (mut state, _rs) = build_state("").await;
+        state.oauth_guard = Some(guard.clone());
+        let resp = mcp_handler(State(state.clone()), header_map(None), body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let www = resp.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(www.contains(
+            "resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\""
+        ));
+        assert_eq!(
+            call(&state, Some("Bearer garbage"), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&state, Some(&format!("Bearer {stranger}")), body)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&state, Some(&format!("Bearer {good}")), body).await.0,
+            StatusCode::OK
+        );
+
+        // Static bearer still accepted alongside OAuth when configured.
+        let (mut state, _rs2) = build_state("static-secret").await;
+        state.oauth_guard = Some(guard);
+        assert_eq!(
+            call(&state, Some("Bearer static-secret"), body).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&state, Some(&format!("Bearer {good}")), body).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&state, Some("Bearer nope"), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     async fn call(state: &AppState, auth: Option<&str>, body: &str) -> (StatusCode, Value) {

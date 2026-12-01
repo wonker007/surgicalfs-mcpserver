@@ -14,3 +14,7 @@ surgicalfs-auth.token
 surgicalfs-logging.json
 # File-size-limits sidecar (dashboard /admin/limits) — runtime state, never git-tracked.
 surgicalfs-limits.json
+# OAuth sidecar (dashboard) — holds the Google client SECRET; never git-tracked.
+surgicalfs-oauth.json
+# OAuth store — token-signing key, registered clients, refresh-token hashes.
+surgicalfs-oauth-store.json

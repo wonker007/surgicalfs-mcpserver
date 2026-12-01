@@ -1,33 +1,30 @@
-//! OAuth 2.1 authorization-server surface for the HTTP data plane — AUTO-APPROVE
-//! mode (`[server] oauth_mode = "auto_approve"`).
+//! OAuth 2.1 authorization-server surface for the HTTP data plane.
 //!
-//! Why this exists: since ~Oct 2026 the Claude.ai custom-connector validator
-//! sends `initialize`, gets a 200, and then runs OAuth discovery anyway —
-//! protected-resource metadata → authorization-server metadata → dynamic client
-//! registration at `/register` — failing with "Couldn't register with … sign-in
-//! service" when the server offers none (anthropics/claude-ai-mcp #1202, #457).
-//! This module offers that surface so the validator can complete its flow.
+//! Three modes (`[server] oauth_mode`, overridable by the `surgicalfs-oauth.json`
+//! sidecar the dashboard writes; restart required):
+//! - `off` (default): no OAuth routes, discovery probes 404.
+//! - `auto_approve` (this file): the Claude.ai connector validator insists on
+//!   OAuth discovery + dynamic client registration even for open servers
+//!   (anthropics/claude-ai-mcp #1202), so this serves that surface and approves
+//!   every authorization WITHOUT a login. `/mcp` does not check the tokens — NOT
+//!   an auth boundary; the edge IP allowlist stays the boundary.
+//! - `full` (`full.rs` + `store.rs`): real OAuth — `/authorize` requires Google
+//!   sign-in by an allowlisted account, and `/mcp` requires a valid access token.
 //!
-//! SECURITY: auto-approve issues an authorization code to every well-formed
-//! request with NO login, and `/mcp` does NOT validate the resulting bearer
-//! (the stub stores no tokens). It adds no protection over an open server; the
-//! Cloudflare edge IP allowlist remains the boundary. A real login step (e.g.
-//! upstream Google sign-in or a passphrase) plus token validation on `/mcp`
-//! must replace `authorize` before this can be relied on as authentication.
+//! Shared hardening (both modes): PKCE S256 required, single-use 5-minute codes,
+//! exact `redirect_uri` match between `/authorize` and `/token`, and redirect URIs
+//! limited to Claude's exact callbacks (`CLAUDE_CALLBACKS`) or a strictly parsed
+//! loopback authority — `/authorize` can never act as an open redirector.
 //!
-//! What IS enforced, so the flow is a faithful OAuth 2.1 round trip: PKCE S256
-//! (required), single-use authorization codes with a 5-minute TTL, and an exact
-//! `redirect_uri` match between `/authorize` and `/token`. Redirect URIs must be
-//! one of Claude's exact OAuth callbacks (`CLAUDE_CALLBACKS`) or a loopback
-//! `http://` URI (Claude Code / local clients) — so `/authorize` can never act as
-//! an open redirector or hand a code to a third-party site.
-//!
-//! Endpoints (all on the public data plane, beside `/mcp`):
+//! Auto-approve endpoints (all on the public data plane, beside `/mcp`):
 //! - `GET /.well-known/oauth-protected-resource[/mcp]` — RFC 9728 metadata
 //! - `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata
 //! - `POST /register` — RFC 7591 dynamic client registration (stateless)
 //! - `GET /authorize` — auto-approves; 302 back to `redirect_uri` with a code
 //! - `POST /token` — `authorization_code` (PKCE-verified) and `refresh_token`
+
+pub mod full;
+pub mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,6 +56,38 @@ const CLAUDE_CALLBACKS: &[&str] = &[
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
 ];
+
+/// Resolve the boot-time OAuth settings: the sidecar (if present and valid)
+/// overrides `[server] oauth_mode` + `[oauth]`. Returns the settings and their
+/// source (`"sidecar"` | `"config"`). A corrupt sidecar is logged by the caller
+/// and ignored (TOML wins).
+pub fn resolve_settings(
+    toml_mode: &str,
+    toml: &crate::config::OAuthConfig,
+    sidecar: Option<crate::state::OAuthSettings>,
+) -> (crate::state::OAuthSettings, &'static str) {
+    match sidecar {
+        Some(s) => (s, "sidecar"),
+        None => (
+            crate::state::OAuthSettings {
+                mode: toml_mode.to_string(),
+                issuer: toml.issuer.clone(),
+                google_client_id: toml.google_client_id.clone(),
+                google_client_secret: toml.google_client_secret.clone(),
+                allowed_emails: toml.allowed_emails.clone(),
+            },
+            "config",
+        ),
+    }
+}
+
+/// What the running server booted with — read by the dashboard (`/admin/oauth`).
+pub struct Runtime {
+    pub settings: crate::state::OAuthSettings,
+    pub source: &'static str,
+    /// `Some` only in full mode (stats + "sign out all clients").
+    pub full: Option<Arc<full::FullState>>,
+}
 
 struct PendingCode {
     redirect_uri: String,

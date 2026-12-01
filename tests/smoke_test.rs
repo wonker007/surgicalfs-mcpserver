@@ -172,6 +172,7 @@ fn make_config(allowed: &Path) -> Config {
         logging: Default::default(),
         analytics: Default::default(),
         dashboard: Default::default(),
+        oauth: Default::default(),
     }
 }
 

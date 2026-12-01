@@ -48,7 +48,7 @@ pub fn write_ctl_token(path: &Path, token: &str) -> std::io::Result<()> {
 /// Access Denied. `(M)` keeps the file owner-only (others get nothing once
 /// inheritance is stripped) while allowing the owner to rewrite it.
 #[cfg(windows)]
-fn restrict_owner_acl(path: &Path) {
+pub(crate) fn restrict_owner_acl(path: &Path) {
     let username = std::env::var("USERNAME").unwrap_or_default();
     if username.is_empty() {
         tracing::warn!(
@@ -85,7 +85,7 @@ fn restrict_owner_acl(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn restrict_owner_acl(_path: &Path) {}
+pub(crate) fn restrict_owner_acl(_path: &Path) {}
 
 /// Determine the token file path: next to the config file if provided,
 /// otherwise in the system temp dir.
@@ -386,9 +386,142 @@ pub fn clear_limits_sidecar(path: &Path) -> std::io::Result<()> {
     }
 }
 
+// ─── OAuth sidecar (dashboard OAuth panel) ─────────────────────────────────────
+//
+// `surgicalfs-oauth.json` next to the config overrides `[server] oauth_mode` and
+// the whole `[oauth]` section at boot (restart required — the OAuth routes and
+// the `/mcp` guard are built in `run_http`). Holds the Google client SECRET, so
+// it gets the owner-only ACL like the auth sidecar. Only the server process (the
+// service, via the dashboard) should write it: a copy written by another account
+// can end up unwritable for the service account.
+
+/// Effective OAuth settings — the sidecar's on-disk shape and the resolved
+/// boot-time settings. `mode` ∈ `config::OAUTH_MODES`.
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OAuthSettings {
+    pub mode: String,
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub google_client_id: String,
+    #[serde(default)]
+    pub google_client_secret: String,
+    #[serde(default)]
+    pub allowed_emails: Vec<String>,
+}
+
+/// Manual `Debug` so the client secret never reaches logs via `{:?}`.
+impl std::fmt::Debug for OAuthSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthSettings")
+            .field("mode", &self.mode)
+            .field("issuer", &self.issuer)
+            .field("google_client_id", &self.google_client_id)
+            .field(
+                "google_client_secret_set",
+                &!self.google_client_secret.is_empty(),
+            )
+            .field("allowed_emails", &self.allowed_emails)
+            .finish()
+    }
+}
+
+/// Derive the OAuth sidecar path: next to the config file, or in the temp dir.
+pub fn oauth_sidecar_path(config_path: Option<&Path>) -> PathBuf {
+    if let Some(cfg) = config_path {
+        if let Some(parent) = cfg.parent() {
+            return parent.join("surgicalfs-oauth.json");
+        }
+    }
+    std::env::temp_dir().join("surgicalfs-oauth.json")
+}
+
+/// Derive the OAuth store path (registered clients, refresh-token HASHES, the
+/// access-token signing key): next to the config file, or in the temp dir.
+pub fn oauth_store_path(config_path: Option<&Path>) -> PathBuf {
+    if let Some(cfg) = config_path {
+        if let Some(parent) = cfg.parent() {
+            return parent.join("surgicalfs-oauth-store.json");
+        }
+    }
+    std::env::temp_dir().join("surgicalfs-oauth-store.json")
+}
+
+/// Write the OAuth sidecar atomically (`.tmp` → rename), owner-only ACL.
+pub fn write_oauth_sidecar(path: &Path, settings: &OAuthSettings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json)?;
+    std::fs::rename(&tmp, path)?;
+    restrict_owner_acl(path);
+    Ok(())
+}
+
+/// Read the OAuth sidecar. `Ok(None)` when absent (use the TOML settings);
+/// `Err` when present but unreadable/corrupt or carrying an unknown mode (the
+/// caller logs it and falls back to the TOML settings).
+pub fn read_oauth_sidecar(path: &Path) -> Result<Option<OAuthSettings>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let s: OAuthSettings =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if !crate::config::OAUTH_MODES.contains(&s.mode.as_str()) {
+        return Err(format!(
+            "unknown oauth mode '{}' in {}",
+            s.mode,
+            path.display()
+        ));
+    }
+    Ok(Some(s))
+}
+
+/// Delete the OAuth sidecar (reset to the TOML settings on next boot).
+pub fn clear_oauth_sidecar(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_sidecar_roundtrip_and_errors() {
+        let dir = std::env::temp_dir().join(format!("sfs-oauth-sc-{}", std::process::id()));
+        let path = dir.join("surgicalfs-oauth.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_oauth_sidecar(&path), Ok(None));
+        let s = OAuthSettings {
+            mode: "full".into(),
+            issuer: "https://mcp.example.com".into(),
+            google_client_id: "id.apps.googleusercontent.com".into(),
+            google_client_secret: "shh".into(),
+            allowed_emails: vec!["me@example.com".into()],
+        };
+        write_oauth_sidecar(&path, &s).unwrap();
+        assert_eq!(read_oauth_sidecar(&path), Ok(Some(s.clone())));
+        assert!(
+            !format!("{s:?}").contains("shh"),
+            "Debug must not leak the secret"
+        );
+        std::fs::write(&path, r#"{"mode":"bogus"}"#).unwrap();
+        assert!(read_oauth_sidecar(&path).is_err());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_oauth_sidecar(&path).is_err());
+        clear_oauth_sidecar(&path).unwrap();
+        clear_oauth_sidecar(&path).unwrap(); // idempotent
+        assert_eq!(read_oauth_sidecar(&path), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn token_is_43_chars_url_safe_base64() {
