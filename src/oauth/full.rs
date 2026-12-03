@@ -1,33 +1,62 @@
 //! Full-mode OAuth 2.1 (`oauth_mode = "full"`): a real authorization server
-//! whose login step is delegated to Google, plus the bearer guard for `/mcp`.
+//! whose login step is delegated to operator-configured sign-in providers
+//! (`providers/`), plus the bearer guard for `/mcp`.
 //!
-//! Flow (Claude.ai connector):
+//! Browser-facing paths are exactly `/authorize` and `/oauth/{provider}/callback`
+//! (operators exempt these in their firewall).
+//!
+//! Flow (any MCP client):
 //! 1. Discovery: PRM + AS metadata, issuer = the configured public origin.
-//! 2. `POST /register` → client stored (secret hashed for confidential clients).
-//! 3. `GET /authorize` (user's browser): client, exact registered redirect_uri
-//!    and PKCE S256 checked → a pending transaction is bound to the browser with an
-//!    HttpOnly cookie → 302 to Google (`openid email`, its own PKCE + nonce).
-//! 4. `GET /oauth/google/callback` (browser): transaction looked up by `state`
-//!    AND matched to the cookie (login-CSRF / code-injection defence) → Google
-//!    code exchanged server-side (TLS to Google's token endpoint, so per OIDC
-//!    Core §3.1.3.7 the ID token's TLS-authenticated origin stands in for a
-//!    signature check) → claims checked: iss, aud, exp, nonce, email_verified,
-//!    email ∈ allowlist → only then is OUR code issued and the browser
-//!    redirected to the client with `code`, `state` and `iss` (RFC 9207).
-//!    A disallowed account gets a 403 page — never a redirect.
-//! 5. `POST /token`: client authenticated (secret if confidential), code
-//!    single-use + bound to client and redirect_uri, PKCE verified → HMAC-signed
-//!    access token (1h) + hashed, rotating refresh token (30d).
-//! 6. `/mcp`: `Authorization: Bearer` must verify (signature, expiry, audience,
-//!    subject still allowlisted); otherwise 401 + `WWW-Authenticate` pointing at
-//!    the protected-resource metadata so the client re-authorizes.
+//! 2. `POST /register` → a STATELESS sealed `client_id` (nothing stored; see
+//!    `store.rs`); it becomes established — stored, persisted — at its first
+//!    code redemption. Its redirect URIs must pass the LIVE policy;
+//!    refused-but-unambiguous URIs become "app requests" on the dashboard.
+//!    `GET /authorize?invite[=CODE]` shows an invite (changes nothing); its
+//!    button `POST /authorize` (`invite` only) claims it for this browser
+//!    (invite cookie) — the only pages where a code can ever be typed.
+//! 3. `GET /authorize` (user's browser): client, exact registered redirect_uri,
+//!    policy and PKCE S256 checked → a pending transaction bound to the
+//!    browser by a random BINDER cookie (`__Host-sfs_oauth_txn` on https; the
+//!    transaction stores only its SHA-256) → one active provider: 302 to it;
+//!    several: a chooser page linking `/authorize?txn=…&provider=…`.
+//! 4. `GET /authorize?txn&provider`: the binder cookie must match; the provider
+//!    is bound to the transaction with a fresh nonce + PKCE verifier → 302 to
+//!    it (`state` = txn id). An unavailable provider shows an error page and
+//!    keeps the transaction so another provider can be chosen.
+//! 5. `GET /oauth/{provider}/callback`: transaction looked up by `state`
+//!    (single use) AND matched to the binder cookie (login-CSRF / code
+//!    injection) AND the path's provider must be the bound one (mix-up) → the
+//!    provider exchanges its code server-side → `VerifiedIdentity`.
+//!    - Not on the live list: NEVER admitted here (R1). The attempt is
+//!      recorded (informational) and a 403 page names the account (honest
+//!      display + issuer incl. tenant) with a sealed, browser-bound ticket:
+//!      "Add this account and continue" when this browser holds a claimed
+//!      invite, else "open the invite link in this browser, then Continue".
+//!    - Allowed: a consent page; an invite this browser holds is dropped.
+//! 6. `POST /oauth/{provider}/callback` with `ticket` (Add / Continue) — the
+//!    ONLY admission path: MAC, expiry, epoch, provider, browser binding,
+//!    client + redirect URI re-checked; an invite claimed by THIS browser
+//!    (checked before the lock, decided under it) admits the pinned
+//!    identity, then the consent page.
+//! 7. `POST /oauth/{provider}/callback` with `consent` (decision): binder
+//!    cookie, checkbox + 1.5 s dwell, epoch + identity + client + redirect URI
+//!    re-checked → only now is OUR code issued and the browser redirected to
+//!    the client with `code`, `state` and `iss` (RFC 9207).
+//! 8. `POST /token`: client authenticated (secret if confidential), code
+//!    single-use + bound to client and redirect_uri, PKCE verified, identity +
+//!    redirect URI re-checked → HMAC-signed access token (1h) + hashed,
+//!    rotating refresh token (30d), both bound to the redirect URI.
+//! 9. `/mcp`: `Authorization: Bearer` must verify (signature, expiry, audience;
+//!    provider running and not blocked; client established and still listing
+//!    the grant's redirect URI, which the live policy still allows; identity
+//!    still on the live list); otherwise 401 + `WWW-Authenticate`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -35,90 +64,110 @@ use axum::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 
-use super::store::{ct_eq, sha256_hex, Store};
+use super::pages;
+use super::policy::{self, Policy, SignIn};
+use super::providers::{self, Provider, ProviderError};
+use super::store::{ct_eq, sha256_hex, Client, Store, TokenIdentity};
+use super::writer::SettingsWriter;
 use super::{
-    no_store_json, oauth_error, pkce_s256_matches, random_token, redirect_uri_allowed,
-    redirect_with, truncate, CODE_TTL, MAX_BODY_BYTES, MAX_PENDING_CODES, SCOPE,
+    challenge_shape_ok, no_store_json, oauth_error, pkce_s256_matches, random_token, redirect_with,
+    requested_redirect_uris, truncate, CODE_TTL, MAX_BODY_BYTES, MAX_PENDING_CODES, SCOPE,
 };
-use crate::state::OAuthSettings;
+use crate::state::{IdentityEntry, OAuthSettings};
 
-pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
-/// Path of the Google redirect URI (relative to the issuer).
-pub const GOOGLE_CALLBACK_PATH: &str = "/oauth/google/callback";
-/// How long the user has to finish the Google sign-in.
+/// How long the user has to finish the sign-in.
 const TXN_TTL: Duration = Duration::from_secs(600);
-const TXN_COOKIE: &str = "sfs_oauth_txn";
-/// Allowed clock skew for ID-token `iat`.
-const CLOCK_SKEW_SECS: i64 = 300;
+/// Binder cookie on plain-http loopback issuers.
+const COOKIE_PLAIN: &str = "sfs_oauth_txn";
+/// Binder cookie on https issuers (`__Host-`: Secure, Path=/, no Domain).
+const COOKIE_HOST: &str = "__Host-sfs_oauth_txn";
+/// Max concurrent sign-ins per client (anyone can start one at `/authorize`;
+/// the oldest is evicted rather than refusing new ones, so a flood can't lock
+/// the operator out).
+const MAX_TXNS_PER_CLIENT: usize = 10;
+/// Pending consent pages (only created after an allowed sign-in).
+const MAX_CONSENTS: usize = 100;
+/// Max configured providers.
+pub const MAX_PROVIDERS: usize = 16;
+/// The server refuses an Allow sooner than this after the consent page was
+/// rendered (F5; the page also CSS-disables Allow for 1 s).
+const CONSENT_DWELL: Duration = Duration::from_millis(1500);
+/// Enrolment tickets (denied page → Continue) are valid this long.
+const TICKET_TTL_SECS: i64 = 600;
+/// Remembered nonces of tickets that already enrolled (only created by a
+/// successful, invite-gated enrolment — not attacker-floodable).
+const MAX_USED_TICKETS: usize = 1000;
+const TICKET_MAC_PREFIX: &str = "sfs-enrol.";
+/// Largest sealed ticket `open` accepts. Every ticket field is bounded
+/// (client id ≤ 1024, redirect URI ≤ 512, state ≤ 512 VSCHAR, issuer ≤ 512,
+/// subject ≤ 255, email ≤ 254, names ≤ 100 chars), so a real ticket always
+/// fits (asserted by `max_size_ticket_fits_the_open_limit`).
+const MAX_TICKET_LEN: usize = 8192;
+/// Invite cookie on https issuers / on loopback http issuers.
+const INVITE_COOKIE_HOST: &str = "__Host-sfs_invite";
+const INVITE_COOKIE_PLAIN: &str = "sfs_invite";
+/// RFC 6749 `state`: VSCHAR (%x20-7E), at most this many bytes.
+const MAX_STATE_LEN: usize = 512;
 
-/// Validate Full-mode settings; `Ok` returns the normalized issuer.
+/// `state` from the client: printable ASCII (VSCHAR), ≤ 512 bytes (N5).
+fn state_ok(s: &str) -> bool {
+    s.len() <= MAX_STATE_LEN && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+type HmacSha256 = Hmac<sha2::Sha256>;
+
+/// The browser-facing callback path of a provider.
+pub fn callback_path(provider_id: &str) -> String {
+    format!("/oauth/{provider_id}/callback")
+}
+
+/// Validate full-mode settings; `Ok` returns the normalized issuer. Requires a
+/// valid issuer and at least one enabled, complete provider. Zero identities
+/// and zero allowed apps are VALID (first-run state: the dashboard's Requests
+/// queues fill them).
 pub fn validate(s: &OAuthSettings) -> Result<String, String> {
-    let issuer = s.issuer.trim().trim_end_matches('/').to_string();
-    let origin_ok = |rest: &str| {
-        !rest.is_empty()
-            && !rest.contains(['/', '?', '#', '@', '\\', ' '])
-            && rest.bytes().all(|b| b.is_ascii_graphic())
-    };
-    let ok = if let Some(rest) = issuer.strip_prefix("https://") {
-        origin_ok(rest)
-    } else if let Some(rest) = issuer.strip_prefix("http://") {
-        // Plain http only for local testing: the host must be EXACTLY loopback
-        // (optionally with a numeric port) — not `127.0.0.1.evil.com`.
-        let host = match rest.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => rest,
-        };
-        origin_ok(rest) && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-    } else {
-        false
-    };
-    if !ok {
-        return Err(
-            "issuer must be the public origin, e.g. https://mcp.example.com (no path)".into(),
-        );
+    let issuer = super::validate_issuer(&s.issuer)?;
+    validate_providers(&s.providers)?;
+    if !s
+        .providers
+        .iter()
+        .map(providers::normalize_provider)
+        .any(|p| p.enabled)
+    {
+        return Err("full mode needs at least one enabled sign-in provider".into());
     }
-    if s.google_client_id.trim().is_empty() {
-        return Err("google_client_id is required".into());
+    for u in &s.allowed_redirect_uris {
+        policy::allowlist_eligible(u).map_err(|e| format!("allowed_redirect_uris: {e}"))?;
     }
-    if s.google_client_secret.is_empty() {
-        return Err("google_client_secret is required".into());
-    }
-    let emails = normalized_emails(&s.allowed_emails);
-    if emails.is_empty() {
-        return Err("allowed_emails must list at least one Google account".into());
-    }
-    if let Some(bad) = emails.iter().find(|e| !email_shape_ok(e)) {
-        return Err(format!(
-            "invalid email in allowed_emails (ASCII addresses only): {bad}"
-        ));
+    for i in &s.identities {
+        policy::validate_identity(i)?;
     }
     Ok(issuer)
 }
 
-/// `local@domain`, printable ASCII only. Non-ASCII addresses are refused
-/// outright so Unicode case folding (e.g. U+212A KELVIN SIGN → `k`) can never
-/// make a lookalike address match an allowlist entry.
-fn email_shape_ok(e: &str) -> bool {
-    e.bytes().all(|b| b.is_ascii_graphic())
-        && e.split_once('@')
-            .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty() && !d.contains('@'))
+/// Shape of the provider list: valid entries, unique ids, enabled ones complete.
+pub fn validate_providers(list: &[crate::state::ProviderSettings]) -> Result<(), String> {
+    if list.len() > MAX_PROVIDERS {
+        return Err(format!("at most {MAX_PROVIDERS} providers"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for p in list.iter().map(providers::normalize_provider) {
+        providers::validate_provider_settings(&p, p.enabled)?;
+        if !seen.insert(p.id.clone()) {
+            return Err(format!("duplicate provider id '{}'", p.id));
+        }
+    }
+    Ok(())
 }
 
-/// ASCII-lowercase, trimmed, de-duplicated (non-ASCII entries are kept as-is so
-/// `validate` can report them; they can never match `email_allowed`).
-pub fn normalized_emails(list: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = list
-        .iter()
-        .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty())
-        .collect();
-    v.sort();
-    v.dedup();
-    v
+/// A provider chosen for a transaction, with that leg's secrets.
+struct Binding {
+    provider: String,
+    verifier: String,
+    nonce: String,
 }
 
 struct Txn {
@@ -126,8 +175,9 @@ struct Txn {
     redirect_uri: String,
     code_challenge: String,
     state: Option<String>,
-    google_verifier: String,
-    nonce: String,
+    /// SHA-256 hex of the browser's binder cookie.
+    binder_hash: String,
+    binding: Option<Binding>,
     created: Instant,
 }
 
@@ -135,111 +185,178 @@ struct IssuedCode {
     client_id: String,
     redirect_uri: String,
     code_challenge: String,
-    sub: String,
+    identity: TokenIdentity,
     /// Revocation epoch when the code was issued (see `Store::issue_tokens`).
     epoch: u64,
     created: Instant,
 }
 
-/// A Google-verified, allowlisted sign-in awaiting the operator's explicit
-/// "Allow" on the consent page.
+/// A verified, allowed sign-in awaiting the operator's explicit "Allow" on
+/// the consent page.
+#[derive(Clone)]
 struct Consent {
     client_id: String,
     redirect_uri: String,
     code_challenge: String,
     state: Option<String>,
-    sub: String,
+    identity: TokenIdentity,
+    display: String,
+    claimed_name: Option<String>,
+    binder_hash: String,
     epoch: u64,
     created: Instant,
+    /// When the page was (last) rendered — the dwell is measured from here.
+    rendered: Instant,
 }
 
-/// Max concurrent sign-ins per client (anyone can start one at `/authorize`;
-/// the oldest is evicted rather than refusing new ones, so a flood can't lock
-/// the operator out).
-const MAX_TXNS_PER_CLIENT: usize = 10;
-/// Pending consent pages (only created after an allowlisted Google sign-in).
-const MAX_CONSENTS: usize = 100;
+/// The sealed enrolment ticket carried by the denied page (stateless:
+/// `base64url(JSON) "." base64url(HMAC-SHA256(per-boot key, "sfs-enrol." +
+/// payload))`). The MAC covers EVERY field, including the transaction.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Ticket {
+    pid: String,
+    uiss: String,
+    sub: String,
+    /// Verified email or "".
+    email: String,
+    display: String,
+    claimed: Option<String>,
+    cid: String,
+    ruri: String,
+    chal: String,
+    state: Option<String>,
+    /// SHA-256 of the browser's binder cookie.
+    binder: String,
+    epoch: u64,
+    exp: i64,
+    nonce: String,
+}
+
+impl Ticket {
+    fn identity(&self) -> TokenIdentity {
+        TokenIdentity {
+            pid: self.pid.clone(),
+            uiss: self.uiss.clone(),
+            sub: self.sub.clone(),
+            email: self.email.clone(),
+        }
+    }
+}
 
 pub struct FullState {
     /// Normalized issuer (public origin); empty when misconfigured.
     issuer: String,
-    google_client_id: String,
-    google_client_secret: String,
-    allowed_emails: Vec<String>,
-    google_auth_url: String,
-    google_token_url: String,
+    /// Enabled providers at boot (restart-applied). Those the live
+    /// `Policy::is_blocked` reports are refused everywhere.
+    providers: Vec<Provider>,
     /// `Some(reason)` when the settings are invalid: every authorization is
     /// refused and `/mcp` accepts no OAuth token (fail closed, no crash loop).
     misconfigured: Option<String>,
     pub store: Store,
+    policy: Arc<Policy>,
     txns: Mutex<HashMap<String, Txn>>,
     codes: Mutex<HashMap<String, IssuedCode>>,
     consents: Mutex<HashMap<String, Consent>>,
-    /// `None` only when misconfigured (client construction failed).
-    http: Option<reqwest::Client>,
+    /// Per-boot key sealing enrolment tickets.
+    ticket_key: [u8; 32],
+    /// Nonces of tickets that already enrolled → their expiry.
+    used_tickets: Mutex<HashMap<String, i64>>,
+    /// The shared persist-then-apply path (invite enrolment). `None` → an
+    /// enrolment fails closed.
+    writer: Option<Arc<SettingsWriter>>,
+    consent_dwell: Duration,
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 impl FullState {
-    pub fn new(settings: &OAuthSettings, store: Store) -> Self {
-        Self::with_google_urls(settings, store, GOOGLE_AUTH_URL, GOOGLE_TOKEN_URL)
+    pub fn new(settings: &OAuthSettings, store: Store, policy: Arc<Policy>) -> Self {
+        let mut misconfigured = None;
+        let issuer = match validate(settings) {
+            Ok(i) => i,
+            Err(e) => {
+                misconfigured = Some(e);
+                String::new()
+            }
+        };
+        let mut list = Vec::new();
+        if misconfigured.is_none() {
+            // Never `reqwest::Client::new()`: it panics if TLS init fails, and
+            // it follows redirects. A failure here fails closed.
+            match providers::http_client() {
+                Ok(http) => {
+                    for p in settings
+                        .providers
+                        .iter()
+                        .map(providers::normalize_provider)
+                        .filter(|p| p.enabled)
+                    {
+                        match Provider::from_settings(&p, http.clone()) {
+                            Ok(pr) => list.push(pr),
+                            Err(e) => {
+                                misconfigured.get_or_insert(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => misconfigured = Some(e),
+            }
+        }
+        if misconfigured.is_some() {
+            list.clear();
+        }
+        let mut s = Self::failed(String::new(), policy);
+        s.issuer = if misconfigured.is_some() {
+            String::new()
+        } else {
+            issuer
+        };
+        s.providers = list;
+        s.misconfigured = misconfigured;
+        s.store = store;
+        s
     }
 
     /// A fail-closed instance (every authorization refused, `/mcp` rejects
     /// all OAuth tokens) — used when the OAuth sidecar exists but can't be read,
     /// so a corrupt file can never silently downgrade full mode to an open one.
-    pub fn failed(reason: String) -> Self {
-        let mut s = Self::with_google_urls(
-            &OAuthSettings::default(),
-            Store::in_memory(),
-            GOOGLE_AUTH_URL,
-            GOOGLE_TOKEN_URL,
-        );
-        s.misconfigured = Some(reason);
-        s
-    }
-
-    pub fn with_google_urls(
-        settings: &OAuthSettings,
-        store: Store,
-        google_auth_url: &str,
-        google_token_url: &str,
-    ) -> Self {
-        let (issuer, mut misconfigured) = match validate(settings) {
-            Ok(i) => (i, None),
-            Err(e) => (String::new(), Some(e)),
-        };
-        // Never `unwrap_or_default()`: reqwest's default client panics if TLS
-        // init fails, and it follows redirects. Fail closed instead.
-        let http = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(c) => Some(c),
-            Err(e) => {
-                misconfigured.get_or_insert(format!("HTTPS client unavailable: {e}"));
-                None
-            }
-        };
+    pub fn failed(reason: String, policy: Arc<Policy>) -> Self {
+        use rand::Rng as _;
         Self {
-            issuer,
-            google_client_id: settings.google_client_id.trim().to_string(),
-            google_client_secret: settings.google_client_secret.clone(),
-            allowed_emails: normalized_emails(&settings.allowed_emails),
-            google_auth_url: google_auth_url.to_string(),
-            google_token_url: google_token_url.to_string(),
-            misconfigured,
-            store,
+            issuer: String::new(),
+            providers: Vec::new(),
+            misconfigured: Some(reason),
+            store: Store::in_memory(),
+            policy,
             txns: Mutex::new(HashMap::new()),
             codes: Mutex::new(HashMap::new()),
             consents: Mutex::new(HashMap::new()),
-            http,
+            ticket_key: rand::rng().random(),
+            used_tickets: Mutex::new(HashMap::new()),
+            writer: None,
+            consent_dwell: CONSENT_DWELL,
         }
+    }
+
+    /// Attach the shared persist-then-apply path (needed for enrolment).
+    pub fn with_writer(mut self, writer: Arc<SettingsWriter>) -> Self {
+        self.writer = Some(writer);
+        self
+    }
+
+    /// Tests only: shorten the consent dwell.
+    #[cfg(test)]
+    fn with_dwell(mut self, d: Duration) -> Self {
+        self.consent_dwell = d;
+        self
     }
 
     /// "Sign out all clients": rotate the signing key, drop refresh tokens,
     /// bump the epoch AND discard every in-flight sign-in, consent and unredeemed
-    /// code. Returns the number of refresh tokens revoked.
+    /// code (outstanding enrolment tickets die by the epoch check). Returns
+    /// the number of refresh tokens revoked.
     pub fn revoke_all(&self) -> usize {
         let n = self.store.revoke_all();
         self.txns.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -259,21 +376,85 @@ impl FullState {
         &self.issuer
     }
 
+    /// Dashboard status of a RUNNING provider (`None` = not running).
+    pub fn provider_status(&self, id: &str) -> Option<String> {
+        self.providers
+            .iter()
+            .find(|p| p.id() == id)
+            .map(Provider::status)
+    }
+
+    /// Whether a running provider is known to be tenant-templated.
+    pub fn provider_templated(&self, id: &str) -> Option<bool> {
+        self.providers
+            .iter()
+            .find(|p| p.id() == id)
+            .and_then(Provider::templated)
+    }
+
+    /// Tests only: run a running provider's check (warms its discovery cache).
+    #[cfg(test)]
+    pub(crate) async fn check_provider(&self, id: &str) -> Option<Result<String, ProviderError>> {
+        match self.providers.iter().find(|p| p.id() == id) {
+            Some(p) => Some(p.check().await),
+            None => None,
+        }
+    }
+
+    /// A running provider that is NOT blocked by the live policy.
+    fn provider(&self, id: &str) -> Option<&Provider> {
+        self.providers
+            .iter()
+            .find(|p| p.id() == id)
+            .filter(|p| !self.policy.is_blocked(p.id()))
+    }
+
+    fn active(&self) -> Vec<&Provider> {
+        self.providers
+            .iter()
+            .filter(|p| !self.policy.is_blocked(p.id()))
+            .collect()
+    }
+
+    fn choices(&self) -> Vec<(String, String)> {
+        self.active()
+            .into_iter()
+            .map(|p| (p.id().to_string(), p.name().to_string()))
+            .collect()
+    }
+
     fn resource(&self) -> String {
         format!("{}/mcp", self.issuer)
     }
 
-    fn callback_url(&self) -> String {
-        format!("{}{GOOGLE_CALLBACK_PATH}", self.issuer)
+    fn callback_url(&self, provider_id: &str) -> String {
+        format!("{}{}", self.issuer, callback_path(provider_id))
     }
 
-    fn email_allowed(&self, email: &str) -> bool {
-        let e = email.trim();
-        email_shape_ok(e) && self.allowed_emails.contains(&e.to_ascii_lowercase())
+    /// Identity still acceptable: provider running + not blocked + on the
+    /// live list (email entries only for the provider's fixed issuer).
+    fn identity_allowed(&self, id: &TokenIdentity) -> bool {
+        self.provider(&id.pid).is_some_and(|p| {
+            self.policy.identity_allowed(&SignIn::from_stored(
+                &id.pid,
+                p.fixed_issuer(),
+                &id.uiss,
+                &id.sub,
+                &id.email,
+            ))
+        })
     }
 
-    /// `/mcp` guard: a valid, unexpired, correctly-scoped access token whose
-    /// subject is still allowlisted.
+    /// A grant's redirect URI is still good: the client still lists it AND
+    /// the live policy still allows it (F2).
+    fn grant_target_ok(&self, client: Option<Client>, redirect_uri: &str) -> bool {
+        client.is_some_and(|c| c.redirect_uris.iter().any(|u| u == redirect_uri))
+            && self.policy.redirect_allowed(redirect_uri)
+    }
+
+    /// `/mcp` guard, in order: signature/expiry/audience; provider running and
+    /// not blocked; identity on the live list; client ESTABLISHED and still
+    /// listing the grant's redirect URI, which the live policy still allows.
     pub fn check_bearer(&self, auth_header: Option<&str>) -> bool {
         if self.misconfigured.is_some() {
             return false;
@@ -281,9 +462,17 @@ impl FullState {
         let Some(tok) = auth_header.and_then(|v| v.strip_prefix("Bearer ")) else {
             return false;
         };
-        self.store
-            .verify_access_token(tok.trim(), &self.resource())
-            .is_some_and(|c| self.email_allowed(&c.sub))
+        let Some(c) = self.store.verify_access_token(tok.trim(), &self.resource()) else {
+            return false;
+        };
+        let id = TokenIdentity {
+            pid: c.pid,
+            uiss: c.uiss,
+            sub: c.sub,
+            email: c.email,
+        };
+        self.identity_allowed(&id)
+            && self.grant_target_ok(self.store.established_client(&c.cid), &c.ruri)
     }
 
     /// `WWW-Authenticate` for a 401 on `/mcp` (RFC 9728 §5.1).
@@ -293,6 +482,184 @@ impl FullState {
             self.issuer
         )
     }
+
+    // ── Browser binding (F11) ──
+
+    fn cookie_name(&self) -> &'static str {
+        if self.issuer.starts_with("https://") {
+            COOKIE_HOST
+        } else {
+            COOKIE_PLAIN
+        }
+    }
+
+    /// The invite cookie (N3): marks a browser that opened an invite link.
+    fn invite_cookie_name(&self) -> &'static str {
+        if self.issuer.starts_with("https://") {
+            INVITE_COOKIE_HOST
+        } else {
+            INVITE_COOKIE_PLAIN
+        }
+    }
+
+    /// `Set-Cookie` value: HttpOnly, SameSite=Lax, Path=/, Secure on https
+    /// (where the `__Host-` names are used), no Domain.
+    fn named_cookie(&self, name: &str, value: &str, max_age: u64) -> String {
+        let secure = if self.issuer.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        };
+        format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+    }
+
+    fn cookie(&self, value: &str, max_age: u64) -> String {
+        self.named_cookie(self.cookie_name(), value, max_age)
+    }
+
+    fn clear_cookie(&self) -> String {
+        self.cookie("", 0)
+    }
+
+    fn clear_invite_cookie(&self) -> String {
+        self.named_cookie(self.invite_cookie_name(), "", 0)
+    }
+
+    /// SHA-256 hex of every non-empty value of cookie `name` (bounded).
+    fn cookie_hashes(&self, headers: &HeaderMap, name: &str) -> Vec<String> {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|kv| kv.trim().split_once('='))
+            .filter(|(k, v)| *k == name && !v.is_empty())
+            .take(8)
+            .map(|(_, v)| sha256_hex(v))
+            .collect()
+    }
+
+    /// Does ANY sign-in cookie hash to `expected_hash`? Compared in constant
+    /// time; several same-named cookies are accepted only if one of them
+    /// matches (never "the first one").
+    fn binder_matches(&self, headers: &HeaderMap, expected_hash: &str) -> bool {
+        self.cookie_hashes(headers, self.cookie_name())
+            .iter()
+            .fold(false, |acc, h| {
+                ct_eq(h.as_bytes(), expected_hash.as_bytes()) | acc
+            })
+    }
+
+    // ── Enrolment tickets (F1) ──
+
+    fn seal(&self, t: &Ticket) -> String {
+        let payload = B64.encode(serde_json::to_vec(t).unwrap_or_default());
+        let mut mac =
+            HmacSha256::new_from_slice(&self.ticket_key).expect("HMAC accepts any key length");
+        mac.update(format!("{TICKET_MAC_PREFIX}{payload}").as_bytes());
+        format!("{payload}.{}", B64.encode(mac.finalize().into_bytes()))
+    }
+
+    /// Verify the MAC (constant time) and expiry; `None` on any problem.
+    fn open(&self, sealed: &str) -> Option<Ticket> {
+        if sealed.len() > MAX_TICKET_LEN {
+            return None;
+        }
+        let (payload, sig) = sealed.split_once('.')?;
+        if sig.contains('.') {
+            return None;
+        }
+        let sig = B64.decode(sig.as_bytes()).ok()?;
+        let mut mac = HmacSha256::new_from_slice(&self.ticket_key).ok()?;
+        mac.update(format!("{TICKET_MAC_PREFIX}{payload}").as_bytes());
+        mac.verify_slice(&sig).ok()?;
+        let t: Ticket = serde_json::from_slice(&B64.decode(payload.as_bytes()).ok()?).ok()?;
+        (t.exp > now_secs()).then_some(t)
+    }
+
+    fn ticket_used(&self, nonce: &str) -> bool {
+        let mut used = self.used_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let t = now_secs();
+        used.retain(|_, exp| *exp > t);
+        used.contains_key(nonce)
+    }
+
+    fn mark_ticket_used(&self, t: &Ticket) {
+        let mut used = self.used_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        while used.len() >= MAX_USED_TICKETS {
+            let oldest = used
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => used.remove(&k),
+                None => break,
+            };
+        }
+        used.insert(t.nonce.clone(), t.exp);
+    }
+
+    // ── Consent ──
+
+    /// Store a consent and return its id.
+    fn add_consent(&self, c: Consent) -> String {
+        let id = random_token();
+        let mut consents = self.consents.lock().unwrap_or_else(|e| e.into_inner());
+        consents.retain(|_, c| c.created.elapsed() < TXN_TTL);
+        while consents.len() >= MAX_CONSENTS {
+            let oldest = consents
+                .iter()
+                .min_by_key(|(_, c)| c.created)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => consents.remove(&k),
+                None => break,
+            };
+        }
+        consents.insert(id.clone(), c);
+        id
+    }
+
+    fn render_consent(&self, id: &str, c: &Consent, notice: Option<&str>) -> Response {
+        let client = self.store.client(&c.client_id);
+        let registered = client
+            .as_ref()
+            .and_then(|cl| {
+                let t = chrono::DateTime::from_timestamp(cl.created_at, 0)?;
+                let mins = (now_secs() - cl.created_at).max(0) / 60;
+                let ago = match mins {
+                    0 => "just now".to_string(),
+                    m if m < 120 => format!("{m} min ago"),
+                    m if m < 2880 => format!("{} hours ago", m / 60),
+                    m => format!("{} days ago", m / 1440),
+                };
+                Some(format!("{ago} ({})", t.format("%Y-%m-%d %H:%M UTC")))
+            })
+            .unwrap_or_else(|| "unknown".into());
+        let client_short: String = c.client_id.chars().take(10).collect();
+        let provider_name = self
+            .providers
+            .iter()
+            .find(|p| p.id() == c.identity.pid)
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| c.identity.pid.clone());
+        pages::consent(&pages::ConsentView {
+            consent_id: id,
+            provider_id: &c.identity.pid,
+            provider_name: &provider_name,
+            display: &c.display,
+            claimed_name: c.claimed_name.as_deref(),
+            client_name: client
+                .as_ref()
+                .map(|c| c.client_name.as_str())
+                .unwrap_or(""),
+            client_short: &client_short,
+            registered: &registered,
+            return_to: &policy::redirect_target(&c.redirect_uri),
+            server: &self.issuer,
+            notice,
+        })
+    }
 }
 
 pub fn router(st: Arc<FullState>) -> Router {
@@ -301,34 +668,24 @@ pub fn router(st: Arc<FullState>) -> Router {
         .route("/.well-known/oauth-protected-resource/mcp", get(prm))
         .route("/.well-known/oauth-authorization-server", get(as_metadata))
         .route("/register", post(register))
-        .route("/authorize", get(authorize))
-        // GET: Google returns here → consent page. POST: the operator's
-        // Allow/Deny (same path, so no extra WAF exemption).
+        // GET: the three request shapes; POST: the invite claim ONLY (R2).
+        .route("/authorize", get(authorize).post(authorize_post))
+        // GET: the provider returns here → consent or denied page. POST: the
+        // consent decision, or an invite-code enrolment (same path, so no
+        // extra firewall exemption).
         .route(
-            GOOGLE_CALLBACK_PATH,
-            get(google_callback).post(consent_decision),
+            "/oauth/{provider}/callback",
+            get(callback).post(callback_post),
         )
         .route("/token", post(token))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(st)
 }
 
-fn plain(status: StatusCode, msg: &str) -> Response {
-    (
-        status,
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        msg.to_string(),
-    )
-        .into_response()
-}
-
 fn misconfigured_response() -> Response {
-    plain(
+    pages::error(
         StatusCode::SERVICE_UNAVAILABLE,
-        "OAuth is enabled but not configured correctly. Check the OAuth panel on the SurgicalFS dashboard.",
+        "Sign-in is switched on for this server but not set up correctly. Its owner can fix this on the dashboard's Access tab.",
     )
 }
 
@@ -374,15 +731,7 @@ async fn register(State(st): State<Arc<FullState>>, body: Option<Json<Value>>) -
             "expected a JSON client metadata document",
         );
     };
-    let redirect_uris: Vec<String> = req
-        .get("redirect_uris")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|u| u.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let redirect_uris = requested_redirect_uris(&req);
     if redirect_uris.is_empty() || redirect_uris.len() > 10 {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -390,13 +739,8 @@ async fn register(State(st): State<Arc<FullState>>, body: Option<Json<Value>>) -
             "redirect_uris must list 1-10 URIs",
         );
     }
-    if let Some(bad) = redirect_uris.iter().find(|u| !redirect_uri_allowed(u)) {
-        tracing::warn!(target: "oauth", redirect_uri = truncate(bad).as_str(), "registration rejected: redirect_uri not allowed");
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_redirect_uri",
-            "redirect_uri not allowed",
-        );
+    if let Err(resp) = super::check_registration_uris(&st.policy, &redirect_uris, &req) {
+        return *resp;
     }
     let auth_method = req
         .get("token_endpoint_auth_method")
@@ -410,19 +754,27 @@ async fn register(State(st): State<Arc<FullState>>, body: Option<Json<Value>>) -
             "unsupported token_endpoint_auth_method",
         );
     }
-    let client_name = truncate(
+    let client_name = providers::sanitize(
         req.get("client_name")
             .and_then(|v| v.as_str())
-            .unwrap_or(""),
+            .unwrap_or("")
+            .trim(),
+        super::store::MAX_CLIENT_NAME_CHARS,
     );
-    let (client_id, secret) = st.store.register_client(
+    // STATELESS (N2): the client_id IS the sealed registration — nothing is
+    // stored, so a registration flood allocates nothing that outlives the
+    // request and writes nothing. It becomes established (stored, persisted)
+    // at its first code redemption.
+    let (client_id, secret) = match st.store.register_client(
         redirect_uris.clone(),
         client_name.clone(),
         auth_method.clone(),
-    );
-    // Not persisted here (a registration flood must not become a disk-write +
-    // icacls flood): the client is saved with the first token issuance, which
-    // immediately follows a real connect.
+    ) {
+        Ok(x) => x,
+        Err(e) => {
+            return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e);
+        }
+    };
     tracing::info!(target: "oauth", client_name = client_name.as_str(), auth_method = auth_method.as_str(), "client registered (full)");
 
     let mut resp = json!({
@@ -448,8 +800,10 @@ async fn register(State(st): State<Arc<FullState>>, body: Option<Json<Value>>) -
 
 fn redirect(location: String, extra_headers: Vec<(header::HeaderName, String)>) -> Response {
     let mut resp = (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     for (k, v) in extra_headers {
         if let Ok(v) = v.parse() {
             resp.headers_mut().append(k, v);
@@ -458,24 +812,11 @@ fn redirect(location: String, extra_headers: Vec<(header::HeaderName, String)>) 
     resp
 }
 
-fn txn_cookie(st: &FullState, value: &str, max_age: u64) -> String {
-    let secure = if st.issuer.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    format!("{TXN_COOKIE}={value}; Path={GOOGLE_CALLBACK_PATH}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
-}
-
-fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v)
+fn with_cookie(mut resp: Response, cookie: &str) -> Response {
+    if let Ok(v) = cookie.parse() {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 fn s256(verifier: &str) -> String {
@@ -483,39 +824,93 @@ fn s256(verifier: &str) -> String {
     B64.encode(Sha256::digest(verifier.as_bytes()))
 }
 
+/// Page markers (tests distinguish outcomes by body, not only by status).
+const MSG_SESSION_MISMATCH: &str =
+    "Sign-in session mismatch — start again from your AI app, in the same browser.";
+const MSG_SESSION_EXPIRED: &str = "Sign-in session expired — start again from your AI app.";
+const MSG_OPTION_OFF: &str = "This sign-in option is not available.";
+const MSG_APP_GONE: &str =
+    "This app is no longer allowed on this server — start again from your AI app.";
+
+/// `/authorize` has exactly three shapes, dispatched unambiguously:
+/// - `?invite[=CODE]` (nothing else) — open an invite in this browser;
+/// - `?txn=…&provider=…` (nothing else) — the chooser's links;
+/// - the normal OAuth authorization request (neither `invite`, `txn` nor
+///   `provider` present).
+///
+/// A parameter given more than once, or a mix of shapes, is refused with an
+/// error page (RFC 6749 §3.1: parameters MUST NOT be repeated) — never a
+/// redirect.
 async fn authorize(
     State(st): State<Arc<FullState>>,
-    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
     if st.misconfigured.is_some() {
         return misconfigured_response();
+    }
+    const MALFORMED: &str =
+        "Malformed sign-in request — start again from your AI app (or open the invite link exactly as you were given it).";
+    let mut q: HashMap<String, String> = HashMap::new();
+    for (k, v) in pairs {
+        if q.insert(k, v).is_some() {
+            return pages::error(StatusCode::BAD_REQUEST, MALFORMED);
+        }
+    }
+    let has = |k: &str| q.contains_key(k);
+    if has("invite") {
+        if q.len() != 1 {
+            return pages::error(StatusCode::BAD_REQUEST, MALFORMED);
+        }
+        return invite_page(&st, &headers, &q["invite"]);
+    }
+    if has("txn") || has("provider") {
+        if q.len() != 2 || !has("txn") || !has("provider") {
+            return pages::error(StatusCode::BAD_REQUEST, MALFORMED);
+        }
+        return authorize_with_provider(&st, &headers, &q["txn"], &q["provider"]).await;
     }
     let param = |k: &str| q.get(k).map(String::as_str).filter(|s| !s.is_empty());
 
     // Client + redirect_uri first: until both check out, errors go to the user
     // agent, never to a redirect.
     let Some(client_id) = param("client_id") else {
-        return plain(StatusCode::BAD_REQUEST, "client_id is required");
+        return pages::error(StatusCode::BAD_REQUEST, "client_id is required");
     };
     let Some(client) = st.store.client(client_id) else {
-        return plain(
+        return pages::error(
             StatusCode::BAD_REQUEST,
-            "unknown client_id (register first)",
+            "Unknown client_id — the app must register first. Try connecting again from your AI app.",
         );
     };
     let Some(redirect_uri) = param("redirect_uri") else {
-        return plain(StatusCode::BAD_REQUEST, "redirect_uri is required");
+        return pages::error(StatusCode::BAD_REQUEST, "redirect_uri is required");
     };
-    if !redirect_uri_allowed(redirect_uri)
-        || !client.redirect_uris.iter().any(|u| u == redirect_uri)
-    {
-        tracing::warn!(target: "oauth", redirect_uri = truncate(redirect_uri).as_str(), "authorize rejected: redirect_uri not registered/allowed");
-        return plain(
+    let registered = client.redirect_uris.iter().any(|u| u == redirect_uri);
+    if !registered || !st.policy.redirect_allowed(redirect_uri) {
+        // A client registered BEFORE its URI left (or never entered) the live
+        // list — e.g. carried over from a v1 store — may skip /register and
+        // come straight here; surface it in the Requests queue too (queue
+        // only: nothing is granted). Unregistered URIs are never recorded.
+        let recorded = registered
+            && st
+                .policy
+                .record_app_request(redirect_uri, &client.client_name);
+        tracing::warn!(target: "oauth", redirect_uri = truncate(redirect_uri).as_str(), recorded_as_request = recorded, "authorize rejected: redirect_uri not registered/allowed");
+        return pages::error(
             StatusCode::BAD_REQUEST,
-            "redirect_uri is not registered for this client",
+            "This app's redirect URI is not registered or not allowed on this server. If this is your server, approve the app on its dashboard (Access → Requests), then try again.",
         );
     }
     let state_param = param("state");
+    // N5: `state` must be VSCHAR and ≤ 512 bytes (it rides in the sealed
+    // enrolment ticket). Refused with a page — it is never echoed back.
+    if state_param.is_some_and(|s| !state_ok(s)) {
+        return pages::error(
+            StatusCode::BAD_REQUEST,
+            "Invalid state parameter (at most 512 printable ASCII characters).",
+        );
+    }
     let redirect_error = |error: &str, desc: &str| -> Response {
         let mut p = vec![
             ("error", error),
@@ -536,11 +931,7 @@ async fn authorize(
     let Some(code_challenge) = param("code_challenge") else {
         return redirect_error("invalid_request", "PKCE code_challenge is required");
     };
-    if code_challenge.len() != 43
-        || !code_challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !challenge_shape_ok(code_challenge) {
         return redirect_error("invalid_request", "malformed code_challenge");
     }
     if param("code_challenge_method") != Some("S256") {
@@ -554,13 +945,11 @@ async fn authorize(
             return redirect_error("invalid_target", "unknown resource");
         }
     }
-    if state_param.is_some_and(|s| s.len() > 512) {
-        return redirect_error("invalid_request", "state too long");
-    }
 
     let txn_id = random_token();
-    let google_verifier = format!("{}{}", random_token(), random_token()); // 86 chars
-    let nonce = random_token();
+    // The browser binder: random, sent only in the cookie; the transaction
+    // keeps its SHA-256 (the upstream `state` is the txn id, not the binder).
+    let binder = random_token();
     {
         let mut txns = st.txns.lock().unwrap_or_else(|e| e.into_inner());
         txns.retain(|_, t| t.created.elapsed() < TXN_TTL);
@@ -603,204 +992,317 @@ async fn authorize(
                 redirect_uri: redirect_uri.to_string(),
                 code_challenge: code_challenge.to_string(),
                 state: state_param.map(String::from),
-                google_verifier: google_verifier.clone(),
-                nonce: nonce.clone(),
+                binder_hash: sha256_hex(&binder),
+                binding: None,
                 created: Instant::now(),
             },
         );
     }
-    let google = redirect_with(
-        &st.google_auth_url,
-        &[
-            ("client_id", &st.google_client_id),
-            ("redirect_uri", &st.callback_url()),
-            ("response_type", "code"),
-            ("scope", "openid email"),
-            ("state", &txn_id),
-            ("nonce", &nonce),
-            ("code_challenge", &s256(&google_verifier)),
-            ("code_challenge_method", "S256"),
-            ("prompt", "select_account"),
-        ],
-    );
-    tracing::info!(target: "oauth", client_name = client.client_name.as_str(), "authorize: redirecting to Google sign-in");
-    redirect(
-        google,
-        vec![(
-            header::SET_COOKIE,
-            txn_cookie(&st, &txn_id, TXN_TTL.as_secs()),
-        )],
-    )
+    let cookie = st.cookie(&binder, TXN_TTL.as_secs());
+    tracing::info!(target: "oauth", client_name = truncate(&client.client_name).as_str(), "authorize: sign-in started");
+    match st.active().as_slice() {
+        [] => pages::error(StatusCode::SERVICE_UNAVAILABLE, MSG_OPTION_OFF),
+        [only] => with_cookie(start_provider(&st, &txn_id, only).await, &cookie),
+        _ => with_cookie(pages::chooser(&st.choices(), &txn_id), &cookie),
+    }
 }
 
-/// Decode a JWT's claims segment WITHOUT signature verification. Only used on
-/// an ID token received directly from Google's token endpoint over TLS.
-fn jwt_claims(jwt: &str) -> Option<Value> {
-    let payload = jwt.split('.').nth(1)?;
-    let bytes = B64.decode(payload.trim_end_matches('=').as_bytes()).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// `GET /authorize?invite[=CODE]` — CHANGES NOTHING (R2: a link scanner
+/// or unfurler fetching the URL can't use the invite up). Valid and
+/// unclaimed → "Use this invite in this browser?" with one button that POSTs
+/// the claim; claimed by this browser → the "invited" page; claimed by
+/// another browser → refused; missing / unknown / expired → the code-entry
+/// form (POSTs too; the ONLY place a code is typed) with an error line when
+/// a code was given. Never redirects; constant-time matching.
+fn invite_page(st: &FullState, headers: &HeaderMap, typed: &str) -> Response {
+    if typed.trim().is_empty() {
+        return pages::invite_form(StatusCode::OK, None);
+    }
+    let mine = st.cookie_hashes(headers, st.invite_cookie_name());
+    match st.policy.peek_invite(typed, &mine) {
+        policy::Peek::Unclaimed => pages::invite_confirm_claim(
+            &policy::normalize_invite(typed)
+                .map(|c| policy::format_invite(&c))
+                .unwrap_or_default(),
+        ),
+        policy::Peek::ClaimedHere => pages::invite_claimed(),
+        policy::Peek::ClaimedElsewhere => pages::invite_claimed_elsewhere(),
+        policy::Peek::Invalid => pages::invite_form(
+            StatusCode::FORBIDDEN,
+            Some("That code was not recognised (or has expired). Ask for a new one."),
+        ),
+    }
 }
 
-/// Validate Google ID-token claims; `Ok(email)` (lowercased) on success.
-fn check_id_token(claims: &Value, client_id: &str, nonce: &str) -> Result<String, &'static str> {
-    let now = chrono::Utc::now().timestamp();
-    let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
-    if !GOOGLE_ISSUERS.contains(&iss) {
-        return Err("unexpected issuer");
-    }
-    let aud_ok = match claims.get("aud") {
-        Some(Value::String(a)) => a == client_id,
-        Some(Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(client_id)),
-        _ => false,
-    };
-    if !aud_ok {
-        return Err("audience mismatch");
-    }
-    if claims
-        .get("exp")
-        .and_then(Value::as_i64)
-        .is_none_or(|e| e <= now)
-    {
-        return Err("token expired");
-    }
-    if claims
-        .get("iat")
-        .and_then(Value::as_i64)
-        .is_none_or(|i| i > now + CLOCK_SKEW_SECS)
-    {
-        return Err("issued in the future");
-    }
-    if !claims
-        .get("nonce")
-        .and_then(Value::as_str)
-        .is_some_and(|n| ct_eq(n.as_bytes(), nonce.as_bytes()))
-    {
-        return Err("nonce mismatch");
-    }
-    let verified = match claims.get("email_verified") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s == "true",
-        _ => false,
-    };
-    if !verified {
-        return Err("email not verified");
-    }
-    let email = claims
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .ok_or("no email in ID token")?;
-    if !email_shape_ok(email) {
-        return Err("non-ASCII or malformed email");
-    }
-    Ok(email.to_ascii_lowercase())
-}
-
-/// Minimal HTML escaping for the consent page.
-fn html_escape(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '&' => "&amp;".to_string(),
-            '<' => "&lt;".to_string(),
-            '>' => "&gt;".to_string(),
-            '"' => "&quot;".to_string(),
-            '\'' => "&#39;".to_string(),
-            c if c.is_control() => "?".to_string(),
-            c => c.to_string(),
-        })
-        .collect()
-}
-
-/// The consent interstitial: shown only after an allowlisted Google sign-in.
-/// It names the requesting connector and asks for an explicit Allow, so the
-/// operator can't be walked through someone else's authorization by a link.
-/// Frame-blocked; the POST carries the consent id, which must match the
-/// SameSite=Lax cookie (a cross-site form POST doesn't send that cookie).
-fn consent_page(
-    st: &FullState,
-    consent_id: &str,
-    c: &Consent,
-    client: Option<&super::store::Client>,
-) -> Response {
-    let name = client
-        .map(|cl| cl.client_name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("(unnamed client)");
-    // The name is chosen by whoever registered the client: show it short and
-    // labelled as self-reported, never as an endorsement.
-    let name: String = name.chars().take(40).collect();
-    let registered = client
-        .and_then(|cl| {
-            let t = chrono::DateTime::from_timestamp(cl.created_at, 0)?;
-            let mins = (chrono::Utc::now().timestamp() - cl.created_at).max(0) / 60;
-            let ago = match mins {
-                0 => "just now".to_string(),
-                m if m < 120 => format!("{m} min ago"),
-                m if m < 2880 => format!("{} hours ago", m / 60),
-                m => format!("{} days ago", m / 1440),
-            };
-            Some(format!("{ago} ({})", t.format("%Y-%m-%d %H:%M UTC")))
-        })
-        .unwrap_or_else(|| "unknown".into());
-    let client_short: String = c.client_id.chars().take(10).collect();
-    let dest = c
-        .redirect_uri
-        .split_once("://")
-        .map(|(_, r)| r.split(['/', '?']).next().unwrap_or(r))
-        .unwrap_or(&c.redirect_uri);
-    let body = format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize SurgicalFS access</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 20px;color:#222}}h1{{font-size:20px}}dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;font-size:14px}}dt{{color:#666}}dd{{margin:0;word-break:break-all}}.warn{{background:#fff4e5;border:1px solid #f0b46c;border-radius:6px;padding:10px 12px;font-size:14px;margin:18px 0}}button{{font-size:15px;padding:9px 18px;border-radius:6px;border:1px solid #999;cursor:pointer;margin-right:8px}}.allow{{background:#1a7f37;color:#fff;border-color:#1a7f37;pointer-events:none;opacity:.5;animation:en 0s 1s forwards}}@keyframes en{{to{{pointer-events:auto;opacity:1}}}}.sr{{color:#888;font-size:12px}}</style></head>
-<body><h1>Allow this connector to use your SurgicalFS server?</h1>
-<dl><dt>Connector</dt><dd>{name} <span class="sr">(name supplied by the connector)</span></dd><dt>Client ID</dt><dd>{client_short}…</dd><dt>Registered</dt><dd>{registered}</dd><dt>Returns to</dt><dd>{dest}</dd><dt>Server</dt><dd>{issuer}</dd><dt>Signed in as</dt><dd>{email}</dd></dl>
-<div class="warn"><b>Only click Allow if you just clicked Connect (or Reconnect) in Claude yourself.</b> If you opened a link someone sent you, click Deny — Allow would give that connector read/write access to your files.</div>
-<form method="post" action="{path}"><input type="hidden" name="consent" value="{cid}">
-<button class="allow" type="submit" name="decision" value="allow">Allow</button><button type="submit" name="decision" value="deny">Deny</button></form>
-</body></html>"#,
-        name = html_escape(&name),
-        client_short = html_escape(&client_short),
-        registered = html_escape(&registered),
-        dest = html_escape(dest),
-        issuer = html_escape(&st.issuer),
-        email = html_escape(&c.sub),
-        path = GOOGLE_CALLBACK_PATH,
-        cid = html_escape(consent_id),
-    );
-    let mut resp = (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response();
-    let h = resp.headers_mut();
-    h.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
-            .parse()
-            .unwrap(),
-    );
-    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-    if let Ok(v) = txn_cookie(st, consent_id, TXN_TTL.as_secs()).parse() {
-        h.append(header::SET_COOKIE, v);
-    }
-    resp
-}
-
-async fn google_callback(
+/// `POST /authorize` — accepts ONLY the invite claim: exactly one field,
+/// `invite` (R2). Anything else (an authorization request by POST, extra or
+/// repeated fields) → 400 page. Valid and unclaimed → claimed for this
+/// browser (invite cookie with a random binder; the invite keeps only its
+/// SHA-256) → "This browser is invited". Claimed by this browser → same page.
+/// Claimed by another browser → refused. Unknown → the form with an error.
+async fn authorize_post(
     State(st): State<Arc<FullState>>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    if st.misconfigured.is_some() {
+        return misconfigured_response();
+    }
+    let typed = match fields.as_slice() {
+        [(k, v)] if k == "invite" => v.clone(),
+        _ => {
+            return pages::error(
+                StatusCode::BAD_REQUEST,
+                "Malformed request — this address only accepts an invite code.",
+            )
+        }
+    };
+    if typed.trim().is_empty() {
+        return pages::invite_form(StatusCode::OK, None);
+    }
+    let mine = st.cookie_hashes(&headers, st.invite_cookie_name());
+    match st.policy.claim_invite(&typed, &mine) {
+        policy::Claim::Claimed {
+            new_binder,
+            expires_at,
+        } => {
+            tracing::info!(target: "oauth", newly = new_binder.is_some(), "invite opened in a browser");
+            let page = pages::invite_claimed();
+            match new_binder {
+                Some(b) => {
+                    let ttl = u64::try_from((expires_at - now_secs()).max(1)).unwrap_or(1);
+                    with_cookie(page, &st.named_cookie(st.invite_cookie_name(), &b, ttl))
+                }
+                None => page,
+            }
+        }
+        policy::Claim::ClaimedElsewhere => {
+            tracing::warn!(target: "oauth", "invite refused: already claimed by another browser");
+            pages::invite_claimed_elsewhere()
+        }
+        policy::Claim::Invalid => pages::invite_form(
+            StatusCode::FORBIDDEN,
+            Some("That code was not recognised (or has expired). Ask for a new one."),
+        ),
+    }
+}
+
+/// Outcome of trying to admit a verified-but-unlisted identity.
+enum Admission {
+    /// Already on the list (re-checked under the writer lock).
+    AlreadyAllowed,
+    /// Admitted with this browser's claimed invite (now consumed).
+    Admitted,
+    /// This browser has no claimed, live invite.
+    NoInvite,
+    /// Saving failed — the invite stays claimed and unconsumed.
+    Failed,
+}
+
+/// Admission (N3): if this browser presents an invite cookie matching a
+/// claimed, unexpired, unconsumed invite, add the PINNED identity through
+/// the shared persist-then-apply writer, then consume the invite. All under
+/// the writer lock, with "already allowed?" re-checked there (N5), so one
+/// invite admits exactly one identity and two concurrent admissions can't
+/// consume two invites. The invite cookie only identifies the BROWSER; the
+/// caller has already proved the sign-in (live transaction + binder cookie,
+/// or a sealed browser-bound ticket).
+async fn admit(
+    st: &FullState,
+    headers: &HeaderMap,
+    id: &TokenIdentity,
+    display: &str,
+) -> Admission {
+    let mine = st.cookie_hashes(headers, st.invite_cookie_name());
+    // R1.4 pre-lock check: unless the invite cookie matches a LIVE claimed
+    // invite (constant-time hash lookup), nothing could be consumed — answer
+    // without taking the writer lock, so a garbage or stale cookie (or none)
+    // never reaches it.
+    if st.policy.claimed_invite(&mine).is_none() {
+        return if st.identity_allowed(id) {
+            Admission::AlreadyAllowed
+        } else {
+            Admission::NoInvite
+        };
+    }
+    let Some(writer) = st.writer.as_ref() else {
+        return if st.identity_allowed(id) {
+            Admission::AlreadyAllowed
+        } else if st.policy.claimed_invite(&mine).is_some() {
+            Admission::Failed
+        } else {
+            Admission::NoInvite
+        };
+    };
+    let guard = writer.lock().await;
+    if st.identity_allowed(id) {
+        return Admission::AlreadyAllowed;
+    }
+    let Some(invite) = st.policy.claimed_invite(&mine) else {
+        return Admission::NoInvite;
+    };
+    let label = if invite.label.is_empty() {
+        display.to_string()
+    } else {
+        invite.label.clone()
+    };
+    let saved = async {
+        let mut new = guard.staged()?;
+        let entry = policy::validate_identity(&IdentityEntry {
+            provider: id.pid.clone(),
+            issuer: Some(id.uiss.clone()),
+            subject: Some(id.sub.clone()),
+            email: None,
+            label: label.clone(),
+            added_at: Some(now_secs()),
+            via: Some("invite".into()),
+        })
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        policy::add_identity(&mut new, entry).map_err(|e| (StatusCode::CONFLICT, e))?;
+        guard.commit(&new, true).await
+    }
+    .await;
+    if let Err((_, why)) = saved {
+        tracing::error!(target: "oauth", reason = why.as_str(), "admission failed: settings not saved; nothing granted (invite stays claimed)");
+        return Admission::Failed;
+    }
+    st.policy.consume_invite(&invite.code);
+    drop(guard);
+    let sub8: String = id.sub.chars().take(8).collect();
+    tracing::warn!(
+        target: "oauth",
+        invite_label = truncate(&invite.label).as_str(),
+        provider = id.pid.as_str(),
+        issuer = truncate(&id.uiss).as_str(),
+        subject_prefix = sub8.as_str(),
+        "person ADMITTED with an invite (pinned identity added)"
+    );
+    Admission::Admitted
+}
+
+impl FullState {
+    /// R1.3: an ALREADY-ALLOWED account completed a sign-in in a browser that
+    /// holds a claimed invite → drop that invite (only the claiming browser's
+    /// cookie can match it) and return the cookie-clearing header value.
+    fn drop_held_invites(&self, headers: &HeaderMap, provider: &str) -> Option<String> {
+        let mine = self.cookie_hashes(headers, self.invite_cookie_name());
+        let dropped = self.policy.drop_claimed_invites(&mine);
+        if dropped.is_empty() {
+            return None;
+        }
+        tracing::info!(target: "oauth", provider, dropped = dropped.len(), "already-allowed account signed in: the invite held by this browser was dropped (not needed)");
+        Some(self.clear_invite_cookie())
+    }
+
+    /// Whether THIS browser holds a claimed, live invite (render-time only;
+    /// admission is decided at POST time under the writer lock) → its label.
+    fn held_invite_label(&self, headers: &HeaderMap) -> Option<String> {
+        self.policy
+            .claimed_invite(&self.cookie_hashes(headers, self.invite_cookie_name()))
+            .map(|i| i.label)
+    }
+}
+
+/// Shown when saving an admission failed: says nothing about the invite (N4).
+fn admission_failed_page() -> Response {
+    pages::error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong on the server. Nothing was changed — please try again later.",
+    )
+}
+
+/// `GET /authorize?txn=…&provider=…` — the chooser's links.
+async fn authorize_with_provider(
+    st: &FullState,
+    headers: &HeaderMap,
+    txn_id: &str,
+    provider_id: &str,
+) -> Response {
+    let binder_hash = st
+        .txns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(txn_id)
+        .filter(|t| t.created.elapsed() < TXN_TTL)
+        .map(|t| t.binder_hash.clone());
+    let Some(binder_hash) = binder_hash else {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_EXPIRED);
+    };
+    if !st.binder_matches(headers, &binder_hash) {
+        tracing::warn!(target: "oauth", "provider choice rejected: sign-in cookie missing or mismatched");
+        return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_MISMATCH);
+    }
+    let Some(p) = st.provider(provider_id) else {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_OPTION_OFF);
+    };
+    start_provider(st, txn_id, p).await
+}
+
+/// Bind `p` to the transaction (fresh nonce + PKCE verifier; a re-choice
+/// replaces an earlier binding) and send the browser to it.
+async fn start_provider(st: &FullState, txn_id: &str, p: &Provider) -> Response {
+    let verifier = format!("{}{}", random_token(), random_token()); // 86 chars
+    let nonce = random_token();
+    let url = p
+        .authorize_url(&st.callback_url(p.id()), txn_id, &nonce, &s256(&verifier))
+        .await;
+    let url = match url {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(target: "oauth", provider = p.id(), error = %e, "sign-in provider unavailable");
+            // The transaction is kept: another provider can still be chosen.
+            let others: Vec<(String, String)> = st
+                .choices()
+                .into_iter()
+                .filter(|(id, _)| id != p.id())
+                .collect();
+            let msg = format!("{} sign-in is unavailable right now.", p.name());
+            return if others.is_empty() {
+                pages::error(StatusCode::BAD_GATEWAY, &msg)
+            } else {
+                pages::error_with_choices(StatusCode::BAD_GATEWAY, &msg, &others, txn_id)
+            };
+        }
+    };
+    {
+        let mut txns = st.txns.lock().unwrap_or_else(|e| e.into_inner());
+        match txns
+            .get_mut(txn_id)
+            .filter(|t| t.created.elapsed() < TXN_TTL)
+        {
+            Some(t) => {
+                t.binding = Some(Binding {
+                    provider: p.id().to_string(),
+                    verifier,
+                    nonce,
+                });
+            }
+            None => return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_EXPIRED),
+        }
+    }
+    tracing::info!(target: "oauth", provider = p.id(), kind = p.kind(), "authorize: redirecting to sign-in provider");
+    redirect(url, vec![])
+}
+
+/// Decode a JWT's claims segment WITHOUT signature verification (see
+/// `providers::oidc`).
+#[cfg(test)]
+fn jwt_claims(jwt: &str) -> Option<Value> {
+    providers::oidc::jwt_claims(jwt)
+}
+
+async fn callback(
+    State(st): State<Arc<FullState>>,
+    Path(provider_id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if st.misconfigured.is_some() {
         return misconfigured_response();
     }
-    let clear_cookie = (header::SET_COOKIE, txn_cookie(&st, "", 0));
+    let clear_cookie = (header::SET_COOKIE, st.clear_cookie());
     let Some(state) = q.get("state").filter(|s| !s.is_empty()) else {
-        return plain(StatusCode::BAD_REQUEST, "missing state");
+        return pages::error(StatusCode::BAD_REQUEST, "Missing state.");
     };
     // Single use: removed before any further check.
     let txn = st
@@ -809,19 +1311,24 @@ async fn google_callback(
         .unwrap_or_else(|e| e.into_inner())
         .remove(state.as_str());
     let Some(txn) = txn.filter(|t| t.created.elapsed() < TXN_TTL) else {
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "sign-in session expired or unknown — start again from Claude",
-        );
+        return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_EXPIRED);
     };
     // The browser that finishes the sign-in must be the one that started it.
-    if !read_cookie(&headers, TXN_COOKIE).is_some_and(|c| ct_eq(c.as_bytes(), state.as_bytes())) {
-        tracing::warn!(target: "oauth", "google callback rejected: state cookie missing or mismatched");
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "sign-in session mismatch — start again from Claude in the same browser",
-        );
+    if !st.binder_matches(&headers, &txn.binder_hash) {
+        tracing::warn!(target: "oauth", "callback rejected: sign-in cookie missing or mismatched");
+        return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_MISMATCH);
     }
+    // Mix-up defence: the response must arrive on the bound provider's path.
+    let Some(binding) = txn.binding.as_ref().filter(|b| b.provider == provider_id) else {
+        tracing::warn!(target: "oauth", path_provider = truncate(&provider_id).as_str(), "callback rejected: arrived for a provider the sign-in was not started with");
+        return pages::error(
+            StatusCode::BAD_REQUEST,
+            "This sign-in response does not belong to the sign-in that was started. Start again from your AI app.",
+        );
+    };
+    let Some(p) = st.provider(&provider_id) else {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_OPTION_OFF);
+    };
     let to_client = |params: &[(&str, &str)]| -> Response {
         let mut p: Vec<(&str, &str)> = params.to_vec();
         p.push(("iss", st.issuer.as_str()));
@@ -834,158 +1341,220 @@ async fn google_callback(
         )
     };
     if q.contains_key("error") {
-        // The user cancelled at Google (or Google refused): tell the client.
+        // The user cancelled at the provider (or it refused): tell the client.
         return to_client(&[
             ("error", "access_denied"),
-            ("error_description", "Google sign-in was not completed"),
+            ("error_description", "sign-in was not completed"),
         ]);
     }
     let Some(code) = q.get("code").filter(|c| !c.is_empty()) else {
-        return plain(StatusCode::BAD_REQUEST, "missing code");
+        return pages::error(StatusCode::BAD_REQUEST, "Missing code.");
     };
-
-    let Some(http) = st.http.as_ref() else {
-        return misconfigured_response();
-    };
-    let exchange = http
-        .post(&st.google_token_url)
-        .form(&[
-            ("code", code.as_str()),
-            ("client_id", st.google_client_id.as_str()),
-            ("client_secret", st.google_client_secret.as_str()),
-            ("redirect_uri", st.callback_url().as_str()),
-            ("grant_type", "authorization_code"),
-            ("code_verifier", txn.google_verifier.as_str()),
-        ])
-        .send()
-        .await;
-    let body: Value = match exchange {
-        Ok(r) if r.status().is_success() => match r.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(target: "oauth", "google token response unreadable: {e}");
-                return plain(
-                    StatusCode::BAD_GATEWAY,
-                    "Google sign-in failed (bad token response)",
-                );
-            }
-        },
-        Ok(r) => {
-            tracing::error!(target: "oauth", status = r.status().as_u16(), "google token exchange refused");
-            return plain(StatusCode::BAD_GATEWAY, "Google sign-in failed (token exchange refused — check the client ID/secret and redirect URI)");
+    let identity = match p
+        .exchange(
+            code,
+            &st.callback_url(p.id()),
+            &binding.verifier,
+            &binding.nonce,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(ProviderError::Rejected(why)) => {
+            tracing::warn!(target: "oauth", provider = p.id(), reason = why.as_str(), "sign-in rejected");
+            return with_cookie(
+                pages::error(
+                    StatusCode::FORBIDDEN,
+                    &format!("{} sign-in could not be verified.", p.name()),
+                ),
+                &clear_cookie.1,
+            );
         }
         Err(e) => {
-            tracing::error!(target: "oauth", "google token exchange failed: {e}");
-            return plain(
-                StatusCode::BAD_GATEWAY,
-                "Google sign-in failed (could not reach Google)",
+            tracing::error!(target: "oauth", provider = p.id(), error = %e, "sign-in failed");
+            return with_cookie(
+                pages::error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "{} sign-in failed (the provider could not be reached or refused the request).",
+                        p.name()
+                    ),
+                ),
+                &clear_cookie.1,
             );
         }
     };
-    let Some(claims) = body
-        .get("id_token")
-        .and_then(Value::as_str)
-        .and_then(jwt_claims)
-    else {
-        return plain(
-            StatusCode::BAD_GATEWAY,
-            "Google sign-in failed (no ID token)",
-        );
+    let token_identity = TokenIdentity {
+        pid: p.id().to_string(),
+        uiss: identity.issuer.clone(),
+        sub: identity.subject.clone(),
+        email: if identity.email_verified {
+            identity.email.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
     };
-    let email = match check_id_token(&claims, &st.google_client_id, &txn.nonce) {
-        Ok(e) => e,
-        Err(why) => {
-            tracing::warn!(target: "oauth", reason = why, "google ID token rejected");
-            return plain(
-                StatusCode::FORBIDDEN,
-                "Google sign-in could not be verified.",
-            );
-        }
-    };
-    if !st.email_allowed(&email) {
-        tracing::warn!(target: "oauth", email = truncate(&email).as_str(), "authorization DENIED: Google account not in allowed_emails");
-        let mut resp = plain(
-            StatusCode::FORBIDDEN,
-            "This Google account is not allowed to use this SurgicalFS server.",
-        );
-        if let Ok(v) = clear_cookie.1.parse() {
-            resp.headers_mut().append(header::SET_COOKIE, v);
-        }
-        return resp;
+    if !st
+        .policy
+        .identity_allowed(&SignIn::from_verified(p.id(), p.fixed_issuer(), &identity))
+    {
+        // R1: NEVER admit here — an unlisted sign-in always gets the page that
+        // names the account; admission is only the explicit POST from it.
+        return deny_with_ticket(&st, &headers, p, &txn, &token_identity, &identity);
     }
+    // R1.3: an allowed account doesn't need an invite this browser may hold —
+    // drop it rather than leave it armed for the next account.
+    let extra_cookie = st.drop_held_invites(&headers, p.id());
 
-    // Allowlisted and verified — now ask the operator to confirm explicitly.
-    let consent_id = random_token();
+    // Allowed and verified — now ask the operator to confirm explicitly.
     let consent = Consent {
         client_id: txn.client_id.clone(),
         redirect_uri: txn.redirect_uri.clone(),
         code_challenge: txn.code_challenge.clone(),
         state: txn.state.clone(),
-        sub: email.clone(),
+        identity: token_identity,
+        display: identity.display.clone(),
+        claimed_name: identity.claimed_name.clone(),
+        binder_hash: txn.binder_hash.clone(),
         epoch: st.store.epoch(),
         created: Instant::now(),
+        rendered: Instant::now(),
     };
-    let page = consent_page(
-        &st,
-        &consent_id,
-        &consent,
-        st.store.client(&txn.client_id).as_ref(),
-    );
-    {
-        let mut consents = st.consents.lock().unwrap_or_else(|e| e.into_inner());
-        consents.retain(|_, c| c.created.elapsed() < TXN_TTL);
-        while consents.len() >= MAX_CONSENTS {
-            let oldest = consents
-                .iter()
-                .min_by_key(|(_, c)| c.created)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => consents.remove(&k),
-                None => break,
-            };
-        }
-        consents.insert(consent_id, consent);
+    let id = st.add_consent(consent.clone());
+    tracing::info!(target: "oauth", provider = p.id(), who = truncate(&identity.display).as_str(), "sign-in verified; awaiting consent");
+    let page = st.render_consent(&id, &consent, None);
+    match extra_cookie {
+        Some(c) => with_cookie(page, &c),
+        None => page,
     }
-    tracing::info!(target: "oauth", email = truncate(&email).as_str(), "Google sign-in verified; awaiting consent");
-    page
 }
 
-/// `POST /oauth/google/callback` — the operator's Allow/Deny on the consent
-/// page. Only now is our authorization code issued.
-async fn consent_decision(
+/// The denied page for a verified sign-in that is not on the list and has no
+/// invite in this browser: records the (informational) attempt and shows the
+/// page with a stateless, browser-bound ticket and a Continue button. The
+/// sign-in binder cookie is KEPT for the Continue POST.
+fn deny_with_ticket(
+    st: &FullState,
+    headers: &HeaderMap,
+    p: &Provider,
+    txn: &Txn,
+    token_identity: &TokenIdentity,
+    identity: &providers::VerifiedIdentity,
+) -> Response {
+    {
+        st.policy.record_person_request(p.id(), identity);
+        tracing::warn!(target: "oauth", provider = p.id(), who = truncate(&identity.display).as_str(), "authorization DENIED: identity not on the allowed list (invite needed)");
+        // Stateless, browser-bound enrolment ticket (nothing stored for a
+        // denied sign-in). The binder cookie is KEPT for the enrolment POST.
+        let ticket = Ticket {
+            pid: token_identity.pid.clone(),
+            uiss: token_identity.uiss.clone(),
+            sub: token_identity.sub.clone(),
+            email: token_identity.email.clone(),
+            display: identity.display.clone(),
+            claimed: identity.claimed_name.clone(),
+            cid: txn.client_id.clone(),
+            ruri: txn.redirect_uri.clone(),
+            chal: txn.code_challenge.clone(),
+            state: txn.state.clone(),
+            binder: txn.binder_hash.clone(),
+            epoch: st.store.epoch(),
+            exp: now_secs() + TICKET_TTL_SECS,
+            nonce: random_token(),
+        };
+        // Variant decided at render time from THIS browser's invite cookie.
+        let invite = st.held_invite_label(headers);
+        pages::denied(&pages::DeniedView {
+            provider_id: p.id(),
+            provider_name: p.name(),
+            display: &identity.display,
+            claimed_name: identity.claimed_name.as_deref(),
+            issuer_display: &providers::issuer_display(&identity.issuer),
+            ticket: &st.seal(&ticket),
+            invite: invite.as_deref(),
+            error: None,
+        })
+    }
+}
+
+/// `POST /oauth/{provider}/callback` — an invite-code enrolment (`ticket`)
+/// or the consent decision (`consent`).
+async fn callback_post(
     State(st): State<Arc<FullState>>,
+    Path(provider_id): Path<String>,
     headers: HeaderMap,
     Form(f): Form<HashMap<String, String>>,
 ) -> Response {
     if st.misconfigured.is_some() {
         return misconfigured_response();
     }
-    let Some(consent_id) = f.get("consent").filter(|s| !s.is_empty()) else {
-        return plain(StatusCode::BAD_REQUEST, "missing consent id");
-    };
-    // Same browser that saw the page (SameSite=Lax: no cookie on a cross-site
-    // POST, so a forged auto-submitting form fails here).
-    if !read_cookie(&headers, TXN_COOKIE)
-        .is_some_and(|c| ct_eq(c.as_bytes(), consent_id.as_bytes()))
-    {
-        tracing::warn!(target: "oauth", "consent rejected: cookie missing or mismatched");
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "consent session mismatch — start again from Claude",
-        );
+    if f.contains_key("ticket") {
+        enrol(&st, &provider_id, &headers, &f).await
+    } else {
+        consent_decision(&st, &provider_id, &headers, &f)
     }
-    let consent = st
-        .consents
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(consent_id.as_str());
-    let Some(c) = consent.filter(|c| c.created.elapsed() < TXN_TTL) else {
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "consent expired — start again from Claude",
-        );
+}
+
+/// The operator's Allow/Deny on the consent page. Only now is our
+/// authorization code issued.
+fn consent_decision(
+    st: &FullState,
+    provider_id: &str,
+    headers: &HeaderMap,
+    f: &HashMap<String, String>,
+) -> Response {
+    let Some(consent_id) = f.get("consent").filter(|s| !s.is_empty()) else {
+        return pages::error(StatusCode::BAD_REQUEST, "Missing consent id.");
     };
-    let clear_cookie = (header::SET_COOKIE, txn_cookie(&st, "", 0));
+    let allow = f.get("decision").map(String::as_str) == Some("allow");
+    let confirmed = f.get("confirm").map(String::as_str) == Some("yes");
+    // Checks that do NOT consume the consent (a forged or premature POST can
+    // never use up the legitimate browser's consent).
+    let c = {
+        let mut consents = st.consents.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = consents
+            .get_mut(consent_id.as_str())
+            .filter(|c| c.created.elapsed() < TXN_TTL)
+        else {
+            return pages::error(
+                StatusCode::BAD_REQUEST,
+                "Consent expired — start again from your AI app.",
+            );
+        };
+        // Same browser that saw the page (SameSite=Lax: no cookie on a
+        // cross-site POST, so a forged auto-submitting form fails here).
+        if !st.binder_matches(headers, &c.binder_hash) {
+            tracing::warn!(target: "oauth", "consent rejected: cookie missing or mismatched");
+            return pages::error(
+                StatusCode::BAD_REQUEST,
+                "Consent session mismatch — start again from your AI app.",
+            );
+        }
+        if c.identity.pid != provider_id {
+            return pages::error(
+                StatusCode::BAD_REQUEST,
+                "Consent does not belong to this sign-in — start again from your AI app.",
+            );
+        }
+        if allow && (!confirmed || c.rendered.elapsed() < st.consent_dwell) {
+            // F5: two deliberate actions + a server-side dwell. Re-render
+            // (NOT consumed) and restart the dwell.
+            c.rendered = Instant::now();
+            let snapshot = c.clone();
+            drop(consents);
+            tracing::info!(target: "oauth", "consent re-shown: box not ticked or Allow too soon");
+            return st.render_consent(
+                consent_id,
+                &snapshot,
+                Some("Tick the box above the details if you started this connection yourself, then click Allow."),
+            );
+        }
+        match consents.remove(consent_id.as_str()) {
+            Some(c) => c,
+            None => return pages::error(StatusCode::BAD_REQUEST, "Consent expired."),
+        }
+    };
+    let clear_cookie = (header::SET_COOKIE, st.clear_cookie());
     let to_client = |params: &[(&str, &str)]| -> Response {
         let mut p: Vec<(&str, &str)> = params.to_vec();
         p.push(("iss", st.issuer.as_str()));
@@ -997,14 +1566,17 @@ async fn consent_decision(
             vec![clear_cookie.clone()],
         )
     };
-    if f.get("decision").map(String::as_str) != Some("allow") {
+    if !allow {
         tracing::info!(target: "oauth", "authorization DENIED by the operator on the consent page");
         return to_client(&[
             ("error", "access_denied"),
             ("error_description", "the request was denied"),
         ]);
     }
-    if c.epoch != st.store.epoch() || !st.email_allowed(&c.sub) {
+    if c.epoch != st.store.epoch()
+        || !st.identity_allowed(&c.identity)
+        || !st.grant_target_ok(st.store.client(&c.client_id), &c.redirect_uri)
+    {
         return to_client(&[
             ("error", "access_denied"),
             ("error_description", "authorization revoked"),
@@ -1023,14 +1595,98 @@ async fn consent_decision(
                 client_id: c.client_id.clone(),
                 redirect_uri: c.redirect_uri.clone(),
                 code_challenge: c.code_challenge.clone(),
-                sub: c.sub.clone(),
+                identity: c.identity.clone(),
                 epoch: c.epoch,
                 created: Instant::now(),
             },
         );
     }
-    tracing::info!(target: "oauth", email = truncate(&c.sub).as_str(), "authorization granted (Google sign-in + consent)");
+    tracing::info!(target: "oauth", provider = c.identity.pid.as_str(), "authorization granted (sign-in + consent)");
     to_client(&[("code", our_code.as_str())])
+}
+
+/// The denied page's **Continue** (N3 order "sign in first"): the sealed,
+/// browser-bound ticket proves a verified upstream sign-in in THIS browser;
+/// an invite claimed by THIS browser (invite cookie) then admits the pinned
+/// identity through `admit`, and the flow continues to the consent page.
+/// No code is ever typed here.
+async fn enrol(
+    st: &FullState,
+    provider_id: &str,
+    headers: &HeaderMap,
+    f: &HashMap<String, String>,
+) -> Response {
+    const MSG_BAD_TICKET: &str =
+        "This sign-in has expired or is not valid any more — start again from your AI app.";
+    let Some(t) = f.get("ticket").and_then(|s| st.open(s)) else {
+        tracing::warn!(target: "oauth", "enrolment rejected: ticket invalid or expired");
+        return pages::error(StatusCode::BAD_REQUEST, MSG_BAD_TICKET);
+    };
+    if !st.binder_matches(headers, &t.binder) {
+        tracing::warn!(target: "oauth", "enrolment rejected: sign-in cookie missing or mismatched");
+        return pages::error(StatusCode::BAD_REQUEST, MSG_SESSION_MISMATCH);
+    }
+    if t.epoch != st.store.epoch() || st.ticket_used(&t.nonce) {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_BAD_TICKET);
+    }
+    if t.pid != provider_id {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_BAD_TICKET);
+    }
+    let Some(p) = st.provider(provider_id) else {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_OPTION_OFF);
+    };
+    if !st.grant_target_ok(st.store.client(&t.cid), &t.ruri) {
+        return pages::error(StatusCode::BAD_REQUEST, MSG_APP_GONE);
+    }
+    let identity = t.identity();
+    // The ONLY admission path (R1): this explicit POST from the page that
+    // named the account; decided now, under the writer lock, from the invite
+    // cookie as it is NOW.
+    let extra_cookie = match admit(st, headers, &identity, &t.display).await {
+        Admission::AlreadyAllowed => st.drop_held_invites(headers, p.id()),
+        Admission::Admitted => Some(st.clear_invite_cookie()),
+        Admission::Failed => return admission_failed_page(),
+        Admission::NoInvite => {
+            tracing::info!(target: "oauth", provider = p.id(), "Continue without an invite opened in this browser");
+            // Re-rendered with the SAME ticket (no new ticket, no longer life).
+            return pages::denied(&pages::DeniedView {
+                provider_id: p.id(),
+                provider_name: p.name(),
+                display: &t.display,
+                claimed_name: t.claimed.as_deref(),
+                issuer_display: &providers::issuer_display(&t.uiss),
+                ticket: f.get("ticket").map(String::as_str).unwrap_or(""),
+                invite: None,
+                error: Some("No invite has been opened in this browser yet."),
+            });
+        }
+    };
+    st.mark_ticket_used(&t);
+    if !st.identity_allowed(&identity) {
+        return pages::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The account could not be admitted.",
+        );
+    }
+    let consent = Consent {
+        client_id: t.cid.clone(),
+        redirect_uri: t.ruri.clone(),
+        code_challenge: t.chal.clone(),
+        state: t.state.clone(),
+        identity,
+        display: t.display.clone(),
+        claimed_name: t.claimed.clone(),
+        binder_hash: t.binder.clone(),
+        epoch: t.epoch,
+        created: Instant::now(),
+        rendered: Instant::now(),
+    };
+    let id = st.add_consent(consent.clone());
+    let page = st.render_consent(&id, &consent, None);
+    match extra_cookie {
+        Some(c) => with_cookie(page, &c),
+        None => page,
+    }
 }
 
 /// Client authentication at `/token`: `client_id` from the form or HTTP Basic;
@@ -1117,18 +1773,24 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Issue tokens unless a revocation happened since `epoch` was captured.
+/// Issue tokens unless a revocation happened since `epoch` was captured (or
+/// the client vanished). The grant is bound to `redirect_uri`.
 fn tokens_response(
     st: &FullState,
     client_id: &str,
-    sub: &str,
+    identity: &TokenIdentity,
+    redirect_uri: &str,
     family: Option<&str>,
     epoch: u64,
 ) -> Response {
-    let Some(set) = st
-        .store
-        .issue_tokens(sub, client_id, &st.resource(), family, epoch)
-    else {
+    let Some(set) = st.store.issue_tokens(
+        identity,
+        client_id,
+        redirect_uri,
+        &st.resource(),
+        family,
+        epoch,
+    ) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -1207,15 +1869,29 @@ async fn token(
                     "PKCE verification failed",
                 );
             }
-            if !st.email_allowed(&issued.sub) {
+            if !st.identity_allowed(&issued.identity) {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
                     "account no longer allowed",
                 );
             }
+            if !st.grant_target_ok(st.store.client(&client_id), &issued.redirect_uri) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "app no longer allowed",
+                );
+            }
             tracing::info!(target: "oauth", "authorization code redeemed (full)");
-            tokens_response(&st, &client_id, &issued.sub, None, issued.epoch)
+            tokens_response(
+                &st,
+                &client_id,
+                &issued.identity,
+                &issued.redirect_uri,
+                None,
+                issued.epoch,
+            )
         }
         Some("refresh_token") => {
             let Some(rt) = param("refresh_token") else {
@@ -1228,6 +1904,8 @@ async fn token(
             let (rec, epoch) = match st.store.redeem_refresh_token(rt, &client_id) {
                 Ok(x) => x,
                 Err(_) => {
+                    // Writes only if persisted state changed (a known token
+                    // was burned / a family revoked) — never for garbage.
                     st.store.persist_best_effort().await;
                     return oauth_error(
                         StatusCode::BAD_REQUEST,
@@ -1236,7 +1914,8 @@ async fn token(
                     );
                 }
             };
-            if !st.email_allowed(&rec.sub) {
+            let identity = rec.identity();
+            if !st.identity_allowed(&identity) {
                 st.store.persist_best_effort().await;
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
@@ -1244,8 +1923,23 @@ async fn token(
                     "account no longer allowed",
                 );
             }
+            if !st.grant_target_ok(st.store.established_client(&client_id), &rec.redirect_uri) {
+                st.store.persist_best_effort().await;
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "app no longer allowed",
+                );
+            }
             tracing::info!(target: "oauth", "token refreshed (full)");
-            tokens_response(&st, &client_id, &rec.sub, Some(&rec.family), epoch)
+            tokens_response(
+                &st,
+                &client_id,
+                &identity,
+                &rec.redirect_uri,
+                Some(&rec.family),
+                epoch,
+            )
         }
         _ => {
             return oauth_error(
@@ -1260,15 +1954,17 @@ async fn token(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::state::{IdentityEntry, ProviderSettings};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use tower::ServiceExt; // for `oneshot`
 
-    const ISSUER: &str = "https://mcp.example.com";
-    const CB: &str = "https://claude.ai/api/mcp/auth_callback";
-    const GID: &str = "gid.apps.googleusercontent.com";
+    pub(crate) const ISSUER: &str = "https://mcp.example.com";
+    const CB: &str = "https://app.example.com/oauth/callback";
+    const CB2: &str = "https://app.example.com/oauth/other";
+    pub(crate) const CID: &str = "client-id-at-idp";
     // Challenge computed independently: openssl dgst -sha256 -binary | base64url.
     const VERIFIER: &str = "dBjftJeZ4CVP-mJ92ZhLGrfaKXy0UcYdcBGxUmS2w2PU";
     const CHALLENGE: &str = "vEm9Vss64Tjanm6hNRiUCnD_1GMd27qFDM5uSarildo";
@@ -1277,55 +1973,274 @@ mod tests {
         super::super::percent_encode(s)
     }
 
-    fn settings() -> OAuthSettings {
-        OAuthSettings {
-            mode: "full".into(),
-            issuer: format!("{ISSUER}/"),
-            google_client_id: GID.into(),
-            google_client_secret: "gsecret".into(),
-            allowed_emails: vec!["Me@Example.com".into()],
+    // ── Mock identity providers (in-process, 127.0.0.1:0) ──
+
+    /// Mock OpenID Connect provider: discovery + token endpoint. The ID token
+    /// is built from the shared claims (unsigned — see providers::oidc).
+    pub(crate) struct MockIdp {
+        pub base: String,
+        pub doc: Arc<Mutex<Value>>,
+        pub claims: Arc<Mutex<Value>>,
+        pub last_form: Arc<Mutex<HashMap<String, String>>>,
+        pub last_basic: Arc<Mutex<Option<String>>>,
+        /// HTTP status the token endpoint answers with (200 = ID token).
+        pub token_status: Arc<Mutex<u16>>,
+        /// HTTP status the discovery endpoint answers with.
+        pub discovery_status: Arc<Mutex<u16>>,
+        /// Number of discovery requests served.
+        pub discovery_hits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    pub(crate) async fn mock_idp() -> MockIdp {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let doc = Arc::new(Mutex::new(json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/auth"),
+            "token_endpoint": format!("{base}/token"),
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+        })));
+        let claims = Arc::new(Mutex::new(json!({})));
+        let last_form = Arc::new(Mutex::new(HashMap::new()));
+        let last_basic = Arc::new(Mutex::new(None));
+        let token_status = Arc::new(Mutex::new(200u16));
+        let discovery_status = Arc::new(Mutex::new(200u16));
+        let discovery_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (d, c, lf, lb, ts) = (
+            doc.clone(),
+            claims.clone(),
+            last_form.clone(),
+            last_basic.clone(),
+            token_status.clone(),
+        );
+        let (ds, dh) = (discovery_status.clone(), discovery_hits.clone());
+        let discovery = move || {
+            let (d, ds, dh) = (d.clone(), ds.clone(), dh.clone());
+            async move {
+                dh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let code = *ds.lock().unwrap();
+                (
+                    StatusCode::from_u16(code).unwrap(),
+                    Json(d.lock().unwrap().clone()),
+                )
+            }
+        };
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery.clone()))
+            .route("/common/v2.0/.well-known/openid-configuration", get(discovery))
+            .route(
+                "/token",
+                post(move |h: HeaderMap, Form(f): Form<HashMap<String, String>>| {
+                    let (c, lf, lb, ts) = (c.clone(), lf.clone(), lb.clone(), ts.clone());
+                    async move {
+                        *lf.lock().unwrap() = f;
+                        *lb.lock().unwrap() = h
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        let code = *ts.lock().unwrap();
+                        if code != 200 {
+                            return (
+                                StatusCode::from_u16(code).unwrap(),
+                                Json(json!({"error": "invalid_grant"})),
+                            );
+                        }
+                        let payload =
+                            B64.encode(serde_json::to_vec(&*c.lock().unwrap()).unwrap());
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "id_token": format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig") })),
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        MockIdp {
+            base,
+            doc,
+            claims,
+            last_form,
+            last_basic,
+            token_status,
+            discovery_status,
+            discovery_hits,
         }
     }
 
-    /// Mock Google token endpoint: returns an unsigned ID token built from the
-    /// shared claims, and records the last form it received.
-    struct MockGoogle {
-        url: String,
-        claims: Arc<Mutex<Value>>,
+    pub(crate) fn oidc_provider(id: &str, idp: &MockIdp) -> ProviderSettings {
+        ProviderSettings {
+            id: id.into(),
+            kind: "oidc".into(),
+            name: format!("IdP {id}"),
+            issuer: idp.base.clone(),
+            client_id: CID.into(),
+            client_secret: "fake-idp-secret".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Mock GitHub: token endpoint + `/user` + `/user/emails`.
+    struct MockGitHub {
+        base: String,
+        emails: Arc<Mutex<Value>>,
+        user_status: Arc<Mutex<u16>>,
         last_form: Arc<Mutex<HashMap<String, String>>>,
     }
 
-    async fn mock_google() -> MockGoogle {
-        let claims = Arc::new(Mutex::new(json!({})));
-        let last_form = Arc::new(Mutex::new(HashMap::new()));
-        let (c, lf) = (claims.clone(), last_form.clone());
-        let app = Router::new().route(
-            "/token",
-            post(move |Form(f): Form<HashMap<String, String>>| {
-                let (c, lf) = (c.clone(), lf.clone());
-                async move {
-                    *lf.lock().unwrap() = f;
-                    let payload = B64.encode(serde_json::to_vec(&*c.lock().unwrap()).unwrap());
-                    Json(json!({ "id_token": format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig") }))
-                }
-            }),
-        );
+    async fn mock_github() -> MockGitHub {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let emails = Arc::new(Mutex::new(json!([
+            {"email": "other@example.com", "primary": false, "verified": true},
+            {"email": "Octo@Example.com", "primary": true, "verified": true},
+        ])));
+        let user_status = Arc::new(Mutex::new(200u16));
+        let last_form = Arc::new(Mutex::new(HashMap::new()));
+        let (e, us, lf) = (emails.clone(), user_status.clone(), last_form.clone());
+        let us2 = us.clone();
+        let app = Router::new()
+            .route(
+                "/login/oauth/access_token",
+                post(
+                    move |h: HeaderMap, Form(f): Form<HashMap<String, String>>| {
+                        let lf = lf.clone();
+                        async move {
+                            assert_eq!(h[header::ACCEPT], "application/json");
+                            let bad = f.get("code").map(String::as_str) == Some("bad");
+                            *lf.lock().unwrap() = f;
+                            if bad {
+                                Json(json!({"error": "bad_verification_code"}))
+                            } else {
+                                Json(json!({"access_token": "gho_fake", "token_type": "bearer"}))
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/user",
+                get(move |h: HeaderMap| {
+                    let us = us.clone();
+                    async move {
+                        assert_eq!(h[header::AUTHORIZATION], "Bearer gho_fake");
+                        assert!(h.get(header::USER_AGENT).is_some());
+                        let code = *us.lock().unwrap();
+                        (
+                            StatusCode::from_u16(code).unwrap(),
+                            Json(json!({"id": 4242, "login": "octo"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/user/emails",
+                get(move || {
+                    let (e, us) = (e.clone(), us2.clone());
+                    async move {
+                        let _ = us;
+                        Json(e.lock().unwrap().clone())
+                    }
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        MockGoogle {
-            url: format!("http://{addr}/token"),
-            claims,
+        MockGitHub {
+            base,
+            emails,
+            user_status,
             last_form,
         }
     }
 
-    fn state_with(google: &MockGoogle) -> Arc<FullState> {
-        Arc::new(FullState::with_google_urls(
-            &settings(),
-            Store::in_memory(),
-            "https://accounts.example/auth",
-            &google.url,
+    fn github_provider(gh: &MockGitHub) -> ProviderSettings {
+        ProviderSettings {
+            id: "gh".into(),
+            kind: "github".into(),
+            name: "Code Host".into(),
+            base_url: gh.base.clone(),
+            api_url: gh.base.clone(),
+            client_id: "gh-client".into(),
+            client_secret: "fake-gh-secret".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn email_identity(provider: &str, email: &str) -> IdentityEntry {
+        IdentityEntry {
+            provider: provider.into(),
+            email: Some(email.into()),
+            label: email.into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn settings_for(
+        providers: Vec<ProviderSettings>,
+        identities: Vec<IdentityEntry>,
+    ) -> OAuthSettings {
+        OAuthSettings {
+            mode: "full".into(),
+            issuer: format!("{ISSUER}/"),
+            providers,
+            allow_loopback_redirects: true,
+            allowed_redirect_uris: vec![CB.into(), CB2.into()],
+            identities,
+            ..Default::default()
+        }
+    }
+
+    /// A fresh, unique temp dir for a test's sidecar.
+    pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-full-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// FullState with a real writer (temp sidecar) and NO consent dwell
+    /// (the dwell has its own test).
+    fn state_from(s: &OAuthSettings) -> Arc<FullState> {
+        Arc::new(build_state(s, Duration::ZERO).0)
+    }
+
+    fn build_state(s: &OAuthSettings, dwell: Duration) -> (FullState, Arc<SettingsWriter>) {
+        let policy = Arc::new(Policy::from_settings(s));
+        let writer = Arc::new(SettingsWriter::new(
+            temp_dir("w").join("surgicalfs-oauth.json"),
+            s.clone(),
+            s.clone(),
+            policy.clone(),
+        ));
+        let st = FullState::new(s, Store::in_memory(), policy)
+            .with_writer(writer.clone())
+            .with_dwell(dwell);
+        (st, writer)
+    }
+
+    /// The txn id from a chooser page link.
+    fn txn_from_chooser(body: &str) -> String {
+        body.split("/authorize?txn=")
+            .nth(1)
+            .and_then(|r| r.split('&').next())
+            .expect("txn link in chooser")
+            .to_string()
+    }
+
+    /// The binder cookie pair under the https name.
+    const COOKIE_NAME: &str = "__Host-sfs_oauth_txn";
+
+    /// One OIDC provider "idp" + `me@example.com` allowed by verified email.
+    fn state_with(idp: &MockIdp) -> Arc<FullState> {
+        state_from(&settings_for(
+            vec![oidc_provider("idp", idp)],
+            vec![email_identity("idp", "Me@Example.com")],
         ))
     }
 
@@ -1360,7 +2275,7 @@ mod tests {
     }
 
     async fn register_client(app: Router, auth_method: &str) -> (String, Option<String>) {
-        let body = json!({ "client_name": "Claude", "redirect_uris": [CB], "token_endpoint_auth_method": auth_method });
+        let body = json!({ "client_name": "Some App", "redirect_uris": [CB], "token_endpoint_auth_method": auth_method });
         let req = Request::post("/register")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -1376,30 +2291,57 @@ mod tests {
 
     fn authorize_uri(client_id: &str) -> String {
         format!(
-            "/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}&code_challenge_method=S256&state=claude-state&resource={}",
+            "/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}&code_challenge_method=S256&state=app-state&resource={}",
             pe(CB),
             pe(&format!("{ISSUER}/mcp"))
         )
     }
 
-    /// Run /authorize → (txn state, google nonce, google code_challenge, cookie pair).
-    async fn start(app: Router, client_id: &str) -> (String, String, String, String) {
+    fn cookie_pair(h: &HeaderMap) -> String {
+        h[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Run /authorize (single provider) → (txn state, nonce, upstream
+    /// code_challenge, cookie pair).
+    async fn start(
+        app: Router,
+        idp: &MockIdp,
+        client_id: &str,
+    ) -> (String, String, String, String) {
         let (st, h, body) = send(app, get_req(&authorize_uri(client_id), None)).await;
         assert_eq!(st, StatusCode::FOUND, "{body}");
         let loc = h[header::LOCATION].to_str().unwrap().to_string();
-        assert!(loc.starts_with("https://accounts.example/auth?"));
-        assert_eq!(qp(&loc, "client_id").as_deref(), Some(GID));
+        assert!(loc.starts_with(&format!("{}/auth?", idp.base)), "{loc}");
+        assert_eq!(qp(&loc, "client_id").as_deref(), Some(CID));
         assert_eq!(
             qp(&loc, "redirect_uri").as_deref(),
-            Some("https%3A%2F%2Fmcp.example.com%2Foauth%2Fgoogle%2Fcallback")
+            Some("https%3A%2F%2Fmcp.example.com%2Foauth%2Fidp%2Fcallback")
         );
-        assert_eq!(qp(&loc, "scope").as_deref(), Some("openid%20email"));
+        assert_eq!(
+            qp(&loc, "scope").as_deref(),
+            Some("openid%20email%20profile")
+        );
+        assert_eq!(qp(&loc, "prompt").as_deref(), Some("select_account"));
+        assert_eq!(qp(&loc, "code_challenge_method").as_deref(), Some("S256"));
         let cookie = h[header::SET_COOKIE].to_str().unwrap().to_string();
         assert!(
-            cookie.contains("HttpOnly")
+            cookie.starts_with(&format!("{COOKIE_NAME}="))
+                && cookie.contains("HttpOnly")
                 && cookie.contains("Secure")
                 && cookie.contains("SameSite=Lax")
+                && cookie.contains("Path=/;")
+                && !cookie.contains("Domain"),
+            "{cookie}"
         );
+        // F11: the cookie carries its own binder, not the upstream state.
+        let state = qp(&loc, "state").unwrap();
+        assert!(!cookie.contains(&state), "cookie decoupled from state");
         (
             qp(&loc, "state").unwrap(),
             qp(&loc, "nonce").unwrap(),
@@ -1408,78 +2350,96 @@ mod tests {
         )
     }
 
-    fn good_claims(nonce: &str) -> Value {
+    pub(crate) fn good_claims(base: &str, nonce: &str) -> Value {
         let now = chrono::Utc::now().timestamp();
         json!({
-            "iss": "https://accounts.google.com", "aud": GID, "exp": now + 300, "iat": now,
+            "iss": base, "aud": CID, "exp": now + 300, "iat": now, "sub": "user-1",
             "nonce": nonce, "email": "me@example.com", "email_verified": true,
         })
     }
 
-    /// Full browser leg: authorize → (mock) Google → callback → our code.
-    async fn obtain_code(app: Router, google: &MockGoogle, client_id: &str) -> String {
-        let (consent_id, cookie) = reach_consent(app.clone(), google, client_id).await;
-        let (s, h, body) = send(app, consent_post(&consent_id, "allow", Some(&cookie))).await;
+    /// Full browser leg: authorize → (mock) IdP → callback → our code.
+    async fn obtain_code(app: Router, idp: &MockIdp, client_id: &str) -> String {
+        let (consent_id, cookie) = reach_consent(app.clone(), idp, client_id).await;
+        let (s, h, body) = send(
+            app,
+            consent_post("idp", &consent_id, "allow", Some(&cookie)),
+        )
+        .await;
         assert_eq!(s, StatusCode::FOUND, "{body}");
         qp(h[header::LOCATION].to_str().unwrap(), "code").unwrap()
     }
 
-    /// authorize → (mock) Google → callback → consent page. Returns the consent
-    /// id embedded in the page and the cookie pair it set.
-    async fn reach_consent(app: Router, google: &MockGoogle, client_id: &str) -> (String, String) {
-        let (txn, nonce, _, cookie) = start(app.clone(), client_id).await;
-        *google.claims.lock().unwrap() = good_claims(&nonce);
+    /// authorize → (mock) IdP → callback → consent page. Returns the consent
+    /// id embedded in the page and the browser's binder cookie pair.
+    async fn reach_consent(app: Router, idp: &MockIdp, client_id: &str) -> (String, String) {
+        let (txn, nonce, _, cookie) = start(app.clone(), idp, client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
         let (s, h, body) = send(
             app,
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"),
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
                 Some(&cookie),
             ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        consent_from_page(&h, &body)
+        assert!(h.get(header::SET_COOKIE).is_none(), "binder cookie kept");
+        consent_from_page(&body, &cookie)
     }
 
-    fn consent_from_page(h: &HeaderMap, body: &str) -> (String, String) {
+    fn consent_from_page(body: &str, cookie: &str) -> (String, String) {
         let id = body
             .split("name=\"consent\" value=\"")
             .nth(1)
             .and_then(|r| r.split('"').next())
             .expect("consent id in page")
             .to_string();
-        let cookie = h[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            cookie,
-            format!("sfs_oauth_txn={id}"),
-            "cookie bound to consent"
-        );
-        (id, cookie)
+        assert!(body.contains("name=\"confirm\" value=\"yes\" required"));
+        (id, cookie.to_string())
     }
 
-    fn consent_post(consent_id: &str, decision: &str, cookie: Option<&str>) -> Request<Body> {
-        let mut b = Request::post(GOOGLE_CALLBACK_PATH)
+    fn consent_post(
+        pid: &str,
+        consent_id: &str,
+        decision: &str,
+        cookie: Option<&str>,
+    ) -> Request<Body> {
+        let mut b = Request::post(format!("/oauth/{pid}/callback"))
             .header("content-type", "application/x-www-form-urlencoded");
         if let Some(c) = cookie {
             b = b.header(header::COOKIE, c);
         }
         b.body(Body::from(format!(
-            "consent={consent_id}&decision={decision}"
+            "consent={consent_id}&confirm=yes&decision={decision}"
         )))
         .unwrap()
     }
 
+    async fn redeem(app: Router, code: &str, client_id: &str) -> (StatusCode, Value) {
+        let form = format!(
+            "grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={client_id}&redirect_uri={}",
+            pe(CB)
+        );
+        let (s, _, body) = send(app, post_form("/token", &form, None)).await;
+        (s, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
     #[test]
     fn validate_settings() {
-        assert_eq!(validate(&settings()).unwrap(), ISSUER);
+        let idp_like = ProviderSettings {
+            id: "idp".into(),
+            kind: "oidc".into(),
+            issuer: "https://idp.example.com".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let base = settings_for(vec![idp_like.clone()], vec![]);
+        assert_eq!(validate(&base).unwrap(), ISSUER, "zero identities is valid");
         let with = |f: &dyn Fn(&mut OAuthSettings)| {
-            let mut s = settings();
+            let mut s = base.clone();
             f(&mut s);
             validate(&s)
         };
@@ -1488,17 +2448,37 @@ mod tests {
         assert!(with(&|s| s.issuer = "http://mcp.example.com".into()).is_err());
         assert!(with(&|s| s.issuer = "https://user@mcp.example.com".into()).is_err());
         assert!(with(&|s| s.issuer = "http://127.0.0.1:8787".into()).is_ok());
-        assert!(with(&|s| s.google_client_id = " ".into()).is_err());
-        assert!(with(&|s| s.google_client_secret = String::new()).is_err());
-        assert!(with(&|s| s.allowed_emails = vec![]).is_err());
-        assert!(with(&|s| s.allowed_emails = vec!["nope".into()]).is_err());
-        assert!(with(&|s| s.allowed_emails = vec!["@x.com".into()]).is_err());
+        assert!(with(&|s| s.providers.clear()).is_err(), "no provider");
+        assert!(
+            with(&|s| s.providers[0].enabled = false).is_err(),
+            "none enabled"
+        );
+        assert!(with(&|s| s.providers[0].client_id = " ".into()).is_err());
+        assert!(with(&|s| s.providers[0].client_secret = String::new()).is_err());
+        assert!(with(&|s| s.providers[0].issuer = "http://idp.example.com".into()).is_err());
+        assert!(
+            with(&|s| s.providers.push(s.providers[0].clone())).is_err(),
+            "duplicate id"
+        );
+        assert!(
+            with(&|s| s.allowed_redirect_uris = vec!["http://evil.example.com/cb".into()]).is_err()
+        );
+        assert!(with(&|s| s.identities = vec![email_identity("idp", "nope")]).is_err());
+        assert!(with(&|s| s.identities = vec![email_identity("idp", "@x.com")]).is_err());
+        // A disabled, incomplete extra provider is fine (a staged draft).
+        assert!(with(&|s| s.providers.push(ProviderSettings {
+            id: "draft".into(),
+            kind: "github".into(),
+            enabled: false,
+            ..Default::default()
+        }))
+        .is_ok());
     }
 
     #[tokio::test]
-    async fn full_flow_google_signin_to_tokens_and_refresh() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+    async fn full_flow_oidc_signin_to_tokens_and_refresh() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
 
         // Discovery uses the configured issuer, not the Host header.
@@ -1514,18 +2494,19 @@ mod tests {
 
         let (client_id, secret) = register_client(app.clone(), "none").await;
         assert!(secret.is_none());
-        let (txn, nonce, google_challenge, cookie) = start(app.clone(), &client_id).await;
-        *google.claims.lock().unwrap() = good_claims(&nonce);
+        let (txn, nonce, upstream_challenge, cookie) = start(app.clone(), &idp, &client_id).await;
+        assert_eq!(st.provider_status("idp").as_deref(), Some("ready"));
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
 
         let (s, h, body) = send(
             app.clone(),
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=gcode"),
+                &format!("/oauth/idp/callback?state={txn}&code=upcode"),
                 Some(&cookie),
             ),
         )
         .await;
-        // Consent page: names the connector + account, frame-blocked, no code yet.
+        // Consent page: names the app, provider + account, frame-blocked, no code yet.
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(h.get(header::LOCATION).is_none());
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
@@ -1534,49 +2515,61 @@ mod tests {
             .unwrap()
             .contains("frame-ancestors 'none'"));
         assert!(
-            body.contains("Claude")
+            body.contains("Some App")
                 && body.contains("me@example.com")
-                && body.contains("claude.ai")
+                && body.contains("app.example.com")
+                && body.contains("IdP idp")
+                && body.contains("in your AI app yourself")
         );
-        let (consent_id, consent_cookie) = consent_from_page(&h, &body);
+        let (consent_id, consent_cookie) = consent_from_page(&body, &cookie);
         let (s, h, body) = send(
             app.clone(),
-            consent_post(&consent_id, "allow", Some(&consent_cookie)),
+            consent_post("idp", &consent_id, "allow", Some(&consent_cookie)),
         )
         .await;
         assert_eq!(s, StatusCode::FOUND, "{body}");
         let loc = h[header::LOCATION].to_str().unwrap().to_string();
         assert!(loc.starts_with(CB));
-        assert_eq!(qp(&loc, "state").as_deref(), Some("claude-state"));
+        assert_eq!(qp(&loc, "state").as_deref(), Some("app-state"));
         assert_eq!(
             qp(&loc, "iss").as_deref(),
             Some("https%3A%2F%2Fmcp.example.com")
         );
         let code = qp(&loc, "code").unwrap();
-        // The server→Google leg used PKCE + the secret + the exact callback URI.
+        // The server→IdP leg used PKCE + client_secret_post + the exact callback URI.
         {
-            let f = google.last_form.lock().unwrap();
-            assert_eq!(f["code"], "gcode");
-            assert_eq!(f["client_secret"], "gsecret");
-            assert_eq!(f["redirect_uri"], format!("{ISSUER}{GOOGLE_CALLBACK_PATH}"));
-            assert_eq!(s256(&f["code_verifier"]), google_challenge);
+            let f = idp.last_form.lock().unwrap();
+            assert_eq!(f["code"], "upcode");
+            assert_eq!(f["client_id"], CID);
+            assert_eq!(f["client_secret"], "fake-idp-secret");
+            assert_eq!(f["redirect_uri"], format!("{ISSUER}/oauth/idp/callback"));
+            assert_eq!(s256(&f["code_verifier"]), upstream_challenge);
+            assert!(idp.last_basic.lock().unwrap().is_none());
         }
 
-        let form = format!(
-            "grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={client_id}&redirect_uri={}",
-            pe(CB)
-        );
-        let (s, _, body) = send(app.clone(), post_form("/token", &form, None)).await;
-        assert_eq!(s, StatusCode::OK, "{body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
+        let (s, v) = redeem(app.clone(), &code, &client_id).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
         let access = v["access_token"].as_str().unwrap().to_string();
         let refresh = v["refresh_token"].as_str().unwrap().to_string();
         assert!(st.check_bearer(Some(&format!("Bearer {access}"))));
+        let claims = st
+            .store
+            .verify_access_token(&access, &format!("{ISSUER}/mcp"))
+            .unwrap();
+        assert_eq!(
+            (
+                claims.pid.as_str(),
+                claims.uiss.as_str(),
+                claims.sub.as_str(),
+                claims.email.as_str()
+            ),
+            ("idp", idp.base.as_str(), "user-1", "me@example.com")
+        );
         assert!(!st.check_bearer(Some("Bearer nope")));
         assert!(!st.check_bearer(None));
 
         // Code replay rejected.
-        let (s, _, _) = send(app.clone(), post_form("/token", &form, None)).await;
+        let (s, _) = redeem(app.clone(), &code, &client_id).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
         // Refresh rotates; the old refresh token is dead.
@@ -1591,19 +2584,90 @@ mod tests {
         assert!(!st.check_bearer(Some(&format!("Bearer {access}"))));
     }
 
+    /// Basic client auth at the upstream token endpoint when discovery lists
+    /// only Basic.
+    #[tokio::test]
+    async fn oidc_uses_basic_when_only_basic_listed() {
+        let idp = mock_idp().await;
+        idp.doc.lock().unwrap()["token_endpoint_auth_methods_supported"] =
+            json!(["client_secret_basic"]);
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let _ = obtain_code(app, &idp, &client_id).await;
+        let basic = idp.last_basic.lock().unwrap().clone().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(basic.strip_prefix("Basic ").unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            format!("{CID}:fake-idp-secret")
+        );
+        assert!(!idp.last_form.lock().unwrap().contains_key("client_secret"));
+    }
+
+    /// Multi-tenant (`{tenantid}`) issuer end to end.
+    #[tokio::test]
+    async fn templated_issuer_end_to_end() {
+        let idp = mock_idp().await;
+        let tid = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        idp.doc.lock().unwrap()["issuer"] = json!(format!("{}/{{tenantid}}/v2.0", idp.base));
+        let mut p = oidc_provider("multi", &idp);
+        p.issuer = format!("{}/common/v2.0", idp.base);
+        let pinned = IdentityEntry {
+            provider: "multi".into(),
+            issuer: Some(format!("{}/{tid}/v2.0", idp.base)),
+            subject: Some("user-1".into()),
+            ..Default::default()
+        };
+        let st = state_from(&settings_for(vec![p], vec![pinned]));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        for (iss, tid_claim, want) in [
+            (format!("{}/{tid}/v2.0", idp.base), tid, StatusCode::OK),
+            (
+                format!("{}/{tid}/v2.0", idp.base),
+                "not-a-guid",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                format!("{}/{{tenantid}}/v2.0", idp.base),
+                tid,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (s, h, _) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+            assert_eq!(s, StatusCode::FOUND);
+            let loc = h[header::LOCATION].to_str().unwrap().to_string();
+            let cookie = cookie_pair(&h);
+            let mut c = good_claims(&iss, &qp(&loc, "nonce").unwrap());
+            c["email_verified"] = json!(false); // pinned identity — email irrelevant
+            c["tid"] = json!(tid_claim);
+            *idp.claims.lock().unwrap() = c;
+            let (s, _, body) = send(
+                app.clone(),
+                get_req(
+                    &format!(
+                        "/oauth/multi/callback?state={}&code=g",
+                        qp(&loc, "state").unwrap()
+                    ),
+                    Some(&cookie),
+                ),
+            )
+            .await;
+            assert_eq!(s, want, "{iss} {tid_claim}: {body}");
+        }
+    }
+
     #[tokio::test]
     async fn callback_rejections_never_issue_a_code() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
         let (client_id, _) = register_client(app.clone(), "none").await;
 
         type Mutate = Box<dyn Fn(&mut Value)>;
         let bad_claims: Vec<(&str, Mutate)> = vec![
-            (
-                "disallowed email",
-                Box::new(|c| c["email"] = json!("stranger@example.com")),
-            ),
             (
                 "unverified email",
                 Box::new(|c| c["email_verified"] = json!(false)),
@@ -1618,16 +2682,17 @@ mod tests {
                 Box::new(|c| c["iss"] = json!("https://evil.example")),
             ),
             ("expired", Box::new(|c| c["exp"] = json!(1))),
+            ("no subject", Box::new(|c| c["sub"] = json!(""))),
         ];
         for (what, mutate) in bad_claims {
-            let (txn, nonce, _, cookie) = start(app.clone(), &client_id).await;
-            let mut c = good_claims(&nonce);
+            let (txn, nonce, _, cookie) = start(app.clone(), &idp, &client_id).await;
+            let mut c = good_claims(&idp.base, &nonce);
             mutate(&mut c);
-            *google.claims.lock().unwrap() = c;
-            let (s, h, _) = send(
+            *idp.claims.lock().unwrap() = c;
+            let (s, h, body) = send(
                 app.clone(),
                 get_req(
-                    &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"),
+                    &format!("/oauth/idp/callback?state={txn}&code=g"),
                     Some(&cookie),
                 ),
             )
@@ -1637,16 +2702,65 @@ mod tests {
                 h.get(header::LOCATION).is_none(),
                 "{what}: must not redirect"
             );
+            // Distinguish a REJECTED sign-in from a DENIED (unlisted) one.
+            if what == "unverified email" {
+                assert!(body.contains("not on the allowed list"), "{what}: {body}");
+                // Port of sr_unverified_email_shown_as_identity_in_requests:
+                // the unverified email is never presented AS the identity,
+                // only labelled as a self-claim.
+                assert!(!body.contains("<b>me@example.com</b>"), "{body}");
+                assert!(
+                    body.contains("<b>account user-1 at 127.0.0.1</b>"),
+                    "{body}"
+                );
+                assert!(
+                    body.contains("calls itself “me@example.com” — unverified"),
+                    "{body}"
+                );
+            } else {
+                assert!(body.contains("could not be verified"), "{what}: {body}");
+                assert!(!body.contains("name=\"ticket\""));
+            }
         }
 
+        // A verified identity NOT on the list: denied page (never a redirect or
+        // a code) and a people request is recorded.
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &client_id).await;
+        let mut c = good_claims(&idp.base, &nonce);
+        c["email"] = json!("stranger@example.com");
+        c["sub"] = json!("stranger-sub");
+        *idp.claims.lock().unwrap() = c;
+        let (s, h, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(
+            body.contains("not on the allowed list") && body.contains("name=\"ticket\""),
+            "DENIED page (not a rejection): {body}"
+        );
+        assert!(body.contains("People → Invite"));
+        // (The "unverified email" sign-in above was a valid identity too, so
+        // it is also recorded — informationally.)
+        let reqs = st.policy.people_requests();
+        assert_eq!(reqs.len(), 2);
+        let r = reqs.iter().find(|r| r.subject == "stranger-sub").unwrap();
+        assert_eq!(r.display, "stranger@example.com");
+        assert!(r.verified);
+
         // Missing / mismatched browser cookie (login CSRF).
-        let (txn, nonce, _, _) = start(app.clone(), &client_id).await;
-        *google.claims.lock().unwrap() = good_claims(&nonce);
+        let (txn, nonce, _, _) = start(app.clone(), &idp, &client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
         let (s, h, _) = send(
             app.clone(),
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"),
-                Some("sfs_oauth_txn=someone-elses"),
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some("__Host-sfs_oauth_txn=someone-elses"),
             ),
         )
         .await;
@@ -1656,26 +2770,26 @@ mod tests {
         let (s, _, _) = send(
             app.clone(),
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"),
-                Some(&format!("sfs_oauth_txn={txn}")),
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&format!("{COOKIE_NAME}={txn}")),
             ),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        let (txn, _, _, _) = start(app.clone(), &client_id).await;
+        let (txn, _, _, _) = start(app.clone(), &idp, &client_id).await;
         let (s, _, _) = send(
             app.clone(),
-            get_req(&format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"), None),
+            get_req(&format!("/oauth/idp/callback?state={txn}&code=g"), None),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "no cookie at all");
 
-        // User cancelled at Google → error back to the client, no code.
-        let (txn, _, _, cookie) = start(app.clone(), &client_id).await;
+        // User cancelled at the provider → error back to the client, no code.
+        let (txn, _, _, cookie) = start(app.clone(), &idp, &client_id).await;
         let (s, h, _) = send(
             app.clone(),
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&error=access_denied"),
+                &format!("/oauth/idp/callback?state={txn}&error=access_denied"),
                 Some(&cookie),
             ),
         )
@@ -1683,13 +2797,299 @@ mod tests {
         assert_eq!(s, StatusCode::FOUND);
         let loc = h[header::LOCATION].to_str().unwrap();
         assert_eq!(qp(loc, "error").as_deref(), Some("access_denied"));
+        assert!(
+            qp(loc, "iss").is_some(),
+            "iss on every authorization response"
+        );
         assert!(qp(loc, "code").is_none());
+    }
+
+    /// Mix-up defence: a callback arriving on ANOTHER provider's path is
+    /// rejected (and burns the transaction), even with the right cookie.
+    #[tokio::test]
+    async fn callback_on_wrong_provider_path_rejected() {
+        let idp = mock_idp().await;
+        let idp2 = mock_idp().await;
+        let st = state_from(&settings_for(
+            vec![oidc_provider("idp", &idp), oidc_provider("other", &idp2)],
+            vec![
+                email_identity("idp", "me@example.com"),
+                email_identity("other", "me@example.com"),
+            ],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        // Two providers → chooser; pick "idp".
+        let (s, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&body);
+        let (s, h, _) = send(
+            app.clone(),
+            get_req(&format!("/authorize?txn={txn}&provider=idp"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        let nonce = qp(h[header::LOCATION].to_str().unwrap(), "nonce").unwrap();
+        *idp2.claims.lock().unwrap() = good_claims(&idp2.base, &nonce);
+        let (s, h, _) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/other/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(
+            idp2.last_form.lock().unwrap().is_empty(),
+            "no exchange happened"
+        );
+        // Burned: even the right path now fails.
+        let (s, _, _) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // An unbound txn (chooser shown, nothing picked) is rejected on any path.
+        let (_, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&body);
+        let (s, _, _) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    /// Chooser with two providers (OIDC + GitHub); the GitHub leg end to end
+    /// with a verified primary email; provider choice requires the cookie.
+    #[tokio::test]
+    async fn chooser_flow_with_two_providers_and_github() {
+        let idp = mock_idp().await;
+        let gh = mock_github().await;
+        let st = state_from(&settings_for(
+            vec![oidc_provider("idp", &idp), github_provider(&gh)],
+            vec![email_identity("gh", "octo@example.com")],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (s, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(h.get(header::LOCATION).is_none());
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&body);
+        assert!(body.contains(&format!("/authorize?txn={txn}&amp;provider=idp")));
+        assert!(body.contains(&format!("/authorize?txn={txn}&amp;provider=gh")));
+        assert!(body.contains("Continue with Code Host"));
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        // Choice without / with a foreign cookie, unknown provider → refused.
+        for (c, p) in [
+            (None, "gh"),
+            (Some("__Host-sfs_oauth_txn=x"), "gh"),
+            (Some(cookie.as_str()), "nope"),
+        ] {
+            let (s, h, _) = send(
+                app.clone(),
+                get_req(&format!("/authorize?txn={txn}&provider={p}"), c),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+            assert!(h.get(header::LOCATION).is_none());
+        }
+        // Pick GitHub.
+        let (s, h, _) = send(
+            app.clone(),
+            get_req(&format!("/authorize?txn={txn}&provider=gh"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        let loc = h[header::LOCATION].to_str().unwrap().to_string();
+        assert!(loc.starts_with(&format!("{}/login/oauth/authorize?", gh.base)));
+        assert_eq!(
+            qp(&loc, "scope").as_deref(),
+            Some("read%3Auser%20user%3Aemail")
+        );
+        assert_eq!(qp(&loc, "state").as_deref(), Some(txn.as_str()));
+        assert_eq!(
+            qp(&loc, "redirect_uri").as_deref(),
+            Some("https%3A%2F%2Fmcp.example.com%2Foauth%2Fgh%2Fcallback")
+        );
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/gh/callback?state={txn}&code=ghcode"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("Code Host") && body.contains("octo@example.com"),
+            "{body}"
+        );
+        assert!(
+            body.contains("(calls itself “octo” — unverified)"),
+            "{body}"
+        );
+        {
+            let f = gh.last_form.lock().unwrap();
+            assert_eq!(f["code"], "ghcode");
+            assert_eq!(f["client_secret"], "fake-gh-secret");
+            assert!(f.contains_key("code_verifier"));
+        }
+        let (consent_id, ccookie) = consent_from_page(&body, &cookie);
+        // A consent POST on another provider's path is refused.
+        let (s, h, _) = send(
+            app.clone(),
+            consent_post("idp", &consent_id, "allow", Some(&ccookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(h.get(header::LOCATION).is_none());
+    }
+
+    /// GitHub: no verified primary email → only a pinned identity can match;
+    /// API error → sign-in fails closed (no redirect, no code).
+    #[tokio::test]
+    async fn github_unverified_email_and_api_error() {
+        let gh = mock_github().await;
+        *gh.emails.lock().unwrap() = json!([
+            {"email": "octo@example.com", "primary": true, "verified": false},
+            {"email": "alt@example.com", "primary": false, "verified": true},
+        ]);
+        let st = state_from(&settings_for(
+            vec![github_provider(&gh)],
+            vec![
+                email_identity("gh", "octo@example.com"),
+                email_identity("gh", "alt@example.com"),
+            ],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let run = |code: &'static str| {
+            let app = app.clone();
+            let client_id = client_id.clone();
+            async move {
+                let (s, h, _) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+                assert_eq!(s, StatusCode::FOUND);
+                let state = qp(h[header::LOCATION].to_str().unwrap(), "state").unwrap();
+                let cookie = cookie_pair(&h);
+                send(
+                    app,
+                    get_req(
+                        &format!("/oauth/gh/callback?state={state}&code={code}"),
+                        Some(&cookie),
+                    ),
+                )
+                .await
+            }
+        };
+        let (s, h, body) = run("c1").await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "unverified email never matches: {body}"
+        );
+        assert!(h.get(header::LOCATION).is_none());
+        let req = &st.policy.people_requests()[0];
+        assert_eq!(
+            (req.subject.as_str(), req.display.as_str()),
+            ("4242", "account 4242 at 127.0.0.1")
+        );
+        assert!(req.email.is_none() && !req.verified);
+        assert!(body.contains("calls itself “octo”"), "{body}");
+        // Pinned identity (as created by approving the request) works.
+        let mut d = st.policy.snapshot();
+        d.identities.push(IdentityEntry {
+            provider: "gh".into(),
+            issuer: Some(gh.base.clone()),
+            subject: Some("4242".into()),
+            ..Default::default()
+        });
+        st.policy.replace(d);
+        let (s, _, body) = run("c2").await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        // Token endpoint error (HTTP 200 + error) and /user API error → 502.
+        let (s, h, _) = run("bad").await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(h.get(header::LOCATION).is_none());
+        *gh.user_status.lock().unwrap() = 500;
+        let (s, h, _) = run("c3").await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(st.provider_status("gh").unwrap().starts_with("error: "));
+    }
+
+    /// Provider discovery failure fails closed for THAT provider only: the
+    /// error page offers the other one and the transaction survives.
+    #[tokio::test]
+    async fn unavailable_provider_keeps_txn_for_another_choice() {
+        let idp = mock_idp().await;
+        let dead = ProviderSettings {
+            id: "dead".into(),
+            kind: "oidc".into(),
+            name: "Dead".into(),
+            issuer: "http://127.0.0.1:1".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let st = state_from(&settings_for(
+            vec![dead, oidc_provider("idp", &idp)],
+            vec![email_identity("idp", "me@example.com")],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (_, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&body);
+        let (s, h, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/authorize?txn={txn}&provider=dead"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(body.contains("provider=idp") && !body.contains("provider=dead"));
+        assert!(st.provider_status("dead").unwrap().starts_with("error: "));
+        // Choose the working one with the SAME transaction → full success.
+        let (s, h, _) = send(
+            app.clone(),
+            get_req(&format!("/authorize?txn={txn}&provider=idp"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        let nonce = qp(h[header::LOCATION].to_str().unwrap(), "nonce").unwrap();
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]
     async fn authorize_and_token_client_checks() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
 
         // Unknown client → 400 page, no redirect.
@@ -1699,22 +3099,36 @@ mod tests {
         let (client_id, secret) = register_client(app.clone(), "client_secret_post").await;
         let secret = secret.unwrap();
         // Allowed by policy but NOT registered for this client → 400, no redirect.
-        let other_cb = authorize_uri(&client_id)
-            .replace(&pe(CB), &pe("https://claude.com/api/mcp/auth_callback"));
+        let other_cb = authorize_uri(&client_id).replace(&pe(CB), &pe(CB2));
         let (s, h, _) = send(app.clone(), get_req(&other_cb, None)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(h.get(header::LOCATION).is_none());
-        // Foreign resource indicator → error redirect.
+        assert!(
+            st.policy.app_requests().is_empty(),
+            "unregistered URI never recorded"
+        );
+        // Registered, but no longer on the live list → refused AND surfaced as
+        // an app request (e.g. a client carried over from a v1 store).
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.allowed_redirect_uris.retain(|u| u != CB);
+        st.policy.replace(d);
+        let (s, h, _) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(h.get(header::LOCATION).is_none());
+        assert_eq!(st.policy.app_requests()[0].redirect_uri, CB);
+        assert_eq!(st.policy.app_requests()[0].client_name, "Some App");
+        st.policy.replace(saved);
+        // Foreign resource indicator → error redirect (with iss).
         let foreign = authorize_uri(&client_id)
             .replace("resource=", "resource=https%3A%2F%2Fother.example&x=");
         let (s, h, _) = send(app.clone(), get_req(&foreign, None)).await;
         assert_eq!(s, StatusCode::FOUND);
-        assert_eq!(
-            qp(h[header::LOCATION].to_str().unwrap(), "error").as_deref(),
-            Some("invalid_target")
-        );
+        let loc = h[header::LOCATION].to_str().unwrap();
+        assert_eq!(qp(loc, "error").as_deref(), Some("invalid_target"));
+        assert!(qp(loc, "iss").is_some());
 
-        let code = obtain_code(app.clone(), &google, &client_id).await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
         let base = format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}");
         // Missing / wrong secret → invalid_client, before the code is touched.
         let (s, _, body) = send(
@@ -1744,8 +3158,33 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(body.contains("invalid_grant"));
 
+        // Fresh code, exact redirect_uri required at /token.
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let (s, _, _) = send(
+            app.clone(),
+            post_form(
+                "/token",
+                &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={client_id}&client_secret={secret}&redirect_uri={}", pe(CB2)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Fresh code, wrong PKCE verifier → refused.
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let (s, _, _) = send(
+            app.clone(),
+            post_form(
+                "/token",
+                &format!("grant_type=authorization_code&code={code}&code_verifier={}&client_id={client_id}&client_secret={secret}", "a".repeat(43)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
         // Fresh code, HTTP Basic client auth → tokens.
-        let code = obtain_code(app.clone(), &google, &client_id).await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
         let basic =
             base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{secret}"));
         let (s, _, body) = send(
@@ -1760,65 +3199,160 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{body}");
     }
 
-    /// F2: the code is only issued after an explicit Allow from the same
-    /// browser; Deny, a forged/missing cookie, a replay, or a revocation in
-    /// between never yield a code.
+    /// The code is only issued after an explicit Allow from the same browser;
+    /// Deny, a forged/missing cookie, a replay, or a revocation in between
+    /// never yield a code.
     #[tokio::test]
     async fn consent_step_guards() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
         let (client_id, _) = register_client(app.clone(), "none").await;
 
         // Deny → access_denied back to the client, no code.
-        let (id, cookie) = reach_consent(app.clone(), &google, &client_id).await;
-        let (s, h, _) = send(app.clone(), consent_post(&id, "deny", Some(&cookie))).await;
+        let (id, cookie) = reach_consent(app.clone(), &idp, &client_id).await;
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "deny", Some(&cookie))).await;
         assert_eq!(s, StatusCode::FOUND);
         let loc = h[header::LOCATION].to_str().unwrap();
         assert_eq!(qp(loc, "error").as_deref(), Some("access_denied"));
         assert!(qp(loc, "code").is_none());
 
         // Cross-site forged POST (no cookie) or someone else's cookie → 400.
-        let (id, cookie) = reach_consent(app.clone(), &google, &client_id).await;
-        for bad in [None, Some("sfs_oauth_txn=other")] {
-            let (s, h, _) = send(app.clone(), consent_post(&id, "allow", bad)).await;
+        let (id, cookie) = reach_consent(app.clone(), &idp, &client_id).await;
+        for bad in [None, Some("__Host-sfs_oauth_txn=other")] {
+            let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", bad)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST);
             assert!(h.get(header::LOCATION).is_none());
         }
         // The legit browser can still decide (the forgeries didn't consume it)…
-        let (s, h, _) = send(app.clone(), consent_post(&id, "allow", Some(&cookie))).await;
+        let (s, h, _) = send(
+            app.clone(),
+            consent_post("idp", &id, "allow", Some(&cookie)),
+        )
+        .await;
         assert_eq!(s, StatusCode::FOUND);
         assert!(qp(h[header::LOCATION].to_str().unwrap(), "code").is_some());
         // …exactly once.
-        let (s, _, _) = send(app.clone(), consent_post(&id, "allow", Some(&cookie))).await;
+        let (s, _, _) = send(
+            app.clone(),
+            consent_post("idp", &id, "allow", Some(&cookie)),
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
         // "Sign out all" between sign-in and Allow → no code.
-        let (id, cookie) = reach_consent(app.clone(), &google, &client_id).await;
+        let (id, cookie) = reach_consent(app.clone(), &idp, &client_id).await;
         st.revoke_all();
-        let (s, _, _) = send(app.clone(), consent_post(&id, "allow", Some(&cookie))).await;
+        let (s, _, _) = send(
+            app.clone(),
+            consent_post("idp", &id, "allow", Some(&cookie)),
+        )
+        .await;
         assert_eq!(
             s,
             StatusCode::BAD_REQUEST,
             "revoke_all discards pending consents"
         );
 
+        // Person removed from the list between sign-in and Allow → no code.
+        let (id, cookie) = reach_consent(app.clone(), &idp, &client_id).await;
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.identities.clear();
+        st.policy.replace(d);
+        let (s, h, _) = send(
+            app.clone(),
+            consent_post("idp", &id, "allow", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        assert!(qp(h[header::LOCATION].to_str().unwrap(), "code").is_none());
+        st.policy.replace(saved);
+
         // A code issued before "sign out all" can't be redeemed after it.
-        let code = obtain_code(app.clone(), &google, &client_id).await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
         st.revoke_all();
-        let form = format!(
-            "grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={client_id}"
-        );
-        let (s, _, _) = send(app.clone(), post_form("/token", &form, None)).await;
+        let (s, _) = redeem(app.clone(), &code, &client_id).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
-    /// F3: flooding /authorize can't lock the operator out — the oldest
-    /// pending sign-ins are evicted, the newest always works.
+    /// Live policy: removing a person kills their access token immediately
+    /// (and their refresh); removing the client does too; disabling a
+    /// provider (restart) leaves its tokens dead; allowing an app makes the
+    /// next /register pass.
+    #[tokio::test]
+    async fn live_policy_and_client_removal_apply_immediately() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let (_, v) = redeem(app.clone(), &code, &client_id).await;
+        let access = format!("Bearer {}", v["access_token"].as_str().unwrap());
+        let refresh = v["refresh_token"].as_str().unwrap().to_string();
+        assert!(st.check_bearer(Some(&access)));
+
+        // Remove the person → rejected at once; refresh refused too.
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.identities.clear();
+        st.policy.replace(d);
+        assert!(!st.check_bearer(Some(&access)));
+        let rf = format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client_id}");
+        let (s, _, body) = send(app.clone(), post_form("/token", &rf, None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("no longer allowed"));
+        // Re-add → access works again (no restart).
+        st.policy.replace(saved);
+        assert!(st.check_bearer(Some(&access)));
+
+        // Remove the client → rejected at once.
+        assert!(st.store.remove_client(&client_id));
+        assert!(!st.check_bearer(Some(&access)));
+
+        // A token for a provider that isn't running (disabled) is rejected.
+        let ghost = TokenIdentity {
+            pid: "disabled-one".into(),
+            uiss: "x".into(),
+            sub: "user-1".into(),
+            email: "me@example.com".into(),
+        };
+        let (other_client, _) = register_client(app.clone(), "none").await;
+        let mut d = st.policy.snapshot();
+        d.identities
+            .push(email_identity("disabled-one", "me@example.com"));
+        st.policy.replace(d);
+        let (tok, _) =
+            st.store
+                .mint_access_token(&ghost, &other_client, CB, &format!("{ISSUER}/mcp"));
+        assert!(!st.check_bearer(Some(&format!("Bearer {tok}"))));
+
+        // Allow an app → the next /register with that URI passes.
+        let reg = |uri: &str| {
+            Request::post("/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"client_name": "New", "redirect_uris": [uri]}).to_string(),
+                ))
+                .unwrap()
+        };
+        let new_uri = "https://new.example.com/cb";
+        let (s, _, _) = send(app.clone(), reg(new_uri)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(st.policy.app_requests()[0].redirect_uri, new_uri);
+        let mut d = st.policy.snapshot();
+        d.allowed_redirect_uris.push(new_uri.into());
+        st.policy.replace(d);
+        let (s, _, _) = send(app.clone(), reg(new_uri)).await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+
+    /// Flooding /authorize can't lock the operator out — the oldest pending
+    /// sign-ins are evicted, the newest always works.
     #[tokio::test]
     async fn authorize_flood_evicts_instead_of_refusing() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
         let (client_id, _) = register_client(app.clone(), "none").await;
         for _ in 0..(MAX_TXNS_PER_CLIENT * 3) {
@@ -1827,20 +3361,20 @@ mod tests {
         }
         assert!(st.txns.lock().unwrap().len() <= MAX_TXNS_PER_CLIENT);
         // The operator's sign-in, started after the flood, completes.
-        let code = obtain_code(app.clone(), &google, &client_id).await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
         assert!(!code.is_empty());
     }
 
-    /// R2: a flood spread across many client_ids hits the GLOBAL cap; eviction
+    /// A flood spread across many client_ids hits the GLOBAL cap; eviction
     /// takes from the busiest clients, so a victim with one sign-in in flight
     /// (started BEFORE the flood) still completes.
     #[tokio::test]
     async fn global_flood_evicts_busiest_not_victim() {
-        let google = mock_google().await;
-        let st = state_with(&google);
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
         let app = router(st.clone());
         let (victim, _) = register_client(app.clone(), "none").await;
-        let (txn, nonce, _, cookie) = start(app.clone(), &victim).await;
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &victim).await;
         let mut flooders = Vec::new();
         for _ in 0..(MAX_PENDING_CODES / MAX_TXNS_PER_CLIENT + 5) {
             flooders.push(register_client(app.clone(), "none").await.0);
@@ -1852,11 +3386,11 @@ mod tests {
             }
         }
         assert!(st.txns.lock().unwrap().len() <= MAX_PENDING_CODES);
-        *google.claims.lock().unwrap() = good_claims(&nonce);
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
         let (s, _, body) = send(
             app.clone(),
             get_req(
-                &format!("{GOOGLE_CALLBACK_PATH}?state={txn}&code=g"),
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
                 Some(&cookie),
             ),
         )
@@ -1868,30 +3402,54 @@ mod tests {
         );
     }
 
-    /// F7: non-ASCII (Unicode-folding lookalike) emails never match.
+    /// Non-ASCII (Unicode-folding lookalike) emails never match.
     #[tokio::test]
     async fn non_ascii_email_rejected() {
         // KELVIN SIGN (U+212A) lowercases to ASCII 'k' under Unicode rules.
         let lookalike = "\u{212A}ate@example.com";
-        let mut s = settings();
-        s.allowed_emails = vec!["kate@example.com".into()];
-        let st = FullState::new(&s, Store::in_memory());
-        assert!(st.email_allowed("Kate@Example.com"));
-        assert!(!st.email_allowed(lookalike));
-        let mut c = good_claims("n");
+        let idp = mock_idp().await;
+        let s = settings_for(
+            vec![oidc_provider("idp", &idp)],
+            vec![email_identity("idp", "kate@example.com")],
+        );
+        let st = state_from(&s);
+        let ok = SignIn {
+            provider: "idp",
+            provider_issuer: Some("i"),
+            issuer: "i",
+            subject: "s",
+            email: Some("Kate@Example.com"),
+            email_verified: true,
+        };
+        assert!(st.policy.identity_allowed(&ok));
+        let bad = SignIn {
+            email: Some(lookalike),
+            ..ok
+        };
+        assert!(!st.policy.identity_allowed(&bad));
+        let mut c = good_claims(&idp.base, "n");
         c["email"] = json!(lookalike);
-        assert!(check_id_token(&c, GID, "n").is_err());
-        let mut bad = settings();
-        bad.allowed_emails = vec![lookalike.into()];
-        assert!(validate(&bad).is_err());
+        let d = providers::oidc::validate_discovery(&idp.doc.lock().unwrap().clone(), &idp.base)
+            .unwrap();
+        let v =
+            providers::oidc::validate_id_token(&c, &d, CID, "n", chrono::Utc::now().timestamp())
+                .unwrap();
+        assert!(
+            v.email.is_none() && !v.email_verified,
+            "lookalike email dropped"
+        );
+        let mut bad_settings = s.clone();
+        bad_settings.identities = vec![email_identity("idp", lookalike)];
+        assert!(validate(&bad_settings).is_err());
     }
 
-    /// F8 + F1: loopback issuer must be exact; an unreadable sidecar yields a
+    /// Loopback issuer must be exact; an unreadable sidecar yields a
     /// fail-closed instance.
     #[tokio::test]
     async fn issuer_lookalikes_and_failed_instance() {
+        let idp = mock_idp().await;
         let with_issuer = |i: &str| {
-            let mut s = settings();
+            let mut s = settings_for(vec![oidc_provider("idp", &idp)], vec![]);
             s.issuer = i.into();
             validate(&s)
         };
@@ -1900,22 +3458,40 @@ mod tests {
         assert!(with_issuer("http://localhost:9").is_ok());
         assert!(with_issuer("http://[::1]:8787").is_ok());
 
-        let st = Arc::new(FullState::failed("sidecar unreadable".into()));
+        let st = Arc::new(FullState::failed(
+            "sidecar unreadable".into(),
+            Arc::new(Policy::default()),
+        ));
         assert_eq!(st.misconfigured(), Some("sidecar unreadable"));
         assert!(!st.check_bearer(Some("Bearer anything")));
-        let (s, _, _) = send(router(st), get_req("/authorize?client_id=x", None)).await;
+        let (s, _, _) = send(router(st.clone()), get_req("/authorize?client_id=x", None)).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        let (s, _, _) = send(
+            router(st),
+            get_req("/oauth/idp/callback?state=x&code=y", None),
+        )
+        .await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
     async fn misconfigured_fails_closed() {
-        let mut s = settings();
-        s.allowed_emails.clear();
-        let st = Arc::new(FullState::new(&s, Store::in_memory()));
+        let s = settings_for(vec![], vec![email_identity("idp", "me@example.com")]);
+        let st = Arc::new(FullState::new(
+            &s,
+            Store::in_memory(),
+            Arc::new(Policy::from_settings(&s)),
+        ));
         assert!(st.misconfigured().is_some());
+        let id = TokenIdentity {
+            pid: "idp".into(),
+            uiss: "i".into(),
+            sub: "s".into(),
+            email: "me@example.com".into(),
+        };
         let (tok, _) = st
             .store
-            .mint_access_token("me@example.com", "c", &format!("{ISSUER}/mcp"));
+            .mint_access_token(&id, "c", CB, &format!("{ISSUER}/mcp"));
         assert!(!st.check_bearer(Some(&format!("Bearer {tok}"))));
         let app = router(st);
         for path in [
@@ -1926,6 +3502,15 @@ mod tests {
             assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert!(h.get(header::LOCATION).is_none());
         }
+        let (s, _, _) = send(
+            app,
+            Request::post("/register")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"redirect_uris":["http://127.0.0.1/cb"]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -1933,5 +3518,1511 @@ mod tests {
         assert_eq!(percent_decode("a%20b+c%2Fd"), "a b c/d");
         assert_eq!(percent_decode("bad%zz%"), "bad%zz%");
         assert_eq!(percent_decode("%4"), "%4");
+        assert!(jwt_claims("x").is_none());
+    }
+
+    // ───────── Security-review round 1 regression tests ─────────
+
+    /// A sign-in that is NOT on the list → denied page. Returns
+    /// (sealed ticket, binder cookie, page body).
+    async fn deny_to_ticket(
+        app: Router,
+        idp: &MockIdp,
+        client_id: &str,
+        sub: &str,
+    ) -> (String, String, String) {
+        let (txn, nonce, _, cookie) = start(app.clone(), idp, client_id).await;
+        let mut c = good_claims(&idp.base, &nonce);
+        c["sub"] = json!(sub);
+        c["email"] = json!("stranger@example.com");
+        *idp.claims.lock().unwrap() = c;
+        let (s, h, body) = send(
+            app,
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(
+            h.get(header::SET_COOKIE).is_none(),
+            "binder kept for enrolment"
+        );
+        let ticket = body
+            .split("name=\"ticket\" value=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("ticket in denied page")
+            .to_string();
+        (ticket, cookie, body)
+    }
+
+    /// The denied page's Continue (no code field any more).
+    fn continue_post(pid: &str, ticket: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut b = Request::post(format!("/oauth/{pid}/callback"))
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        b.body(Body::from(format!("ticket={ticket}"))).unwrap()
+    }
+
+    const INVITE_COOKIE: &str = "__Host-sfs_invite";
+    const NO_INVITE: &str = "No invite has been opened in this browser yet.";
+
+    /// Open an invite link in a "browser" (optional existing cookies) like a
+    /// person does: GET the link; if it offers "Use this invite in this
+    /// browser?", press the button (POST). Returns the final response.
+    async fn open_invite(
+        app: Router,
+        code: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        let (s, h, body) = get_invite(app.clone(), code, cookie).await;
+        if s != StatusCode::OK || !body.contains("type=\"hidden\" name=\"invite\"") {
+            return (s, h, body);
+        }
+        assert!(h.get(header::SET_COOKIE).is_none(), "a GET never claims");
+        send(app, claim_post(&format!("invite={}", pe(code)), cookie)).await
+    }
+
+    /// Just GET the link (what a link scanner does).
+    async fn get_invite(
+        app: Router,
+        code: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        send(
+            app,
+            get_req(&format!("/authorize?invite={}", pe(code)), cookie),
+        )
+        .await
+    }
+
+    fn claim_post(form: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut b =
+            Request::post("/authorize").header("content-type", "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        b.body(Body::from(form.to_string())).unwrap()
+    }
+
+    /// The sealed ticket embedded in a "not on the list" page.
+    fn ticket_from(body: &str) -> String {
+        body.split("name=\"ticket\" value=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("ticket in page")
+            .to_string()
+    }
+
+    /// The invite cookie pair set by a successful claim.
+    fn invite_cookie(h: &HeaderMap) -> String {
+        let c = h[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            c.starts_with(&format!("{INVITE_COOKIE}="))
+                && c.contains("HttpOnly")
+                && c.contains("Secure")
+                && c.contains("SameSite=Lax")
+                && c.contains("Path=/;"),
+            "{c}"
+        );
+        c.split(';').next().unwrap().to_string()
+    }
+
+    /// Pinned entry for `sub`, if any.
+    fn pinned_for(st: &FullState, sub: &str) -> Option<IdentityEntry> {
+        st.policy
+            .snapshot()
+            .identities
+            .into_iter()
+            .find(|e| e.subject.as_deref() == Some(sub))
+    }
+
+    /// Acceptance 2(a): open the invite link FIRST → connect → sign in →
+    /// admitted at the callback → consent → code → token → /mcp guard.
+    #[tokio::test]
+    async fn invite_link_first_then_sign_in() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let inv = st.policy.create_invite("Kate's laptop");
+        let (s, h, body) = open_invite(app.clone(), &inv.display_code(), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("This browser is invited"));
+        assert!(h.get(header::LOCATION).is_none());
+        let inv_cookie = invite_cookie(&h);
+        assert!(st.policy.invites()[0].claimed_by.is_some());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, binder) = start(app.clone(), &idp, &client_id).await;
+        let mut c = good_claims(&idp.base, &nonce);
+        c["sub"] = json!("kate-sub-123456789");
+        c["email"] = json!("kate@example.com");
+        *idp.claims.lock().unwrap() = c;
+        let browser = format!("{binder}; {inv_cookie}");
+        let (s, h, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&browser),
+            ),
+        )
+        .await;
+        // R1: never auto-admitted — the confirm page names the account.
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(body.contains("Add this account and continue"), "{body}");
+        assert!(
+            body.contains("<b>kate@example.com</b> (127.0.0.1)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("This browser holds an invite: “Kate&#39;s laptop”"),
+            "{body}"
+        );
+        assert!(body.contains("Not the account you meant?"));
+        assert!(
+            pinned_for(&st, "kate-sub-123456789").is_none(),
+            "not yet added"
+        );
+        assert!(
+            st.policy.invites()[0].claimed_by.is_some(),
+            "invite still claimed"
+        );
+        // The explicit admission POST (same browser) → consent.
+        let ticket = ticket_from(&body);
+        let (s, h, body) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("Allow this app"), "{body}");
+        let cleared = h[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cleared.starts_with(&format!("{INVITE_COOKIE}=;")) && cleared.contains("Max-Age=0")
+        );
+        assert!(st.policy.invites().is_empty(), "invite consumed");
+        let e = pinned_for(&st, "kate-sub-123456789").expect("pinned");
+        assert_eq!(e.issuer.as_deref(), Some(idp.base.as_str()));
+        assert!(e.email.is_none());
+        assert_eq!(e.label, "Kate's laptop");
+        assert_eq!(e.via.as_deref(), Some("invite"));
+        assert!(e.added_at.is_some_and(|t| (now_secs() - t).abs() < 10));
+        let (id, ck) = consent_from_page(&body, &binder);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let code = qp(h[header::LOCATION].to_str().unwrap(), "code").unwrap();
+        let (s, v) = redeem(app.clone(), &code, &client_id).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(st.check_bearer(Some(&format!(
+            "Bearer {}",
+            v["access_token"].as_str().unwrap()
+        ))));
+    }
+
+    /// Acceptance 2(b): connect → denied page (no code field) → Continue
+    /// without an invite → 403 "No invite…" → open the invite link in the
+    /// SAME browser → Continue → consent → code → token.
+    #[tokio::test]
+    async fn sign_in_first_then_invite_link_and_continue() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (ticket, binder, body) =
+            deny_to_ticket(app.clone(), &idp, &client_id, "late-sub").await;
+        assert!(body.contains("open the invite link in THIS browser, then press Continue"));
+        assert!(!body.contains("name=\"invite\""), "no code field");
+        let (s, h, body) = send(app.clone(), continue_post("idp", &ticket, Some(&binder))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(body.contains(NO_INVITE));
+        assert!(
+            body.contains(&format!("name=\"ticket\" value=\"{ticket}\"")),
+            "same ticket"
+        );
+        let inv = st.policy.create_invite("");
+        let (s, h, _) =
+            open_invite(app.clone(), &inv.code.to_ascii_lowercase(), Some(&binder)).await;
+        assert_eq!(s, StatusCode::OK);
+        let browser = format!("{binder}; {}", invite_cookie(&h));
+        let (s, h, body) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("Allow this app"));
+        assert!(h[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+        let e = pinned_for(&st, "late-sub").unwrap();
+        assert_eq!(e.label, "stranger@example.com", "no invite label → display");
+        let (id, ck) = consent_from_page(&body, &binder);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let code = qp(h[header::LOCATION].to_str().unwrap(), "code").unwrap();
+        let (s, _) = redeem(app.clone(), &code, &client_id).await;
+        assert_eq!(s, StatusCode::OK);
+        // The ticket is single-use.
+        let (s, _, _) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    // ───────── Security-review round 3 regression tests ─────────
+
+    /// R2 (port of sr3_link_scanner_claims_invite_first): a GET of the link
+    /// (a link scanner / unfurler) changes nothing — the invite stays
+    /// unclaimed and the real invitee can still use it; the claim is the
+    /// POST from the "Use this invite in this browser?" page.
+    #[tokio::test]
+    async fn link_scanner_get_does_not_use_up_the_invite() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let inv = st.policy.create_invite("Kate");
+        for _ in 0..3 {
+            let (s, h, body) = get_invite(app.clone(), &inv.display_code(), None).await; // scanner
+            assert_eq!(s, StatusCode::OK, "{body}");
+            assert!(h.get(header::SET_COOKIE).is_none());
+            assert!(h.get(header::LOCATION).is_none());
+            assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(h[header::CACHE_CONTROL], "no-store");
+            assert!(body.contains("Use this invite in this browser?"));
+            assert!(body.contains("method=\"post\" action=\"/authorize\""));
+        }
+        assert!(
+            st.policy.invites()[0].claimed_by.is_none(),
+            "still unclaimed"
+        );
+        // The invitee presses the button → claimed for THEIR browser.
+        let (s, h, body) = open_invite(app.clone(), &inv.display_code(), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("you will be asked to confirm the account before it is added"));
+        let mine = invite_cookie(&h);
+        assert!(st.policy.invites()[0].claimed_by.is_some());
+        // Afterwards: this browser's GET shows "invited"; another browser is refused.
+        let (s, _, body) = get_invite(app.clone(), &inv.code, Some(&mine)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.contains("This browser is invited"));
+        let (s, _, body) = get_invite(app.clone(), &inv.code, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains("already opened in another browser"));
+        let (s, _, _) = send(
+            app.clone(),
+            claim_post(&format!("invite={}", inv.code), None),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "a second browser's POST is refused too"
+        );
+    }
+
+    /// R2: `POST /authorize` accepts ONLY the invite claim — never an
+    /// authorization request, extra or repeated fields; the GET shapes are
+    /// unchanged.
+    #[tokio::test]
+    async fn authorize_post_accepts_only_the_invite_claim() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let inv = st.policy.create_invite("");
+        let authz = format!(
+            "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}&code_challenge_method=S256&state=s",
+            pe(CB)
+        );
+        for (what, form) in [
+            ("authorization request", authz.clone()),
+            (
+                "invite + extra",
+                format!("invite={}&client_id={client_id}", inv.code),
+            ),
+            ("invite twice", format!("invite={0}&invite={0}", inv.code)),
+            ("txn/provider", "txn=a&provider=idp".to_string()),
+            ("nothing", String::new()),
+        ] {
+            let (s, h, body) = send(app.clone(), claim_post(&form, None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {body}");
+            assert!(
+                h.get(header::LOCATION).is_none() && h.get(header::SET_COOKIE).is_none(),
+                "{what}"
+            );
+            assert!(body.contains("only accepts an invite code"), "{what}");
+        }
+        assert!(
+            st.policy.invites()[0].claimed_by.is_none(),
+            "nothing claimed"
+        );
+        assert!(
+            st.txns.lock().unwrap().is_empty(),
+            "no authorization started by POST"
+        );
+        let (s, _, body) = send(app.clone(), claim_post("invite=", None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.contains("type=\"text\" name=\"invite\""));
+        let (s, _, body) = send(app.clone(), claim_post("invite=AAAAA-BBBBB", None)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains("not recognised"));
+        // GET authorization still works as before.
+        let (s, _, _) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::FOUND);
+    }
+
+    /// R1 (port of sr3_open_invite_admits_next_unlisted_signin_in_that_browser):
+    /// an ALREADY-ALLOWED sign-in in a browser holding a claimed invite drops
+    /// that invite (cookie cleared); the next unlisted sign-in in that
+    /// browser is NOT admitted — it gets the plain "not on the list" page.
+    #[tokio::test]
+    async fn allowed_sign_in_drops_the_held_invite() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp); // me@example.com allowed
+        let app = router(st.clone());
+        let inv = st.policy.create_invite("for my laptop");
+        let (_, h, _) = open_invite(app.clone(), &inv.display_code(), None).await;
+        let inv_cookie = invite_cookie(&h);
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        // Someone ELSE's browser with a forged invite cookie can't drop it.
+        let (txn, nonce, _, other_binder) = start(app.clone(), &idp, &client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, _) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&format!("{other_binder}; {INVITE_COOKIE}=forged")),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            st.policy.invites().len(),
+            1,
+            "only the claiming browser can drop it"
+        );
+        // The operator (allowed) signs in in THAT browser → invite dropped.
+        let (txn, nonce, _, binder) = start(app.clone(), &idp, &client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, h, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&format!("{binder}; {inv_cookie}")),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("Allow this app"));
+        assert!(
+            h.get_all(header::SET_COOKIE).iter().any(|v| {
+                let v = v.to_str().unwrap();
+                v.starts_with(&format!("{INVITE_COOKIE}=;")) && v.contains("Max-Age=0")
+            }),
+            "invite cookie cleared"
+        );
+        assert!(st.policy.invites().is_empty(), "invite dropped");
+        // Someone else's (unlisted) account then signs in in the same browser.
+        let (txn, nonce, _, binder) = start(app.clone(), &idp, &client_id).await;
+        let mut c = good_claims(&idp.base, &nonce);
+        c["sub"] = json!("someone-else");
+        c["email"] = json!("other@example.org");
+        *idp.claims.lock().unwrap() = c;
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&format!("{binder}; {inv_cookie}")),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains("open the invite link in THIS browser"),
+            "no-invite variant"
+        );
+        assert!(pinned_for(&st, "someone-else").is_none(), "NOT admitted");
+    }
+
+    /// R1: no auto-admission — an unlisted sign-in in a browser holding a
+    /// claimed invite returns the 403 confirm page naming the account; the
+    /// identity list and the invite are unchanged until the explicit POST.
+    #[tokio::test]
+    async fn callback_never_admits_automatically() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let inv = st.policy.create_invite("x");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let invc = invite_cookie(&h);
+        let before = st.policy.snapshot().identities;
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, binder) = start(app.clone(), &idp, &client_id).await;
+        let mut c = good_claims(&idp.base, &nonce);
+        c["sub"] = json!("wrong-account");
+        c["email"] = json!("wrong@example.com");
+        *idp.claims.lock().unwrap() = c;
+        let (s, h, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&format!("{binder}; {invc}")),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(h.get(header::SET_COOKIE).is_none(), "invite cookie kept");
+        assert!(body.contains("Add this account and continue"));
+        assert!(body.contains("<b>wrong@example.com</b>"));
+        assert_eq!(
+            st.policy.snapshot().identities,
+            before,
+            "identity list unchanged"
+        );
+        assert!(
+            st.policy.invites()[0].claimed_by.is_some(),
+            "invite still claimed"
+        );
+        // Backing out (not pressing the button) leaves everything as is; the
+        // invite is still usable for the RIGHT account.
+        let (ticket, b2, body) =
+            deny_to_ticket(app.clone(), &idp, &client_id, "right-account").await;
+        assert!(
+            body.contains("open the invite link in THIS browser"),
+            "b2 has no invite cookie"
+        );
+        let (s, _, _) = send(
+            app.clone(),
+            continue_post("idp", &ticket, Some(&format!("{b2}; {invc}"))),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(pinned_for(&st, "right-account").is_some());
+        assert!(pinned_for(&st, "wrong-account").is_none());
+    }
+
+    /// R1.4: a garbage / stale invite cookie never takes the writer lock —
+    /// with the lock held elsewhere, Continue still answers at once (403);
+    /// with a LIVE claimed invite it does wait for the lock.
+    #[tokio::test]
+    async fn garbage_invite_cookie_never_takes_the_writer_lock() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (ticket, binder, _) = deny_to_ticket(app.clone(), &idp, &client_id, "s-lock").await;
+        let writer = st.writer.clone().unwrap();
+        let guard = writer.lock().await; // held for the whole test
+        for garbage in [
+            format!("{binder}; {INVITE_COOKIE}=garbage"),
+            format!("{binder}; {INVITE_COOKIE}="),
+            binder.clone(),
+        ] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                send(app.clone(), continue_post("idp", &ticket, Some(&garbage))),
+            )
+            .await
+            .expect("answered without waiting for the writer lock");
+            assert_eq!(r.0, StatusCode::FORBIDDEN);
+            assert!(r.2.contains(NO_INVITE));
+        }
+        // Contrast: a live claimed invite DOES go to the lock.
+        let inv = st.policy.create_invite("");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let live = format!("{binder}; {}", invite_cookie(&h));
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            send(app.clone(), continue_post("idp", &ticket, Some(&live))),
+        )
+        .await;
+        assert!(waited.is_err(), "a real admission waits for the lock");
+        drop(guard);
+        let (s, _, _) = send(app.clone(), continue_post("idp", &ticket, Some(&live))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    /// N3 claim rules: same browser idempotent; a second browser is refused;
+    /// unknown → form; revoked / expired-while-claimed invites do nothing; an
+    /// invite cookie alone (no live sign-in / no valid ticket) admits nothing.
+    #[tokio::test]
+    async fn invite_claim_rules() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let inv = st.policy.create_invite("x");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let a = invite_cookie(&h);
+        let (s, h, body) = open_invite(app.clone(), &inv.code, Some(&a)).await;
+        assert_eq!(s, StatusCode::OK, "same browser again: {body}");
+        assert!(h.get(header::SET_COOKIE).is_none(), "binder unchanged");
+        let (s, h, body) = open_invite(app.clone(), &inv.code, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(h.get(header::SET_COOKIE).is_none());
+        assert!(body.contains("already opened in another browser"));
+        let (s, _, body) = open_invite(
+            app.clone(),
+            &inv.code,
+            Some(&format!("{INVITE_COOKIE}=forged")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        let (s, _, body) = open_invite(app.clone(), "AAAAA-BBBBB", None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains("not recognised") && body.contains("name=\"invite\""));
+        let (s, _, body) = send(app.clone(), get_req("/authorize?invite=", None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(body.contains("name=\"invite\"") && !body.contains("not recognised"));
+        let (s, _, _) = send(app.clone(), get_req("/authorize?invite", None)).await;
+        assert_eq!(s, StatusCode::OK);
+
+        // An invite cookie alone admits nothing: no txn/binder → callback
+        // fails; a ticket needs its own binder cookie.
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (ticket, binder, _) = deny_to_ticket(app.clone(), &idp, &client_id, "s-claim").await;
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&a))).await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "invite cookie without the sign-in binder: {body}"
+        );
+        assert!(body.contains("mismatch"));
+        let (s, _, _) = send(
+            app.clone(),
+            get_req("/oauth/idp/callback?state=whatever&code=g", Some(&a)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(pinned_for(&st, "s-claim").is_none());
+        // Browser B's sign-in + no invite cookie → nothing (A's claim is A's).
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&binder))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains(NO_INVITE));
+        // Revoked while claimed → does nothing.
+        assert!(st.policy.revoke_invite(&inv.code));
+        let both = format!("{binder}; {a}");
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&both))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains(NO_INVITE));
+        // Expired while claimed → does nothing.
+        let inv2 = st.policy.create_invite("y");
+        let (_, h, _) = open_invite(app.clone(), &inv2.code, None).await;
+        let a2 = invite_cookie(&h);
+        st.policy
+            .set_invite_expiry_for_test(&inv2.code, now_secs() - 1);
+        let both = format!("{binder}; {a2}");
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&both))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(body.contains(NO_INVITE));
+        assert!(pinned_for(&st, "s-claim").is_none());
+        // With both cookies in the same browser and a live claimed invite → admitted.
+        let inv3 = st.policy.create_invite("z");
+        let (_, h, _) = open_invite(app.clone(), &inv3.code, None).await;
+        let both = format!("{binder}; {}", invite_cookie(&h));
+        let (s, _, _) = send(app.clone(), continue_post("idp", &ticket, Some(&both))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(pinned_for(&st, "s-claim").is_some());
+    }
+
+    /// A claimed invite is consumed by exactly ONE admission: a second
+    /// identity in the same browser finds no invite; and two CONCURRENT
+    /// admissions of one identity (two sign-ins, two claimed invites) consume
+    /// exactly one invite ("already allowed?" re-checked under the lock).
+    #[tokio::test]
+    async fn one_invite_admits_exactly_one_identity() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let inv = st.policy.create_invite("");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let invc = invite_cookie(&h);
+        let (t1, b1, _) = deny_to_ticket(app.clone(), &idp, &client_id, "first").await;
+        let (t2, b2, _) = deny_to_ticket(app.clone(), &idp, &client_id, "second").await;
+        let (s, _, _) = send(
+            app.clone(),
+            continue_post("idp", &t1, Some(&format!("{b1}; {invc}"))),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, body) = send(
+            app.clone(),
+            continue_post("idp", &t2, Some(&format!("{b2}; {invc}"))),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "invite already consumed: {body}");
+        assert!(body.contains(NO_INVITE));
+        assert!(pinned_for(&st, "first").is_some() && pinned_for(&st, "second").is_none());
+
+        // Concurrency: one identity, two tickets, two claimed invites.
+        let (ta, ba, _) = deny_to_ticket(app.clone(), &idp, &client_id, "racer").await;
+        let (tb, bb, _) = deny_to_ticket(app.clone(), &idp, &client_id, "racer").await;
+        let i1 = st.policy.create_invite("");
+        let i2 = st.policy.create_invite("");
+        let (_, h1, _) = open_invite(app.clone(), &i1.code, None).await;
+        let c1 = invite_cookie(&h1);
+        let (_, h2, _) = open_invite(app.clone(), &i2.code, Some(&c1)).await;
+        let c2 = invite_cookie(&h2);
+        let browser = format!("{ba}; {bb}; {c1}; {c2}");
+        let (ra, rb) = tokio::join!(
+            send(app.clone(), continue_post("idp", &ta, Some(&browser))),
+            send(app.clone(), continue_post("idp", &tb, Some(&browser))),
+        );
+        assert_eq!(
+            (ra.0, rb.0),
+            (StatusCode::OK, StatusCode::OK),
+            "both reach consent"
+        );
+        // One admission consumed one invite; the other request found the
+        // account already allowed and (R1.3) dropped the browser's remaining
+        // invite instead of leaving it armed. The identity is added ONCE.
+        assert!(st.policy.invites().is_empty(), "one consumed, one dropped");
+        assert_eq!(
+            st.policy
+                .snapshot()
+                .identities
+                .iter()
+                .filter(|e| e.subject.as_deref() == Some("racer"))
+                .count(),
+            1
+        );
+    }
+
+    /// N4: a failed save shows a GENERIC error (nothing about the invite);
+    /// the invite stays claimed and unconsumed, and a later Continue works.
+    #[tokio::test]
+    async fn admission_failed_save_keeps_invite_claimed() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (ticket, binder, _) = deny_to_ticket(app.clone(), &idp, &client_id, "s-fail").await;
+        let inv = st.policy.create_invite("");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let browser = format!("{binder}; {}", invite_cookie(&h));
+        let tmp = {
+            let p = st.writer.as_ref().unwrap().sidecar_path().to_path_buf();
+            let mut n = p.file_name().unwrap().to_os_string();
+            n.push(".tmp");
+            p.with_file_name(n)
+        };
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (s, h, body) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(
+            body.contains("Something went wrong") && !body.to_lowercase().contains("invite"),
+            "{body}"
+        );
+        assert!(pinned_for(&st, "s-fail").is_none(), "nothing granted");
+        let left = st.policy.invites();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].claimed_by.is_some(), "stays claimed, unconsumed");
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(pinned_for(&st, "s-fail").is_some());
+    }
+
+    /// Ticket refusals (tampered / expired / foreign or missing binder /
+    /// wrong path / app removed / blocked provider / removed established
+    /// client / revocation epoch) never admit and never consume the claimed
+    /// invite in that browser.
+    #[tokio::test]
+    async fn enrolment_refusals_never_grant() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let inv = st.policy.create_invite("x");
+        let (_, h, _) = open_invite(app.clone(), &inv.code, None).await;
+        let invc = invite_cookie(&h);
+        let not_admitted = |st: &FullState| pinned_for(st, "s-1").is_none();
+        let (ticket, binder, _) = deny_to_ticket(app.clone(), &idp, &client_id, "s-1").await;
+        let browser = format!("{binder}; {invc}");
+        let try_continue = |t: String, c: Option<String>, pid: &'static str| {
+            let app = app.clone();
+            async move { send(app, continue_post(pid, &t, c.as_deref())).await }
+        };
+        // Tampered payload / signature, garbage.
+        let (payload, sig) = ticket.split_once('.').unwrap();
+        let mut forged: Ticket = serde_json::from_slice(&B64.decode(payload).unwrap()).unwrap();
+        forged.sub = "someone-else".into();
+        let forged = format!("{}.{sig}", B64.encode(serde_json::to_vec(&forged).unwrap()));
+        let flipped_sig = format!("{payload}.{}", B64.encode([0u8; 32]));
+        for bad in [
+            forged,
+            flipped_sig,
+            "garbage".to_string(),
+            format!("{ticket}.x"),
+        ] {
+            let (s, h, body) = try_continue(bad, Some(browser.clone()), "idp").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+            assert!(h.get(header::LOCATION).is_none());
+            assert!(body.contains("not valid any more"), "{body}");
+        }
+        // Expired ticket (right key, exp in the past).
+        let mut old: Ticket = serde_json::from_slice(&B64.decode(payload).unwrap()).unwrap();
+        old.exp = now_secs() - 1;
+        let (s, _, _) = try_continue(st.seal(&old), Some(browser.clone()), "idp").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Missing / foreign sign-in binder (another browser), invite cookie present.
+        for c in [invc.clone(), format!("{COOKIE_NAME}=foreign; {invc}")] {
+            let (s, _, body) = try_continue(ticket.clone(), Some(c), "idp").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+            assert!(body.contains("mismatch"));
+        }
+        // Wrong provider path.
+        let (s, _, _) = try_continue(ticket.clone(), Some(browser.clone()), "other").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Redirect URI no longer allowed.
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.allowed_redirect_uris.clear();
+        st.policy.replace(d);
+        let (s, _, body) = try_continue(ticket.clone(), Some(browser.clone()), "idp").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("no longer allowed"));
+        st.policy.replace(saved);
+        // Blocked provider.
+        st.policy
+            .set_blocked([("idp".to_string(), "turned off")].into_iter().collect());
+        let (s, _, body) = try_continue(ticket.clone(), Some(browser.clone()), "idp").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("not available"));
+        st.policy.set_blocked(Default::default());
+        assert!(not_admitted(&st));
+        assert!(
+            st.policy.invites()[0].claimed_by.is_some(),
+            "invite untouched"
+        );
+
+        // A removed ESTABLISHED client.
+        let (client2, _) = register_client(app.clone(), "none").await;
+        let me = TokenIdentity {
+            pid: "idp".into(),
+            uiss: idp.base.clone(),
+            sub: "user-1".into(),
+            email: "me@example.com".into(),
+        };
+        st.store
+            .issue_tokens(
+                &me,
+                &client2,
+                CB,
+                &format!("{ISSUER}/mcp"),
+                None,
+                st.store.epoch(),
+            )
+            .unwrap();
+        let (t2, b2, _) = deny_to_ticket(app.clone(), &idp, &client2, "s-1").await;
+        assert!(st.store.remove_client(&client2));
+        let (s, _, _) = try_continue(t2, Some(format!("{b2}; {invc}")), "idp").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // A ticket minted before "sign out everyone" (epoch) is dead.
+        let (t3, b3, _) = deny_to_ticket(app.clone(), &idp, &client_id, "s-1").await;
+        st.revoke_all();
+        let (s, _, body) = try_continue(t3, Some(format!("{b3}; {invc}")), "idp").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(not_admitted(&st));
+        assert_eq!(st.policy.invites().len(), 1, "never consumed by a refusal");
+    }
+
+    /// `/authorize` dispatch is unambiguous: repeated parameters and mixed
+    /// shapes are refused with a page (never a redirect); `state` must be
+    /// VSCHAR ≤ 512 (refused with a page, never echoed).
+    #[tokio::test]
+    async fn authorize_dispatch_and_state_rules() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let normal = authorize_uri(&client_id);
+        for (what, uri) in [
+            (
+                "invite + authz",
+                format!("/authorize?invite=X&client_id={client_id}"),
+            ),
+            ("invite twice", "/authorize?invite=A&invite=B".to_string()),
+            ("txn without provider", "/authorize?txn=a".to_string()),
+            (
+                "provider without txn",
+                "/authorize?provider=idp".to_string(),
+            ),
+            (
+                "txn + authz",
+                format!("/authorize?txn=a&provider=idp&client_id={client_id}"),
+            ),
+            (
+                "invite + txn",
+                "/authorize?invite=X&txn=a&provider=idp".to_string(),
+            ),
+            (
+                "duplicate client_id",
+                format!("{normal}&client_id={client_id}"),
+            ),
+            ("duplicate state", format!("{normal}&state=two")),
+        ] {
+            let (s, h, body) = send(app.clone(), get_req(&uri, None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {body}");
+            assert!(h.get(header::LOCATION).is_none(), "{what}");
+            assert!(body.contains("Malformed"), "{what}");
+        }
+        for (what, state) in [
+            ("non-ASCII", "%C3%A9"),
+            ("control char", "a%01b"),
+            ("too long", &"a".repeat(513)),
+        ] {
+            let uri = normal.replace("state=app-state", &format!("state={state}"));
+            let (s, h, body) = send(app.clone(), get_req(&uri, None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}");
+            assert!(h.get(header::LOCATION).is_none(), "{what}: never echoed");
+            assert!(body.contains("Invalid state"), "{what}");
+        }
+        let uri = normal.replace(
+            "state=app-state",
+            &format!("state=a%20b~{}", "x".repeat(400)),
+        );
+        let (s, _, _) = send(app.clone(), get_req(&uri, None)).await;
+        assert_eq!(s, StatusCode::FOUND, "VSCHAR incl. space is fine");
+    }
+
+    /// N5: the largest possible ticket fits the open limit.
+    #[test]
+    fn max_size_ticket_fits_the_open_limit() {
+        let st = FullState::failed(String::new(), Arc::new(Policy::default()));
+        let worst = "\"".repeat(100); // escapes to 2 bytes each in JSON
+        let t = Ticket {
+            pid: "a".repeat(32),
+            uiss: format!("https://{}", "i".repeat(504)),
+            sub: "s".repeat(255),
+            email: format!("{}@x.example", "e".repeat(240)),
+            display: format!("{}@x.example", "d".repeat(240)),
+            claimed: Some("\u{1F600}".repeat(100)),
+            cid: "c".repeat(crate::oauth::store::MAX_CLIENT_ID_LEN),
+            ruri: format!("https://{}", "r".repeat(504)),
+            chal: "h".repeat(43),
+            state: Some(format!("{worst}{}", "\\".repeat(MAX_STATE_LEN - 100))),
+            binder: "b".repeat(64),
+            epoch: u64::MAX,
+            exp: now_secs() + TICKET_TTL_SECS,
+            nonce: "n".repeat(43),
+        };
+        assert!(state_ok(t.state.as_deref().unwrap()));
+        let sealed = st.seal(&t);
+        assert!(
+            sealed.len() <= MAX_TICKET_LEN,
+            "{} > {MAX_TICKET_LEN}",
+            sealed.len()
+        );
+        assert_eq!(st.open(&sealed), Some(t));
+    }
+
+    /// N2 (port of sr2_unconfirmed_flood_evicts_inflight_client): there is no
+    /// table to flood — 2000 registrations through the router plus 100 000
+    /// direct ones don't disturb an in-flight authorization started before.
+    #[tokio::test]
+    async fn registration_flood_cannot_evict_an_inflight_client() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (victim, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &victim).await;
+        for _ in 0..2000 {
+            let (s, _, _) = send(app.clone(), loopback_reg()).await;
+            assert_eq!(s, StatusCode::CREATED);
+        }
+        for _ in 0..100_000 {
+            let _ = st.store.register_client(
+                vec!["http://127.0.0.1:1/cb".into()],
+                "x".into(),
+                "none".into(),
+            );
+        }
+        assert_eq!(st.store.stats(), (0, 0), "nothing stored");
+        assert!(st.store.client(&victim).is_some(), "victim still resolves");
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (id, ck) = consent_from_page(&body, &cookie);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let code = qp(h[header::LOCATION].to_str().unwrap(), "code").expect("not locked out");
+        let (s, _) = redeem(app.clone(), &code, &victim).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(st.store.stats().0, 1, "only the victim is established");
+    }
+
+    /// N2: a registration whose sealed id would exceed 1024 characters is
+    /// refused with `invalid_client_metadata`; confidential clients get a
+    /// derived secret that authenticates at /token; a sealed id from another
+    /// boot is an unknown client.
+    #[tokio::test]
+    async fn sealed_registration_over_http() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let mut d = st.policy.snapshot();
+        let long: Vec<String> = (0..4)
+            .map(|n| format!("https://app.example.com/{n}/{}", "a".repeat(300)))
+            .collect();
+        d.allowed_redirect_uris.extend(long.iter().cloned());
+        st.policy.replace(d);
+        let req = Request::post("/register")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"redirect_uris": long}).to_string()))
+            .unwrap();
+        let (s, _, body) = send(app.clone(), req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(
+            body.contains("invalid_client_metadata") && body.contains("1024"),
+            "{body}"
+        );
+        let (client_id, secret) = register_client(app.clone(), "client_secret_basic").await;
+        assert!(
+            client_id.len() < 255,
+            "typical id: {} chars",
+            client_id.len()
+        );
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("{client_id}:{}", secret.unwrap()));
+        let (s, _, body) = send(
+            app.clone(),
+            post_form(
+                "/token",
+                &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}"),
+                Some(&basic),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        // Another boot can't resolve this boot's unestablished ids.
+        let other = state_with(&idp);
+        let (fresh, _) = register_client(app.clone(), "none").await;
+        let (s, _, body) = send(router(other), get_req(&authorize_uri(&fresh), None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Unknown client_id"));
+    }
+
+    /// N1 (port of sr2_readded_provider_unblocks_old_running_config): delete
+    /// a running provider and re-add the SAME id pointing elsewhere → it stays
+    /// BLOCKED ("changed — restart to apply"): no sign-in through the old
+    /// running config; restoring the original entry unblocks it.
+    #[tokio::test]
+    async fn readded_provider_stays_blocked() {
+        let old_idp = mock_idp().await;
+        let new_idp = mock_idp().await;
+        let s = settings_for(vec![oidc_provider("idp", &old_idp)], vec![]);
+        let (st, writer) = build_state(&s, Duration::ZERO);
+        let st = Arc::new(st);
+        let app = router(st.clone());
+        assert!(!st.policy.is_blocked("idp"), "boot: nothing blocked");
+        {
+            let g = writer.lock().await;
+            let mut n = g.staged().unwrap();
+            n.providers.clear();
+            g.commit(&n, true).await.unwrap();
+        }
+        assert_eq!(st.policy.blocked_reason("idp"), Some("removed"));
+        {
+            let g = writer.lock().await;
+            let mut n = g.staged().unwrap();
+            n.providers.push(oidc_provider("idp", &new_idp));
+            n.identities.push(email_identity("idp", "me@example.com"));
+            g.commit(&n, true).await.unwrap();
+        }
+        assert_eq!(
+            st.policy.blocked_reason("idp"),
+            Some("changed — restart to apply"),
+            "re-added with another issuer stays blocked"
+        );
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (s, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(body.contains("not available"));
+        // Restore the running entry → unblocked again (live).
+        {
+            let g = writer.lock().await;
+            let mut n = g.staged().unwrap();
+            n.providers = vec![oidc_provider("idp", &old_idp)];
+            g.commit(&n, true).await.unwrap();
+        }
+        assert!(!st.policy.is_blocked("idp"));
+        // reset recomputes against the TOML (here: the boot settings).
+        {
+            let g = writer.lock().await;
+            g.reset().unwrap();
+        }
+        assert!(!st.policy.is_blocked("idp"));
+    }
+
+    /// No page reachable in the sign-in flow asks for a code, except
+    /// `/authorize?invite`.
+    #[tokio::test]
+    async fn no_code_field_outside_the_invite_page() {
+        let idp = mock_idp().await;
+        let idp2 = mock_idp().await;
+        let st = state_from(&settings_for(
+            vec![oidc_provider("idp", &idp), oidc_provider("other", &idp2)],
+            vec![email_identity("idp", "me@example.com")],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let mut bodies = Vec::new();
+        let (_, h, chooser) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&chooser);
+        bodies.push(chooser);
+        let (_, h, _) = send(
+            app.clone(),
+            get_req(&format!("/authorize?txn={txn}&provider=idp"), Some(&cookie)),
+        )
+        .await;
+        let nonce = qp(h[header::LOCATION].to_str().unwrap(), "nonce").unwrap();
+        let mut c = good_claims(&idp.base, &nonce);
+        c["sub"] = json!("x");
+        c["email"] = json!("x@example.com");
+        *idp.claims.lock().unwrap() = c;
+        let (_, _, denied) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        bodies.push(denied);
+        for b in &bodies {
+            assert!(!b.contains("name=\"invite\""), "{b}");
+        }
+        let (_, _, form) = send(app.clone(), get_req("/authorize?invite", None)).await;
+        assert!(form.contains("name=\"invite\""));
+    }
+
+    /// F5: the consent needs the checkbox AND ≥1.5 s since rendering; a
+    /// refused Allow re-renders the page (not consumed) and restarts the
+    /// dwell. The checkbox sits above the details, Allow below them; Deny
+    /// works without the box.
+    #[tokio::test]
+    async fn consent_needs_checkbox_and_dwell() {
+        let idp = mock_idp().await;
+        let s = settings_for(
+            vec![oidc_provider("idp", &idp)],
+            vec![email_identity("idp", "me@example.com")],
+        );
+        let st = Arc::new(build_state(&s, CONSENT_DWELL).0);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (_, _, page) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        let cb = page.find("name=\"confirm\"").unwrap();
+        let details = page.find("<dl>").unwrap();
+        let allow = page.find("value=\"allow\"").unwrap();
+        assert!(
+            cb < details && details < allow,
+            "checkbox above, Allow below"
+        );
+        assert!(
+            page.contains("formnovalidate"),
+            "Deny works without the box"
+        );
+        assert!(!page.contains("<script"));
+        let (id, _) = consent_from_page(&page, &cookie);
+        let post = |form: String| {
+            Request::post("/oauth/idp/callback")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::from(form))
+                .unwrap()
+        };
+        // Box ticked but too fast; then box missing → re-rendered, not consumed.
+        for form in [
+            format!("consent={id}&confirm=yes&decision=allow"),
+            format!("consent={id}&decision=allow"),
+        ] {
+            let (s, h, body) = send(app.clone(), post(form)).await;
+            assert_eq!(s, StatusCode::OK, "{body}");
+            assert!(h.get(header::LOCATION).is_none());
+            assert!(body.contains("Tick the box"), "{body}");
+            assert!(body.contains(&format!("value=\"{id}\"")), "same consent");
+        }
+        tokio::time::sleep(CONSENT_DWELL + Duration::from_millis(100)).await;
+        let (s, _, _) = send(app.clone(), post(format!("consent={id}&decision=allow"))).await;
+        assert_eq!(s, StatusCode::OK, "still no box → refused");
+        tokio::time::sleep(CONSENT_DWELL + Duration::from_millis(100)).await;
+        let (s, h, _) = send(
+            app.clone(),
+            post(format!("consent={id}&confirm=yes&decision=allow")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        assert!(qp(h[header::LOCATION].to_str().unwrap(), "code").is_some());
+        // Deny needs neither the box nor the dwell.
+        let (id2, ck) = reach_consent(app.clone(), &idp, &client_id).await;
+        let (s, h, _) = send(
+            app.clone(),
+            Request::post("/oauth/idp/callback")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header(header::COOKIE, ck)
+                .body(Body::from(format!("consent={id2}&decision=deny")))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND);
+        assert_eq!(
+            qp(h[header::LOCATION].to_str().unwrap(), "error").as_deref(),
+            Some("access_denied")
+        );
+    }
+
+    /// F3 (port of sr_registration_flood_evicts_fresh_victim_client): a
+    /// >200 registration flood no longer evicts a freshly registered
+    /// (unconfirmed) client — the victim's sign-in completes and redeems.
+    #[tokio::test]
+    async fn registration_flood_over_200_does_not_evict_fresh_client() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (victim, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &victim).await;
+        for _ in 0..250 {
+            let (s, _, _) = send(app.clone(), loopback_reg()).await;
+            assert_eq!(s, StatusCode::CREATED);
+        }
+        assert!(st.store.client(&victim).is_some(), "victim survives");
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (id, ck) = consent_from_page(&body, &cookie);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let code = qp(h[header::LOCATION].to_str().unwrap(), "code").expect("victim gets a code");
+        let (s, _) = redeem(app.clone(), &code, &victim).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(st.store.stats().0, 1, "only the victim is established");
+    }
+
+    fn loopback_reg() -> Request<Body> {
+        Request::post("/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"client_name":"x","redirect_uris":["http://127.0.0.1:1/cb"],"token_endpoint_auth_method":"none"}"#,
+            ))
+            .unwrap()
+    }
+
+    /// F8 (port of sr_unauthenticated_requests_force_store_writes):
+    /// registration + bogus refresh pairs cause ZERO store writes.
+    #[tokio::test]
+    async fn unauthenticated_requests_never_write_the_store() {
+        let idp = mock_idp().await;
+        let dir = temp_dir("f8");
+        let path = dir.join("store.json");
+        let s = settings_for(vec![oidc_provider("idp", &idp)], vec![]);
+        let st = Arc::new(FullState::new(
+            &s,
+            Store::load(path.clone()),
+            Arc::new(Policy::from_settings(&s)),
+        ));
+        let app = router(st.clone());
+        for _ in 0..5 {
+            let (_, _, body) = send(app.clone(), loopback_reg()).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let cid = v["client_id"].as_str().unwrap().to_string();
+            let (s, _, _) = send(
+                app.clone(),
+                post_form(
+                    "/token",
+                    &format!("grant_type=refresh_token&refresh_token=garbage&client_id={cid}"),
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
+        assert!(!path.exists(), "nothing written");
+        assert_eq!(st.store.write_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2 (port of sr_remove_app_does_not_revoke_existing_client): removing
+    /// the app's redirect URI (or turning loopback off for a loopback app)
+    /// revokes its access token and refresh grant immediately; re-allowing
+    /// the URI makes a surviving access token usable again.
+    #[tokio::test]
+    async fn removing_an_app_revokes_its_grants() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let (_, v) = redeem(app.clone(), &code, &client_id).await;
+        let access = format!("Bearer {}", v["access_token"].as_str().unwrap());
+        let refresh = v["refresh_token"].as_str().unwrap().to_string();
+        let claims = st
+            .store
+            .verify_access_token(
+                v["access_token"].as_str().unwrap(),
+                &format!("{ISSUER}/mcp"),
+            )
+            .unwrap();
+        assert_eq!(claims.ruri, CB, "grant bound to its redirect URI");
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.allowed_redirect_uris.clear();
+        d.allow_loopback_redirects = false;
+        st.policy.replace(d);
+        assert!(
+            !st.check_bearer(Some(&access)),
+            "removed app's token rejected"
+        );
+        let rf = format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client_id}");
+        let (s, _, body) = send(app.clone(), post_form("/token", &rf, None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("app no longer allowed"), "{body}");
+        st.policy.replace(saved);
+        assert!(st.check_bearer(Some(&access)), "re-allowed → usable again");
+
+        // A pending code is refused at redemption once the app is removed.
+        let code = obtain_code(app.clone(), &idp, &client_id).await;
+        let mut d = st.policy.snapshot();
+        d.allowed_redirect_uris.retain(|u| u != CB);
+        st.policy.replace(d);
+        let (s, v) = redeem(app.clone(), &code, &client_id).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error_description"], "app no longer allowed");
+
+        // Loopback app: turning loopback off revokes it.
+        let mut d = st.policy.snapshot();
+        d.allowed_redirect_uris.push(CB.into());
+        d.allow_loopback_redirects = true;
+        st.policy.replace(d);
+        let (loop_client, _) = {
+            let (_, _, body) = send(app.clone(), loopback_reg()).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            (v["client_id"].as_str().unwrap().to_string(), ())
+        };
+        let me = TokenIdentity {
+            pid: "idp".into(),
+            uiss: idp.base.clone(),
+            sub: "user-1".into(),
+            email: "me@example.com".into(),
+        };
+        let tok = st
+            .store
+            .issue_tokens(
+                &me,
+                &loop_client,
+                "http://127.0.0.1:1/cb",
+                &format!("{ISSUER}/mcp"),
+                None,
+                st.store.epoch(),
+            )
+            .unwrap()
+            .access_token;
+        assert!(st.check_bearer(Some(&format!("Bearer {tok}"))));
+        let mut d = st.policy.snapshot();
+        d.allow_loopback_redirects = false;
+        st.policy.replace(d);
+        assert!(!st.check_bearer(Some(&format!("Bearer {tok}"))));
+    }
+
+    /// F9: a discovery failure is negatively cached (no upstream hammering
+    /// by unauthenticated callers); the dashboard "Test" bypasses the cache;
+    /// a token-endpoint 4xx (bad code) never flips the provider to "error",
+    /// a 5xx does.
+    #[tokio::test]
+    async fn discovery_negative_cache_and_status_rules() {
+        let idp = mock_idp().await;
+        *idp.discovery_status.lock().unwrap() = 500;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        for _ in 0..3 {
+            let (s, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+            assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+            assert!(h.get(header::LOCATION).is_none());
+        }
+        let hits = || idp.discovery_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hits(), 1, "failure cached");
+        assert!(st.provider_status("idp").unwrap().starts_with("error: "));
+        *idp.discovery_status.lock().unwrap() = 200;
+        assert!(
+            st.check_provider("idp").await.unwrap().is_ok(),
+            "Test bypasses the cache"
+        );
+        assert_eq!(hits(), 2);
+        assert_eq!(st.provider_status("idp").as_deref(), Some("ready"));
+        // Token endpoint 4xx (bad / replayed code) → 502 page, status stays ready.
+        *idp.token_status.lock().unwrap() = 400;
+        let (txn, _, _, cookie) = start(app.clone(), &idp, &client_id).await;
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=bogus"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("sign-in failed"));
+        assert_eq!(st.provider_status("idp").as_deref(), Some("ready"));
+        *idp.token_status.lock().unwrap() = 503;
+        let (txn, _, _, cookie) = start(app.clone(), &idp, &client_id).await;
+        let (s, _, _) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(st.provider_status("idp").unwrap().starts_with("error: "));
+    }
+
+    /// F11: several same-named cookies are accepted only if ONE matches (not
+    /// "the first"); on a plain-http loopback issuer the plain cookie name is
+    /// used without `Secure`.
+    #[tokio::test]
+    async fn cookie_binder_rules() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let (txn, nonce, _, cookie) = start(app.clone(), &idp, &client_id).await;
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let both = format!("{COOKIE_NAME}=planted-by-attacker; {cookie}");
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&both),
+            ),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "the matching one of several wins: {body}"
+        );
+        // Plain name on loopback http.
+        let mut s2 = settings_for(
+            vec![oidc_provider("idp", &idp)],
+            vec![email_identity("idp", "me@example.com")],
+        );
+        s2.issuer = "http://127.0.0.1:8787".into();
+        let st2 = state_from(&s2);
+        let app2 = router(st2);
+        let (cid2, _) = register_client(app2.clone(), "none").await;
+        let (_, h, _) = send(
+            app2,
+            get_req(
+                &authorize_uri(&cid2).replace(
+                    &pe(&format!("{ISSUER}/mcp")),
+                    &pe("http://127.0.0.1:8787/mcp"),
+                ),
+                None,
+            ),
+        )
+        .await;
+        let c = h[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            c.starts_with("sfs_oauth_txn=") && !c.contains("Secure"),
+            "{c}"
+        );
+    }
+
+    /// F7: a provider disabled/deleted in the staged settings is denied
+    /// IMMEDIATELY: not offered, its callback refused, its tokens rejected.
+    #[tokio::test]
+    async fn blocked_provider_is_denied_everywhere() {
+        let idp = mock_idp().await;
+        let idp2 = mock_idp().await;
+        let st = state_from(&settings_for(
+            vec![oidc_provider("idp", &idp), oidc_provider("other", &idp2)],
+            vec![
+                email_identity("idp", "me@example.com"),
+                email_identity("other", "me@example.com"),
+            ],
+        ));
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        // A token for "idp" and a sign-in in flight at "idp".
+        let (_, h, body) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        let cookie = cookie_pair(&h);
+        let txn = txn_from_chooser(&body);
+        let (_, h, _) = send(
+            app.clone(),
+            get_req(&format!("/authorize?txn={txn}&provider=idp"), Some(&cookie)),
+        )
+        .await;
+        let nonce = qp(h[header::LOCATION].to_str().unwrap(), "nonce").unwrap();
+        let me = TokenIdentity {
+            pid: "idp".into(),
+            uiss: idp.base.clone(),
+            sub: "user-1".into(),
+            email: "me@example.com".into(),
+        };
+        let tok = st
+            .store
+            .issue_tokens(
+                &me,
+                &client_id,
+                CB,
+                &format!("{ISSUER}/mcp"),
+                None,
+                st.store.epoch(),
+            )
+            .unwrap()
+            .access_token;
+        let bearer = format!("Bearer {tok}");
+        assert!(st.check_bearer(Some(&bearer)));
+        st.policy
+            .set_blocked([("idp".to_string(), "turned off")].into_iter().collect());
+        assert!(
+            !st.check_bearer(Some(&bearer)),
+            "token of a blocked provider rejected"
+        );
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("not available"));
+        // Only the other provider is offered now: straight to it.
+        let (s, h, _) = send(app.clone(), get_req(&authorize_uri(&client_id), None)).await;
+        assert_eq!(s, StatusCode::FOUND);
+        assert!(h[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with(&idp2.base));
     }
 }

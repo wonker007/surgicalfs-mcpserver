@@ -295,7 +295,7 @@ impl AnalyticsStore {
                 last_called: a.last_called.map(|t| t.to_rfc3339()),
             })
             .collect();
-        v.sort_by(|a, b| b.calls.cmp(&a.calls));
+        v.sort_by_key(|s| std::cmp::Reverse(s.calls));
         v
     }
 
@@ -312,7 +312,7 @@ impl AnalyticsStore {
                 tools_used: a.tools_used.len(),
             })
             .collect();
-        v.sort_by(|a, b| b.calls.cmp(&a.calls));
+        v.sort_by_key(|s| std::cmp::Reverse(s.calls));
         v
     }
 
@@ -323,7 +323,7 @@ impl AnalyticsStore {
             calls,
             total_bytes: bytes,
             estimated_tokens: self.est_tokens(bytes),
-            bytes_per_call: if calls > 0 { bytes / calls } else { 0 },
+            bytes_per_call: bytes.checked_div(calls).unwrap_or(0),
         }
     }
 

@@ -37,8 +37,22 @@ pub struct SecurityConfig {
     /// Size limit for the PDF tools. `None` = use `max_file_size`.
     #[serde(default)]
     pub max_pdf_file_size: Option<u64>,
+    /// Size limit for `read_media_file` and for pictures read out of a deck
+    /// (`pptx_image`). `None` = use `max_file_size`.
+    #[serde(default)]
+    pub max_image_file_size: Option<u64>,
+    /// Size limit for the PowerPoint tools (`pptx_info`/`pptx_extract`/
+    /// `pptx_image`). `None` = use `max_file_size`.
+    #[serde(default)]
+    pub max_pptx_file_size: Option<u64>,
     #[serde(default)]
     pub read_only: bool,
+    /// Let the spreadsheet tools open legacy Excel (`.xls`/`.xla`) and
+    /// OpenDocument (`.ods`) workbooks. Off by default: their readers load the
+    /// whole workbook unchecked, and a damaged or hostile file can crash the
+    /// server. TOML only.
+    #[serde(default)]
+    pub allow_legacy_spreadsheets: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +77,19 @@ pub struct DefaultsConfig {
     pub max_read_lines: u32,
     #[serde(default = "default_encoding")]
     pub encoding: String,
+    /// Longest side (pixels) an image is downscaled to before it is returned by
+    /// `read_media_file` / `pptx_image`. A tool call's `max_dimension` overrides it
+    /// (both are clamped to 64..=4096). A model is charged by pixel area (about
+    /// width x height / 750 tokens), so the default is deliberately modest: look at
+    /// a small overview first, then use `crop_*` to zoom into a region at full detail.
+    #[serde(default = "default_image_max_dimension")]
+    pub image_max_dimension: u32,
+    /// Budget (binary bytes, before base64 inflates it by 4/3) for the image
+    /// returned to the client. Several MCP clients reject tool results over about
+    /// 1 MB, so the default leaves room for the base64 expansion. Clamped to
+    /// 16 KiB..=16 MiB at use.
+    #[serde(default = "default_image_max_output_bytes")]
+    pub image_max_output_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,7 +116,7 @@ pub struct RuntimeConfig {
     /// Intended for the remote `supergateway` deployment, whose stateless mode
     /// spawns a child per request and cannot reap it (see `src/lifecycle.rs`).
     /// A non-zero value lets each orphaned child reap itself once idle, bounding
-    /// the live process count. Leave 0 for local stdio clients (Claude Desktop,
+    /// the live process count. Leave 0 for local stdio clients (desktop AI apps,
     /// IDEs), where an idle pause is normal and stdin-EOF is the real shutdown.
     #[serde(default)]
     pub idle_timeout_secs: u64,
@@ -133,10 +160,11 @@ pub struct ServerConfig {
     /// "off" (default) = no OAuth routes (discovery probes 404). "auto_approve" =
     /// serve discovery metadata + dynamic client registration + `/authorize` +
     /// `/token`, approving every authorization WITHOUT a login — exists only to
-    /// satisfy the Claude.ai connector validator, which insists on OAuth even for
-    /// open servers. It adds no protection: the edge IP allowlist stays the boundary.
-    /// "full" = real OAuth: `/authorize` requires Google sign-in by an allowlisted
-    /// account (`[oauth]` section) and `/mcp` requires a valid issued access token.
+    /// satisfy MCP clients that insist on OAuth discovery even for open servers.
+    /// It adds no protection: the edge IP allowlist stays the boundary.
+    /// "full" = real OAuth: `/authorize` requires sign-in at a configured provider
+    /// by an allowed identity (`[oauth]` section) and `/mcp` requires a valid
+    /// issued access token.
     /// The `surgicalfs-oauth.json` sidecar (dashboard) overrides this at boot.
     #[serde(default = "default_oauth_mode")]
     pub oauth_mode: String,
@@ -157,34 +185,56 @@ pub struct LoggingConfig {
     pub retention_days: u32,
 }
 
-/// Full-mode OAuth settings (`[oauth]`). Only read when `oauth_mode = "full"`.
-/// The `surgicalfs-oauth.json` sidecar (written by the dashboard) overrides the
-/// whole section at boot. `google_client_secret` is a secret: keep the TOML
-/// ACL-restricted, or set it from the dashboard (sidecar, owner-only ACL).
+/// OAuth settings (`[oauth]`): this server's issuer, the upstream sign-in
+/// providers, and the access lists. The `surgicalfs-oauth.json` sidecar
+/// (written by the dashboard) overrides the whole section at boot. Provider
+/// `client_secret`s are secrets: keep the TOML ACL-restricted, or set them from
+/// the dashboard (sidecar, owner-only ACL).
+///
+/// The v0.6 keys `google_client_id` / `google_client_secret` / `allowed_emails`
+/// still parse and are migrated in memory at boot (one `google` provider + one
+/// email identity per address) when no `[[oauth.providers]]` are configured.
 #[derive(Clone, Default, Deserialize)]
 pub struct OAuthConfig {
     /// Public origin the server is reached at, e.g. `https://mcp.example.com`
     /// (no path, no trailing slash). Used as the OAuth issuer and to derive the
-    /// resource (`<issuer>/mcp`) and Google redirect URI
-    /// (`<issuer>/oauth/google/callback`).
+    /// resource (`<issuer>/mcp`) and the provider callbacks
+    /// (`<issuer>/oauth/<provider id>/callback`).
     #[serde(default)]
     pub issuer: String,
-    /// Google Cloud "OAuth client ID" (type: Web application).
+    /// Accept loopback (`http://127.0.0.1|localhost|[::1]`) redirect URIs
+    /// (native apps). Default true.
+    #[serde(default)]
+    pub allow_loopback_redirects: Option<bool>,
+    /// Exact-match redirect URIs of allowed MCP apps.
+    #[serde(default)]
+    pub allowed_redirect_uris: Vec<String>,
+    /// Upstream sign-in providers (`[[oauth.providers]]`).
+    #[serde(default)]
+    pub providers: Vec<OAuthProviderConfig>,
+    /// Allowed identities (`[[oauth.identities]]`).
+    #[serde(default)]
+    pub identities: Vec<OAuthIdentityConfig>,
+    /// LEGACY (v0.6): Google OAuth client ID.
     #[serde(default)]
     pub google_client_id: String,
-    /// Google Cloud OAuth client secret.
+    /// LEGACY (v0.6): Google OAuth client secret.
     #[serde(default)]
     pub google_client_secret: String,
-    /// Google accounts allowed to authorize (verified email, case-insensitive).
+    /// LEGACY (v0.6): allowed Google accounts (verified email).
     #[serde(default)]
     pub allowed_emails: Vec<String>,
 }
 
-/// Manual `Debug` so the client secret never reaches logs via `{:?}`.
+/// Manual `Debug` so no client secret reaches logs via `{:?}`.
 impl std::fmt::Debug for OAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthConfig")
             .field("issuer", &self.issuer)
+            .field("allow_loopback_redirects", &self.allow_loopback_redirects)
+            .field("allowed_redirect_uris", &self.allowed_redirect_uris)
+            .field("providers", &self.providers)
+            .field("identities", &self.identities)
             .field("google_client_id", &self.google_client_id)
             .field(
                 "google_client_secret",
@@ -197,6 +247,69 @@ impl std::fmt::Debug for OAuthConfig {
             .field("allowed_emails", &self.allowed_emails)
             .finish()
     }
+}
+
+/// One `[[oauth.providers]]` entry (see `state::ProviderSettings`).
+#[derive(Clone, Default, Deserialize)]
+pub struct OAuthProviderConfig {
+    /// Slug `[a-z0-9-]{1,32}`; the callback is `<issuer>/oauth/<id>/callback`.
+    #[serde(default)]
+    pub id: String,
+    /// `oidc` | `github`.
+    #[serde(default)]
+    pub kind: String,
+    /// Label on the sign-in page (default: the id).
+    #[serde(default)]
+    pub name: String,
+    /// `oidc`: the provider's issuer URL.
+    #[serde(default)]
+    pub issuer: String,
+    /// `github`: web base URL (default: the public GitHub site; see `oauth::providers::github`).
+    #[serde(default)]
+    pub base_url: String,
+    /// `github`: API base URL (default: the public GitHub API).
+    #[serde(default)]
+    pub api_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    /// Secret.
+    #[serde(default)]
+    pub client_secret: String,
+    /// Default true.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProviderConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("issuer", &self.issuer)
+            .field("base_url", &self.base_url)
+            .field("api_url", &self.api_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret_set", &!self.client_secret.is_empty())
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+/// One `[[oauth.identities]]` entry: `provider` plus EITHER `issuer` +
+/// `subject` (pinned) OR a provider-verified `email`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct OAuthIdentityConfig {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Dashboard display settings (Phase 3). Informational only — does not affect
@@ -275,7 +388,14 @@ pub fn tools_in_category(category: &str) -> &[&str] {
         ],
         "json" => &["json_query", "json_mutate"],
         "csv" => &["csv_info", "csv_read", "csv_query", "csv_write"],
-        "document" => &["pdf_info", "pdf_extract", "docx_extract"],
+        "document" => &[
+            "pdf_info",
+            "pdf_extract",
+            "docx_extract",
+            "pptx_info",
+            "pptx_extract",
+            "pptx_image",
+        ],
         "spreadsheet" => &["xlsx_info", "xlsx_read", "xlsx_query"],
         "manage" => &[
             "file_write",
@@ -305,6 +425,31 @@ pub fn tools_in_category(category: &str) -> &[&str] {
         ],
         _ => &[],
     }
+}
+
+/// Every tool name, across all categories (the whole tool surface).
+pub fn all_tool_names() -> Vec<String> {
+    ALL_TOOL_CATEGORIES
+        .iter()
+        .flat_map(|c| tools_in_category(c))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Tools added in v0.7, the release in which the tool-state sidecar started
+/// recording `known_tools`. A legacy sidecar (no `known_tools` list) predates
+/// them, so it is treated as knowing every tool EXCEPT these: they take their
+/// config default at boot instead of being silently disabled. This list is
+/// frozen — sidecars written from v0.7 on carry their own `known_tools`, so tools
+/// added by later releases never need to be appended here.
+pub const TOOLS_ADDED_AFTER_LEGACY_SIDECAR: &[&str] = &["pptx_info", "pptx_extract", "pptx_image"];
+
+/// The tool names a legacy (no `known_tools`) sidecar is assumed to have known.
+pub fn legacy_known_tool_names() -> std::collections::HashSet<String> {
+    all_tool_names()
+        .into_iter()
+        .filter(|t| !TOOLS_ADDED_AFTER_LEGACY_SIDECAR.contains(&t.as_str()))
+        .collect()
 }
 
 /// Compute the set of enabled tool names from the config.
@@ -371,6 +516,12 @@ fn default_max_read_lines() -> u32 {
 fn default_encoding() -> String {
     "auto".into()
 }
+fn default_image_max_dimension() -> u32 {
+    1024
+}
+fn default_image_max_output_bytes() -> u64 {
+    600_000
+}
 fn default_max_response_lines() -> u32 {
     200
 }
@@ -386,6 +537,57 @@ fn default_transport() -> String {
 fn default_bind() -> String {
     "127.0.0.1:8787".into()
 }
+/// The plain refusal shared by the config rule and the post-bind check.
+fn control_bind_refusal(bind: &str) -> String {
+    format!(
+        "[server] control_bind = \"{bind}\" is not allowed: the dashboard address must stay \
+         on this computer. Use 127.0.0.1:<port>, [::1]:<port> or localhost:<port> \
+         (port 1-65535)."
+    )
+}
+
+/// `[server] control_bind` must stay on this computer: an IP literal in
+/// `127.0.0.0/8`, `[::1]`, or the host `localhost` — each with a port from 1
+/// to 65535 (F4: the dashboard carries the control token, so it must never
+/// listen on a network address; R4: port 0 would leave the own-address guard
+/// with an unknown port).
+pub fn validate_control_bind(bind: &str) -> Result<(), String> {
+    let refuse = || Err(control_bind_refusal(bind));
+    let Some((host, port)) = bind.trim().rsplit_once(':') else {
+        return refuse();
+    };
+    if port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().map_or(true, |p| p == 0)
+    {
+        return refuse();
+    }
+    let loopback = if host.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        v6.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|a| a.is_loopback())
+    } else {
+        host.parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|a| a.is_loopback())
+    };
+    if loopback {
+        Ok(())
+    } else {
+        refuse()
+    }
+}
+
+/// R4: after binding, the listener's ACTUAL address must be loopback (a name
+/// such as `localhost` is resolved by the system, so check the result too).
+pub fn check_bound_control_addr(addr: std::net::SocketAddr, bind: &str) -> Result<(), String> {
+    if addr.ip().is_loopback() && addr.port() != 0 {
+        Ok(())
+    } else {
+        Err(control_bind_refusal(bind))
+    }
+}
+
 fn default_control_bind() -> String {
     "127.0.0.1:9787".into()
 }
@@ -435,6 +637,8 @@ impl Default for DefaultsConfig {
             tail_lines: default_tail_lines(),
             max_read_lines: default_max_read_lines(),
             encoding: default_encoding(),
+            image_max_dimension: default_image_max_dimension(),
+            image_max_output_bytes: default_image_max_output_bytes(),
         }
     }
 }
@@ -459,6 +663,24 @@ impl Config {
         if config.security.allowed_directories.is_empty() {
             anyhow::bail!("Config must specify at least one allowed_directory");
         }
+        // The v0.7 per-type limits must be loadable into the limits sidecar the
+        // dashboard writes, so they are held to the same bounds. (The older keys
+        // keep their historical, unchecked loading.)
+        use crate::pathguard::SizeLimits;
+        for (key, value) in [
+            ("max_image_file_size", config.security.max_image_file_size),
+            ("max_pptx_file_size", config.security.max_pptx_file_size),
+        ] {
+            if let Some(v) = value {
+                if !SizeLimits::in_bounds(v) {
+                    anyhow::bail!(
+                        "[security] {key} = {v} is out of range: it must be between {} and {} bytes (1 MiB - 1 GiB), or omitted to follow max_file_size",
+                        SizeLimits::MIN,
+                        SizeLimits::MAX
+                    );
+                }
+            }
+        }
         if !OAUTH_MODES.contains(&config.server.oauth_mode.as_str()) {
             anyhow::bail!(
                 "Unknown server.oauth_mode '{}'. Valid values: {:?}",
@@ -466,6 +688,7 @@ impl Config {
                 OAUTH_MODES
             );
         }
+        validate_control_bind(&config.server.control_bind).map_err(anyhow::Error::msg)?;
         // Validate tool category names if specified
         if let Some(ref categories) = config.tools.enable {
             if categories.is_empty() {
@@ -500,7 +723,10 @@ impl Config {
                 follow_symlinks: false,
                 max_file_size: default_max_file_size(),
                 max_pdf_file_size: None,
+                max_image_file_size: None,
+                max_pptx_file_size: None,
                 read_only: false,
+                allow_legacy_spreadsheets: false,
             },
             search: SearchConfig::default(),
             defaults: DefaultsConfig::default(),
@@ -595,6 +821,104 @@ max_pdf_file_size = 41_943_040
     }
 
     #[test]
+    fn test_image_and_pptx_limits_and_defaults_parse() {
+        // Absent: per-type limits follow max_file_size; image defaults apply.
+        let c1: Config =
+            toml::from_str("[security]\nallowed_directories = [\"C:\\\\T\"]\n").unwrap();
+        assert_eq!(c1.security.max_image_file_size, None);
+        assert_eq!(c1.security.max_pptx_file_size, None);
+        assert_eq!(c1.defaults.image_max_dimension, 1024);
+        assert_eq!(c1.defaults.image_max_output_bytes, 600_000);
+
+        let toml_str = r#"
+[security]
+allowed_directories = ["C:\\T"]
+max_image_file_size = 20_971_520
+max_pptx_file_size = 52_428_800
+
+[defaults]
+image_max_dimension = 1024
+image_max_output_bytes = 300_000
+"#;
+        let c2: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(c2.security.max_image_file_size, Some(20_971_520));
+        assert_eq!(c2.security.max_pptx_file_size, Some(52_428_800));
+        assert_eq!(c2.defaults.image_max_dimension, 1024);
+        assert_eq!(c2.defaults.image_max_output_bytes, 300_000);
+        // Unrelated [defaults] keys keep their defaults.
+        assert_eq!(c2.defaults.head_lines, 50);
+    }
+
+    #[test]
+    fn allow_legacy_spreadsheets_defaults_off_and_parses() {
+        let c: Config = toml::from_str("[security]\nallowed_directories = ['C:/T']\n").unwrap();
+        assert!(!c.security.allow_legacy_spreadsheets);
+        let c: Config = toml::from_str(
+            "[security]\nallowed_directories = ['C:/T']\nallow_legacy_spreadsheets = true\n",
+        )
+        .unwrap();
+        assert!(c.security.allow_legacy_spreadsheets);
+        // The shipped example documents it, switched off.
+        let example = include_str!("../surgicalfs.toml.example");
+        assert!(example.contains("# allow_legacy_spreadsheets = false"));
+    }
+
+    #[test]
+    fn out_of_range_image_and_pptx_limits_are_refused_at_load_naming_the_key() {
+        let dir = std::env::temp_dir().join(format!("sfs-cfg-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("surgicalfs.toml");
+        let write = |extra: &str| {
+            std::fs::write(
+                &path,
+                format!("[security]\nallowed_directories = [\"C:\\\\T\"]\n{extra}\n"),
+            )
+            .unwrap();
+        };
+        for (line, key) in [
+            ("max_image_file_size = 1024", "max_image_file_size"),
+            ("max_image_file_size = 2_147_483_648", "max_image_file_size"),
+            ("max_pptx_file_size = 0", "max_pptx_file_size"),
+        ] {
+            write(line);
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains(key), "{err}");
+            assert!(
+                err.contains("1048576") && err.contains("1073741824"),
+                "{err}"
+            );
+        }
+        write("max_image_file_size = 1_048_576\nmax_pptx_file_size = 1_073_741_824");
+        assert!(
+            Config::load(&path).is_ok(),
+            "the bounds themselves are fine"
+        );
+        // The older keys keep their (unchecked) loading behaviour.
+        write("max_file_size = 10\nmax_pdf_file_size = 5");
+        assert!(Config::load(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tool_inventory_is_fifty_and_pptx_is_in_document() {
+        let all = all_tool_names();
+        assert_eq!(all.len(), 50);
+        // No duplicates across categories.
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len());
+        let doc = tools_in_category("document");
+        for t in ["pptx_info", "pptx_extract", "pptx_image"] {
+            assert!(doc.contains(&t), "{t} missing from document category");
+            assert!(!WRITE_TOOL_NAMES.contains(&t), "{t} must be read-only");
+        }
+        // The legacy-known set is everything but the three new tools.
+        let legacy = legacy_known_tool_names();
+        assert_eq!(legacy.len(), 47);
+        assert!(!legacy.contains("pptx_info"));
+        assert!(legacy.contains("pdf_info"));
+    }
+
+    #[test]
     fn test_runtime_idle_timeout_parses() {
         let toml_str = r#"
 [security]
@@ -670,5 +994,62 @@ chars_per_token = 3.5
         assert_eq!(c2.analytics.log_dir, "C:\\logs\\analytics");
         assert_eq!(c2.analytics.retention_days, 30);
         assert_eq!(c2.analytics.chars_per_token, 3.5);
+    }
+
+    /// F4: the control plane must listen on this computer only.
+    #[test]
+    fn control_bind_must_be_loopback() {
+        for ok in [
+            "127.0.0.1:9787",
+            "127.0.0.2:9787",
+            "localhost:9787",
+            "LOCALHOST:1",
+            "[::1]:9787",
+        ] {
+            assert!(validate_control_bind(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "0.0.0.0:9787",
+            "192.168.1.5:9787",
+            "[::]:9787",
+            "dash.example.com:9787",
+            "127.0.0.1",
+            "127.0.0.1:",
+            "localhost:99999",
+            "[::2]:9787",
+        ] {
+            let e = validate_control_bind(bad).unwrap_err();
+            assert!(
+                e.contains("control_bind") && e.contains("must stay on this computer"),
+                "{bad}: {e}"
+            );
+        }
+        // At load time, too.
+        let dir = std::env::temp_dir().join(format!("sfs-cfg-ctlbind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("surgicalfs.toml");
+        std::fs::write(
+            &p,
+            "[server]\ncontrol_bind = \"0.0.0.0:9787\"\n[security]\nallowed_directories = [\"C:/x\"]\n",
+        )
+        .unwrap();
+        let err = Config::load(&p).unwrap_err().to_string();
+        assert!(err.contains("must stay on this computer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4: port 0 is refused; the post-bind check accepts only loopback.
+    #[test]
+    fn control_bind_port_zero_and_post_bind_check() {
+        for bad in ["127.0.0.1:0", "localhost:0", "[::1]:0"] {
+            assert!(validate_control_bind(bad).is_err(), "{bad}");
+        }
+        let ok: std::net::SocketAddr = "127.0.0.1:9787".parse().unwrap();
+        assert!(check_bound_control_addr(ok, "localhost:9787").is_ok());
+        let v6: std::net::SocketAddr = "[::1]:9787".parse().unwrap();
+        assert!(check_bound_control_addr(v6, "localhost:9787").is_ok());
+        let lan: std::net::SocketAddr = "192.168.1.5:9787".parse().unwrap();
+        let e = check_bound_control_addr(lan, "localhost:9787").unwrap_err();
+        assert!(e.contains("must stay on this computer"), "{e}");
     }
 }

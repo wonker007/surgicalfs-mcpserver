@@ -3,7 +3,7 @@
 //! A stdio MCP server is normally reaped by its client closing stdin (EOF),
 //! which makes [`rmcp`]'s transport finish and `service.waiting()` return. That
 //! is the deterministic, preferred shutdown path and it works for well-behaved
-//! supervisors (Claude Desktop, IDEs, the MCP Inspector).
+//! supervisors (desktop AI apps, IDEs, the MCP Inspector).
 //!
 //! The remote deployment is different. There, the server runs behind
 //! `supergateway` in stateless `streamableHttp` mode, which spawns a *fresh*

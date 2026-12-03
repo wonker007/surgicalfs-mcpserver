@@ -28,6 +28,12 @@ pub enum ErrorCode {
     PdfParseError,
     #[serde(rename = "DOCX_PARSE_ERROR")]
     DocxParseError,
+    #[serde(rename = "PPTX_PARSE_ERROR")]
+    PptxParseError,
+    #[serde(rename = "INVALID_PARAM")]
+    InvalidParam,
+    #[serde(rename = "IMAGE_PARSE_ERROR")]
+    ImageParseError,
     #[serde(rename = "XLSX_PARSE_ERROR")]
     XlsxParseError,
     #[serde(rename = "SHEET_NOT_FOUND")]
@@ -44,6 +50,13 @@ pub enum ErrorCode {
     NotADirectory,
     #[serde(rename = "INTERNAL_ERROR")]
     InternalError,
+    /// The call would need more memory or time than one call may use, or the
+    /// shared image-memory budget stayed busy.
+    #[serde(rename = "RESOURCE_LIMIT")]
+    ResourceLimit,
+    /// The operator has switched this file format off on this server.
+    #[serde(rename = "FORMAT_DISABLED")]
+    FormatDisabled,
 }
 
 /// Structured error response returned to the MCP client.
@@ -136,6 +149,10 @@ impl SurgicalError {
             msg,
             "Use 1-indexed inclusive ranges. Check total_lines with file_info first.",
         )
+    }
+
+    pub fn invalid_param(message: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidParam, message, suggestion)
     }
 
     pub fn io_error(err: &std::io::Error, context: &str) -> Self {

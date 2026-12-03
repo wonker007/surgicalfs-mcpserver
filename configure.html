@@ -205,6 +205,15 @@ body {
   border-radius: 4px; background: var(--bg-input); color: var(--text);
 }
 .budget-row .budget-desc { font-size: 12px; color: var(--text-muted); }
+.budget-row input[type="text"] {
+  font-family: var(--font-mono); font-size: 14px; padding: 6px 10px;
+  border: 1px solid var(--border); border-radius: 4px; width: 300px;
+  background: var(--bg-input); color: var(--text);
+}
+.section-note { font-size: 13px; color: var(--text-muted); margin-bottom: 12px; }
+.field-error { color: var(--danger); font-size: 13px; margin: -6px 0 12px 172px; min-height: 0; }
+.sub-options { margin: 4px 0 0 52px; }
+.sub-options[hidden] { display: none; }
 
 /* Output */
 .tabs { display: flex; gap: 0; border-bottom: 2px solid var(--border-light); margin-bottom: 0; }
@@ -264,7 +273,7 @@ body {
     <div class="subtitle">Configuration generator</div>
   </div>
   <div class="header-right">
-    <span class="version-badge">v0.4.1</span>
+    <span class="version-badge">v0.7.0</span>
     <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode" id="themeBtn">&#9790;</button>
   </div>
 </div>
@@ -294,18 +303,18 @@ body {
   <div class="profiles" id="profiles">
     <div class="profile-card" data-profile="core" onclick="selectProfile('core')">
       <h3>Core</h3>
-      <div class="meta">17 tools &middot; ~5K tokens</div>
+      <div class="meta">21 tools &middot; ~7K tokens</div>
       <p>Read, search, edit, and manage files. Everything you need for code work.</p>
     </div>
     <div class="profile-card" data-profile="core-formats" onclick="selectProfile('core-formats')">
       <h3>Core + Formats</h3>
-      <div class="meta">29 tools &middot; ~9K tokens</div>
-      <p>Adds JSON, CSV, Excel, PDF, and Word file support.</p>
+      <div class="meta">36 tools &middot; ~11K tokens</div>
+      <p>Adds JSON, CSV, Excel, PDF, Word, and PowerPoint support.</p>
     </div>
     <div class="profile-card" data-profile="full" onclick="selectProfile('full')">
       <h3>Full</h3>
-      <div class="meta">47 tools &middot; ~15K tokens</div>
-      <p>Everything, including backwards-compatible tools for the default MCP server.</p>
+      <div class="meta">50 tools &middot; ~15K tokens</div>
+      <p>Everything, including the image viewer and the tools named like the reference MCP filesystem server.</p>
     </div>
   </div>
 </div>
@@ -337,7 +346,51 @@ body {
     <div class="toggle"><input type="checkbox" id="symlinks"><label for="symlinks"></label></div>
     <div class="option-info">
       <div class="option-label">Follow symlinks</div>
-      <div class="option-desc">Follow symbolic links when accessing files. Disabled by default to prevent directory traversal.</div>
+      <div class="option-desc">Follow symbolic links when accessing files. Links that lead outside the allowed directories are refused either way.</div>
+    </div>
+  </div>
+  <div class="option-row">
+    <div class="toggle"><input type="checkbox" id="legacySheets"><label for="legacySheets"></label></div>
+    <div class="option-info">
+      <div class="option-label">Allow old spreadsheet formats (.xls, .ods)</div>
+      <div class="option-desc">Off by default (they are refused with FORMAT_DISABLED). They are read whole with no time or memory limit, so a damaged or hostile file can crash the server &mdash; turn this on only for files you trust.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Section 4b: File size limits and images -->
+<div class="section collapsed-section">
+  <div class="section-title">
+    File size limits &amp; images
+    <button class="collapse-toggle" id="limitsToggle" onclick="toggleSection('limitsContent', this)">Show advanced</button>
+  </div>
+  <div class="budget-content" id="limitsContent">
+    <p class="section-note">The largest file each kind of tool will open, in MB. Leave a special limit empty to use the general one. Image and PowerPoint limits must be 1&ndash;1024 MB. In HTTP mode these can also be changed live on the dashboard.</p>
+    <div class="budget-row">
+      <label for="limAll">All files</label>
+      <input type="number" id="limAll" value="5" min="1" max="1024" step="any">
+      <span class="budget-desc">Default 5 MB</span>
+    </div>
+    <div class="budget-row">
+      <label for="limPdf">PDF</label>
+      <input type="number" id="limPdf" min="1" max="1024" step="any" placeholder="same">
+      <span class="budget-desc">pdf_info, pdf_extract (PDFs above 64 MB are refused anyway)</span>
+    </div>
+    <div class="budget-row">
+      <label for="limImage">Images</label>
+      <input type="number" id="limImage" min="1" max="1024" step="any" placeholder="same">
+      <span class="budget-desc">read_media_file, pictures in pptx_image</span>
+    </div>
+    <div class="budget-row">
+      <label for="limPptx">PowerPoint</label>
+      <input type="number" id="limPptx" min="1" max="1024" step="any" placeholder="same">
+      <span class="budget-desc">pptx_info, pptx_extract, pptx_image</span>
+    </div>
+    <div class="field-error" id="limError"></div>
+    <div class="budget-row">
+      <label for="imgDim">Image size (px)</label>
+      <input type="number" id="imgDim" value="1024" min="64" max="4096">
+      <span class="budget-desc">Longest side of returned pictures, 64&ndash;4096. Smaller costs fewer tokens.</span>
     </div>
   </div>
 </div>
@@ -369,6 +422,68 @@ body {
   </div>
 </div>
 
+<!-- Section 5b: Remote access -->
+<div class="section">
+  <div class="section-title">Remote access</div>
+  <div class="option-row">
+    <div class="toggle"><input type="checkbox" id="httpMode"><label for="httpMode"></label></div>
+    <div class="option-info">
+      <div class="option-label">Run as an HTTP server</div>
+      <div class="option-desc">For AI apps that cannot start a program on this computer (web-based apps, other devices). Put a tunnel or reverse proxy in front. Leave off for desktop apps and editors.</div>
+    </div>
+  </div>
+  <div class="sub-options" id="httpOptions" hidden>
+    <div class="budget-row">
+      <label for="bindAddr">Address</label>
+      <input type="text" id="bindAddr" value="127.0.0.1:8787" spellcheck="false">
+      <span class="budget-desc">Keep 127.0.0.1 behind a tunnel</span>
+    </div>
+    <div class="budget-row">
+      <label for="signinMode">Sign-in</label>
+      <select id="signinMode">
+        <option value="full" selected>Sign-in required (recommended)</option>
+        <option value="off">Off (access token or open)</option>
+        <option value="auto_approve">Open, no sign-in (firewall only)</option>
+      </select>
+    </div>
+    <div class="field-error" id="modeNote"></div>
+    <div id="fullOptions">
+      <div class="budget-row">
+        <label for="issuerInput">Public address</label>
+        <input type="text" id="issuerInput" placeholder="https://mcp.example.com" spellcheck="false">
+        <span class="budget-desc">https origin, no /mcp</span>
+      </div>
+      <div class="field-error" id="issuerError"></div>
+      <div class="budget-row">
+        <label for="providerPreset">Sign in with</label>
+        <select id="providerPreset">
+          <option value="google" selected>Google</option>
+          <option value="microsoft">Microsoft</option>
+          <option value="github">GitHub</option>
+          <option value="oidc">Other (OpenID Connect)</option>
+        </select>
+      </div>
+      <div id="oidcOptions" hidden>
+        <div class="budget-row">
+          <label for="oidcIssuer">Provider issuer</label>
+          <input type="text" id="oidcIssuer" placeholder="https://login.example.com" spellcheck="false">
+        </div>
+        <div class="budget-row">
+          <label for="oidcId">Short name</label>
+          <input type="text" id="oidcId" value="sso" spellcheck="false">
+          <span class="budget-desc">a-z, 0-9, dashes</span>
+        </div>
+        <div class="field-error" id="oidcError"></div>
+      </div>
+      <div class="budget-row">
+        <label for="personEmail">Your email</label>
+        <input type="text" id="personEmail" placeholder="optional" spellcheck="false">
+        <span class="budget-desc" id="personNote">Or add people later with an invite link</span>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Section 6: Output -->
 <div class="section">
   <div class="section-title">Output</div>
@@ -388,10 +503,10 @@ body {
         <option value="claude-desktop">Claude Desktop</option>
         <option value="claude-code">Claude Code</option>
         <option value="cursor">Cursor</option>
-        <option value="vscode">VS Code (Cline / Continue)</option>
+        <option value="vscode">VS Code (.vscode/mcp.json)</option>
         <option value="windsurf">Windsurf</option>
         <option value="zed">Zed</option>
-        <option value="remote">Remote (HTTP)</option>
+        <option value="remote">Remote / web-based apps (HTTP)</option>
       </select>
     </div>
     <div class="code-block">
@@ -403,7 +518,7 @@ body {
 
 <!-- Footer -->
 <div class="footer">
-  <span>SurgicalFS v0.4.1</span>
+  <span>SurgicalFS v0.7.0</span>
   <a href="https://github.com/wonker007/surgicalfs-mcpserver" target="_blank">GitHub</a>
   <span>MIT License</span>
 </div>
@@ -441,15 +556,18 @@ const CATEGORIES = [
     ['csv_query', 'Filter rows by column value (eq, neq, contains, gt, lt, regex)'],
     ['csv_write', 'Create new CSV or append rows'],
   ]},
-  { id: 'document', name: 'document', count: 3, tokens: 750, desc: 'Text extraction from PDF and Word documents', tools: [
-    ['pdf_info', 'Page count and file size without extraction'],
-    ['pdf_extract', 'Extract text by page range'],
-    ['docx_extract', 'Extract text from .docx with pagination'],
+  { id: 'document', name: 'document', count: 6, tokens: 1650, desc: 'Text from PDF, Word and PowerPoint; pictures from slide decks', tools: [
+    ['pdf_info', 'Page count, size, title and author without extracting text'],
+    ['pdf_extract', 'Text of a page range, one entry per page'],
+    ['docx_extract', 'Text of a .docx, paged with offset/max_chars'],
+    ['pptx_info', 'Slide count and one compact row per slide (title, text and notes length, pictures)'],
+    ['pptx_extract', 'Slide text by range or phrase (contains); notes on request; pages itself with next_slide'],
+    ['pptx_image', 'One picture from a deck, sized and cropped like read_media_file'],
   ]},
-  { id: 'spreadsheet', name: 'spreadsheet', count: 3, tokens: 900, desc: 'Read and search Excel/ODS spreadsheets', tools: [
-    ['xlsx_info', 'Sheet names and dimensions'],
-    ['xlsx_read', 'Read cells by sheet and range (Excel notation)'],
-    ['xlsx_query', 'Search values across sheets'],
+  { id: 'spreadsheet', name: 'spreadsheet', count: 3, tokens: 900, desc: 'Read and search Excel workbooks', tools: [
+    ['xlsx_info', 'Sheet names and used-range sizes, no cell data'],
+    ['xlsx_read', 'Cells of one range in Excel notation (B2:D10)'],
+    ['xlsx_query', 'Cells matching a text or regex, with their row'],
   ]},
   { id: 'manage', name: 'manage', count: 6, tokens: 2100, desc: 'File creation, deletion, and disk-to-disk operations', tools: [
     ['file_write', 'Create/overwrite files under 50 lines'],
@@ -466,10 +584,10 @@ const CATEGORIES = [
   { id: 'utility', name: 'utility', count: 1, tokens: 250, desc: 'SHA-256, MD5, BLAKE3 checksums', tools: [
     ['file_checksum', 'SHA-256, MD5, or BLAKE3 without reading into context'],
   ]},
-  { id: 'compat', name: 'compat', count: 14, tokens: 4200, desc: 'Drop-in replacements for the default MCP filesystem server', tools: [
+  { id: 'compat', name: 'compat', count: 14, tokens: 4200, desc: 'Reference-server tool names, plus the image viewer', tools: [
     ['read_file', 'Full file read (compat)'],
     ['read_text_file', 'Text file with byte offset/head/tail (compat)'],
-    ['read_media_file', 'Base64-encoded binary file read (compat)'],
+    ['read_media_file', 'View an image (PNG, JPEG, GIF, WebP, BMP; SVG as text): shrink, crop or metadata only'],
     ['read_multiple_files', 'Batch file read (compat)'],
     ['write_file', 'File create/overwrite (compat)'],
     ['edit_file', 'oldText/newText pair editing (compat)'],
@@ -625,9 +743,9 @@ function updateGauge() {
 }
 
 // ── Budget ──
-function toggleBudget() {
-  const el = document.getElementById('budgetContent');
-  const btn = document.getElementById('budgetToggle');
+function toggleBudget() { toggleSection('budgetContent', document.getElementById('budgetToggle')); }
+function toggleSection(id, btn) {
+  const el = document.getElementById(id);
   el.classList.toggle('open');
   btn.textContent = el.classList.contains('open') ? 'Hide advanced' : 'Show advanced';
 }
@@ -639,6 +757,34 @@ document.getElementById('symlinks').addEventListener('change', updateOutput);
 document.getElementById('maxLines').addEventListener('input', updateOutput);
 document.getElementById('maxBytes').addEventListener('input', updateOutput);
 document.getElementById('truncMode').addEventListener('change', updateOutput);
+['legacySheets', 'httpMode', 'signinMode', 'providerPreset'].forEach(id =>
+  document.getElementById(id).addEventListener('change', updateOutput));
+['limAll', 'limPdf', 'limImage', 'limPptx', 'imgDim', 'bindAddr', 'issuerInput', 'oidcIssuer', 'oidcId', 'personEmail'].forEach(id =>
+  document.getElementById(id).addEventListener('input', updateOutput));
+
+const PROVIDERS = {
+  google: { id: 'google', kind: 'oidc', name: 'Google', issuer: 'https://accounts.google.com', email: true },
+  microsoft: { id: 'microsoft', kind: 'oidc', name: 'Microsoft', issuer: 'https://login.microsoftonline.com/common/v2.0', email: false },
+  github: { id: 'github', kind: 'github', name: 'GitHub', issuer: '', email: true },
+};
+const MIB = 1048576;
+function mbValue(id) {
+  const v = document.getElementById(id).value.trim();
+  if (v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * MIB) : NaN;
+}
+function issuerValid(v) { return /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(v) || /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$/.test(v); }
+function currentProvider() {
+  const preset = document.getElementById('providerPreset').value;
+  if (preset !== 'oidc') return PROVIDERS[preset];
+  return {
+    id: document.getElementById('oidcId').value.trim(),
+    kind: 'oidc', name: '',
+    issuer: document.getElementById('oidcIssuer').value.trim(),
+    email: true,
+  };
+}
 
 // ── TOML generation ──
 function generateToml() {
@@ -658,6 +804,22 @@ function generateToml() {
   if (followSym) lines.push(`${k('follow_symlinks')} = true`);
   const readOnly = document.getElementById('readOnly').checked;
   if (readOnly) lines.push(`${k('read_only')} = true`);
+  if (document.getElementById('legacySheets').checked) {
+    lines.push(c('# Old .xls/.ods files: only for files you trust (a hostile one can crash the server)'));
+    lines.push(`${k('allow_legacy_spreadsheets')} = true`);
+  }
+  // File size limits (bytes). Empty special limits follow max_file_size.
+  const limErr = [];
+  const all = mbValue('limAll');
+  if (all !== null && !Number.isNaN(all) && all !== 5242880) lines.push(`${k('max_file_size')} = ${all}`);
+  if (Number.isNaN(all)) limErr.push('All files must be a positive number.');
+  [['limPdf', 'max_pdf_file_size', false], ['limImage', 'max_image_file_size', true], ['limPptx', 'max_pptx_file_size', true]].forEach(([id, key, bounded]) => {
+    const v = mbValue(id);
+    if (v === null) return;
+    if (Number.isNaN(v) || (bounded && (v < MIB || v > 1024 * MIB))) { limErr.push(`${key} must be 1-1024 MB.`); return; }
+    lines.push(`${k(key)} = ${v}`);
+  });
+  document.getElementById('limError').textContent = limErr.join(' ');
 
   // [search]
   const gitignore = document.getElementById('gitignore').checked;
@@ -677,6 +839,14 @@ function generateToml() {
     lines.push(`${k('enable')} = [${enabled.map(c => s(c)).join(', ')}]`);
   }
 
+  // [defaults] image size
+  const dim = parseInt(document.getElementById('imgDim').value);
+  if (dim && dim !== 1024) {
+    lines.push('');
+    lines.push(sec('[defaults]'));
+    lines.push(`${k('image_max_dimension')} = ${Math.min(4096, Math.max(64, dim))}`);
+  }
+
   // [response_budget]
   const maxLines = parseInt(document.getElementById('maxLines').value) || 200;
   const maxBytes = parseInt(document.getElementById('maxBytes').value) || 32768;
@@ -688,6 +858,64 @@ function generateToml() {
     if (maxLines !== 200) lines.push(`${k('max_response_lines')} = ${maxLines}`);
     if (maxBytes !== 32768) lines.push(`${k('max_response_bytes')} = ${maxBytes}`);
     if (truncMode !== 'smart') lines.push(`${k('truncation_mode')} = ${s(truncMode)}`);
+  }
+
+  // [server] + [oauth]
+  const http = document.getElementById('httpMode').checked;
+  document.getElementById('httpOptions').hidden = !http;
+  if (http) {
+    const bind = document.getElementById('bindAddr').value.trim() || '127.0.0.1:8787';
+    const mode = document.getElementById('signinMode').value;
+    const full = mode === 'full';
+    document.getElementById('fullOptions').hidden = !full;
+    document.getElementById('modeNote').textContent =
+      mode === 'auto_approve' ? 'Approves every request without a login. Only behind a firewall that already decides who can connect.'
+      : mode === 'off' ? 'Set an access token on the dashboard (Access tab) for apps that can send a header; without one, /mcp is open.'
+      : '';
+    lines.push('');
+    lines.push(sec('[server]'));
+    lines.push(`${k('transport')} = ${s('http')}`);
+    if (bind !== '127.0.0.1:8787') lines.push(`${k('bind')} = ${s(bind)}`);
+    if (mode !== 'off') lines.push(`${k('oauth_mode')} = ${s(mode)}`);
+    if (full) {
+      const issuer = document.getElementById('issuerInput').value.trim().replace(/\/+$/, '');
+      const issuerOk = issuerValid(issuer);
+      document.getElementById('issuerError').textContent =
+        issuer === '' ? 'Required: the https address your AI app uses, without /mcp.' : issuerOk ? '' : 'Use an https origin without a path, e.g. https://mcp.example.com';
+      const preset = document.getElementById('providerPreset').value;
+      document.getElementById('oidcOptions').hidden = preset !== 'oidc';
+      const p = currentProvider();
+      const idOk = /^[a-z0-9-]{1,32}$/.test(p.id);
+      const pIssuerOk = p.kind !== 'oidc' || /^https:\/\/[^\s?#]+$/.test(p.issuer);
+      document.getElementById('oidcError').textContent = preset !== 'oidc' ? ''
+        : !idOk ? 'Short name: 1-32 lowercase letters, digits or dashes.'
+        : !pIssuerOk ? 'Provider issuer: the https issuer URL from the provider\'s documentation.' : '';
+      const issuerOut = issuerOk ? issuer : 'https://mcp.example.com';
+      lines.push('');
+      lines.push(sec('[oauth]'));
+      lines.push(c('# This server\'s public address (no /mcp). Also editable on the dashboard.'));
+      lines.push(`${k('issuer')} = ${s(issuerOut)}`);
+      lines.push('');
+      lines.push(sec('[[oauth.providers]]'));
+      lines.push(`${k('id')} = ${s(idOk ? p.id : 'sso')}`);
+      lines.push(`${k('kind')} = ${s(p.kind)}`);
+      if (p.name) lines.push(`${k('name')} = ${s(p.name)}`);
+      if (p.kind === 'oidc') lines.push(`${k('issuer')} = ${s(pIssuerOk ? p.issuer : 'https://login.example.com')}`);
+      lines.push(c(`# Register ${issuerOut}/oauth/${idOk ? p.id : 'sso'}/callback at the provider,`));
+      lines.push(c('# then fill in the client ID. Prefer entering the secret on the dashboard.'));
+      lines.push(`${k('client_id')} = ${s('')}`);
+      lines.push(c('# client_secret = ""'));
+      const email = document.getElementById('personEmail').value.trim().toLowerCase();
+      document.getElementById('personNote').textContent = p.email
+        ? 'Or add people later with an invite link'
+        : 'Multi-tenant provider: add people with an invite link on the dashboard';
+      if (email && p.email && /^[\x21-\x7e]+@[\x21-\x7e]+$/.test(email)) {
+        lines.push('');
+        lines.push(sec('[[oauth.identities]]'));
+        lines.push(`${k('provider')} = ${s(idOk ? p.id : 'sso')}`);
+        lines.push(`${k('email')} = ${s(email)}`);
+      }
+    }
   }
 
   return lines.join('\n');
@@ -728,12 +956,10 @@ function generateClientConfig(client) {
     }, null, 2);
 
     case 'vscode': return JSON.stringify({
-      "mcp": {
-        "servers": {
-          "surgicalfs": {
-            "command": bin,
-            "args": ["--config", configPath]
-          }
+      "servers": {
+        "surgicalfs": {
+          "command": bin,
+          "args": ["--config", configPath]
         }
       }
     }, null, 2);
@@ -756,20 +982,23 @@ function generateClientConfig(client) {
     }, null, 2);
 
     case 'remote':
-      return `# Run SurgicalFS with its built-in HTTP transport (no bridge needed)
-${bin} --config ${configPath} --transport http --bind 127.0.0.1:8787
+      return `# 1. Run SurgicalFS as an HTTP server (turn on "Run as an HTTP server"
+#    above so the generated surgicalfs.toml contains [server] transport = "http"):
+${bin} --config ${configPath}
 
-# Expose it through a tunnel / reverse proxy, then connect your MCP client to:
-#   https://<your-public-host>/mcp
+# 2. Point a tunnel or reverse proxy at 127.0.0.1:8787. In your AI app, add
+#    a custom MCP connector (or server) with the URL:
+#      https://mcp.example.com/mcp
 #
-# Authenticate the endpoint before exposing it (add to surgicalfs.toml):
-#   [server]
-#   auth_token = "<token>"     # clients that can send an Authorization header
-#   oauth_mode = "full"        # claude.ai web connector: Google sign-in
-#   [oauth]                    # issuer, google_client_id, google_client_secret,
-#                              # allowed_emails -- see surgicalfs.toml.example
+# 3. Open the dashboard on this computer (never expose it): type or paste
+#      http://127.0.0.1:9787/dashboard
+#    into the address bar (links from other web pages are refused).
+#    Access tab: finish sign-in setup, then approve your app under Requests
+#    and add yourself with an invite link.
 #
-# Local dashboard (never expose): http://127.0.0.1:9787/dashboard`;
+# Apps that can send a header can use an access token instead
+# (Access tab -> "Access token for header-based apps"):
+#      Authorization: Bearer <token>`;
 
     default: return '';
   }

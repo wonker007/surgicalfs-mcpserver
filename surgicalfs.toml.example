@@ -1,303 +1,427 @@
 # ============================================================================
-# SurgicalFS MCP Server Configuration
+# SurgicalFS configuration (surgicalfs.toml) - version 0.7.0
 # ============================================================================
-# Place this file next to surgicalfs-mcp.exe, or at:
-#   %APPDATA%\surgicalfs-mcp\config.toml
+# Where the server looks for its configuration, in this order:
+#   1. the path given with --config, e.g.
+#        surgicalfs-mcp --config "C:\path\to\surgicalfs.toml"
+#   2. directories given on the command line (no file; built-in defaults), e.g.
+#        surgicalfs-mcp "C:\path\to\projects"
+#   3. surgicalfs.toml next to the executable
+#   4. your user configuration folder:
+#        Windows:  %APPDATA%\surgicalfs-mcp\config.toml
+#        macOS:    ~/Library/Application Support/surgicalfs-mcp/config.toml
+#        Linux:    ~/.config/surgicalfs-mcp/config.toml
 #
-# Or specify via CLI: surgicalfs-mcp.exe --config "C:\path\to\surgicalfs.toml"
+# Only [security] allowed_directories is required. Every other key has a
+# default; a commented-out line shows the default value.
+# Keys the server does not recognise are ignored without a warning, so check
+# the spelling if a setting seems to have no effect.
+#
+# In HTTP mode the dashboard can change some settings without editing this
+# file. It saves them in small "state files" next to this file, which take
+# precedence over the values here. Each section below says which ones.
 # ============================================================================
 
 [server]
 # ============================================================================
-# HTTP TRANSPORT & AUTHENTICATION
-# These settings apply only when running in HTTP mode (--transport http).
-# For local stdio clients (Claude Desktop, Cursor), this section is ignored.
+# REMOTE ACCESS
+# This section matters only when the server runs over HTTP (transport = "http").
+# Apps that start the server themselves (stdio) ignore it.
 # ============================================================================
 
-# Transport mode: "stdio" (default) or "http".
-# - stdio: standard input/output, used by Claude Desktop and IDE integrations.
-# - http: Streamable HTTP on the bind address below. Used for remote access
-#   via Cloudflare Tunnel (or any reverse proxy).
-# Can also be set via CLI: surgicalfs-mcp --transport http
+# How MCP apps talk to the server (default "stdio").
+#   "stdio" - the app starts the server and talks to it over standard
+#             input/output. This is what desktop apps and editors use.
+#   "http"  - the server runs on its own (for example as a service) and
+#             answers at http://<bind>/mcp.
+# The command-line flag --transport overrides this.
 # transport = "stdio"
 
-# HTTP bind address (default: 127.0.0.1:8787).
-# WARNING: Binding to 0.0.0.0 exposes the server on ALL network interfaces.
-# For remote access, keep this as 127.0.0.1 and route through a tunnel.
-# Can also be set via CLI: surgicalfs-mcp --bind 127.0.0.1:8787
+# Address and port of the MCP endpoint in HTTP mode (default 127.0.0.1:8787).
+# For remote access keep 127.0.0.1 and put a tunnel or reverse proxy in front.
+# 0.0.0.0 would expose the server on every network this computer is on.
+# The command-line flag --bind overrides this.
 # bind = "127.0.0.1:8787"
 
-# Control-plane bind address (default: 127.0.0.1:9787).
-# Serves the monitoring dashboard, metrics, and admin API.
-# MUST remain localhost-only — never expose to the public internet.
+# Address and port of the dashboard and its control API (default 127.0.0.1:9787).
+# It must stay on this computer: 127.x.x.x:<port>, [::1]:<port> or
+# localhost:<port>, with a port from 1 to 65535. Any other value stops the
+# server at startup with a message naming this key. Never route this port
+# through a tunnel or proxy.
+# The dashboard only answers requests addressed to 127.0.0.1, localhost, [::1]
+# or this address, on this port, so an SSH tunnel must forward the same port number
+# (ssh -L 9787:127.0.0.1:9787 ...).
 # control_bind = "127.0.0.1:9787"
 
-
-# Bearer token for the /mcp endpoint. When set, requests must include:
-#   Authorization: Bearer <your-token-here>
-# When empty (default), /mcp accepts unauthenticated requests.
-#
-# COMPATIBILITY NOTE: Claude.ai's web connector (custom integrations) does
-# NOT support custom Authorization headers — it only supports OAuth 2.1.
-# Setting auth_token will lock out the web connector with no way to send
-# the token. For Claude.ai web access, leave this empty and rely on
-# the Cloudflare WAF IP-allowlist (or Cloudflare Access) as the auth layer.
-#
-# auth_token IS effective for: Claude Desktop (JSON config `headers`),
-# Claude Code (MCP config), API consumers (`authorization_token` field),
-# and any client that supports custom HTTP headers.
-#
-# Generate a cryptographically strong token (256-bit / 32-byte CSPRNG):
+# A shared secret ("bearer token") for apps that can add an HTTP header.
+# When set, every request to /mcp must carry the header
+#   Authorization: Bearer <token>
+# Empty (the default) means no token is required - only safe on a private
+# network, or together with sign-in (oauth_mode = "full") below.
+# Many web-based AI apps cannot add headers and only support sign-in; use
+# oauth_mode = "full" for those. In "full" mode a non-empty token is accepted
+# alongside sign-in, and an empty one never opens /mcp.
+# The dashboard (Access tab, "Access token for header-based apps") can
+# generate, set or remove the token. It saves it in surgicalfs-auth.token next
+# to this file (readable only by the account the server runs as), which then
+# overrides this value. Changes apply after a restart.
+# To make a strong token yourself:
 #   PowerShell:  [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 #   Linux/macOS: openssl rand -base64 32
-#
 # auth_token = ""
 
-# OAuth 2.1 surface for the Claude.ai web connector (default: "off").
-# Claude.ai's custom-connector validator runs OAuth discovery + dynamic client
-# registration even against servers that need no auth, and fails with
-# "Couldn't register with <server>'s sign-in service" when none is offered.
-# - "off": no OAuth routes (discovery probes return 404).
-# - "auto_approve": serves /.well-known/oauth-protected-resource[/mcp],
-#   /.well-known/oauth-authorization-server, /register, /authorize, /token.
-#   Every authorization is granted WITHOUT a login, and /mcp does not check
-#   the issued tokens — this is NOT authentication. Keep your edge protection
-#   (e.g. a Cloudflare WAF IP allowlist for Anthropic's outbound ranges). Note
-#   /authorize is opened in the user's BROWSER, so an IP-allowlist rule must
-#   exempt exactly that path, e.g.:
-#     (not ip.src in {<anthropic ranges>}) and (http.request.uri.path ne "/authorize")
-#   Redirect URIs are restricted to Claude's callbacks and loopback addresses.
-#   Leave auth_token empty with auto_approve (OAuth clients can't send it).
-# - "full": REAL authentication. /authorize sends the user to Google sign-in and
-#   only the accounts in [oauth] allowed_emails get a token; /mcp rejects any
-#   request without a valid token (401 + WWW-Authenticate). Configure [oauth]
-#   below. Both browser-facing paths must be exempted from an IP allowlist:
-#     (not ip.src in {<anthropic ranges>}) and not (http.request.uri.path in {"/authorize" "/oauth/google/callback"})
-#   A non-empty auth_token is still accepted on /mcp alongside OAuth tokens.
-# The dashboard's "Claude.ai OAuth" panel can switch modes and edit [oauth]
-# (saved to surgicalfs-oauth.json, which overrides this file; restart to apply).
+# Sign-in for remote apps (OAuth). Default "off".
+#   "off"          - no sign-in pages. Apps use auth_token above, or connect
+#                    freely when it is empty.
+#   "auto_approve" - "open, no sign-in". The server offers the sign-in
+#                    endpoints that some apps insist on, but approves every
+#                    request without asking anyone and does not check the
+#                    tokens it hands out. This is NOT protection: use it only
+#                    when a firewall already decides who can reach the server.
+#                    Do not combine it with auth_token (the tokens it hands
+#                    out do not pass the auth_token check).
+#   "full"         - "sign-in required". People sign in with a provider you
+#                    set up in [oauth] below, and only the apps and people you
+#                    allow get in. /mcp refuses every request without a valid
+#                    token.
+# In "auto_approve" and "full" an app can only finish connecting when its
+# redirect address (where the sign-in result is sent) is allowed: apps on this
+# computer (loopback addresses) are allowed by default; others must be listed
+# in [oauth] allowed_redirect_uris or approved in the dashboard (Access tab,
+# Requests).
+# The dashboard's Access tab saves everything it changes in surgicalfs-oauth.json
+# next to this file. That file replaces oauth_mode AND the whole [oauth] section
+# at startup. Mode, public address and provider changes apply after a restart;
+# apps and people apply immediately.
 # oauth_mode = "off"
 
-# Per-request timeout in seconds (default: 120).
-# Aborts hung tool calls with a JSON-RPC error instead of blocking forever.
-# request_timeout_secs = 120
-
-# Maximum concurrent in-flight requests (default: 10).
-# Requests beyond this cap receive HTTP 503 with Retry-After.
+# How many tool calls may run at the same time (default 10). A call beyond
+# this limit gets an immediate "server at capacity" error instead of waiting.
+# 0 refuses every tool call.
 # max_concurrent_requests = 10
 
-[security]
-# REQUIRED: At least one directory must be allowlisted.
-# The server will ONLY access files within these directories.
-# Use double backslashes for Windows paths.
-allowed_directories = [
-    "C:\\Users\\James\\Projects",
-    "C:\\Users\\James\\Documents\\Notes",
-]
+# Reserved for a future per-request time limit. Read, but not used yet.
+# request_timeout_secs = 120
 
-# Whether to follow symbolic links (default: false)
-# Setting this to false blocks symlink-based directory traversal attacks.
+[security]
+# ============================================================================
+# WHAT THE SERVER MAY TOUCH
+# ============================================================================
+
+# REQUIRED: the folders the server may read and write. Every path a tool is
+# given is checked against this list first; nothing outside it is ever opened.
+# On Windows, write each backslash twice.
+allowed_directories = [
+    "C:\\path\\to\\projects",
+    "C:\\path\\to\\notes",
+]
+# On Linux or macOS, for example: allowed_directories = ["/home/you/projects"]
+
+# Follow symbolic links (default false). Links that lead outside the allowed
+# folders are refused either way.
 follow_symlinks = false
 
-# Maximum file size in bytes for read operations (default: 5MB)
-# Files exceeding this will return an error with a suggestion to use
-# partial-read tools like file_read_lines or json_query.
-max_file_size = 5_242_880
-
-# Maximum file size in bytes for the PDF tools (pdf_info, pdf_extract).
-# PDFs are often larger than text files; when unset, max_file_size applies.
-# max_pdf_file_size = 41_943_040
-
-# In HTTP mode both limits can also be changed live from the dashboard's
-# "File Size Limits" panel (no restart). Those changes are saved to a
-# surgicalfs-limits.json sidecar next to this file, which overrides these values
-# at boot; "Reset to Config" deletes it.
-
-# Read-only mode: disable all write/mutation tools (default: false)
-# Can also be set via CLI: surgicalfs-mcp --read-only
+# Switch off every tool that changes files (default false). The command-line
+# flag --read-only does the same; nothing can switch the tools back on.
 # read_only = false
 
+# --- File size limits ---------------------------------------------------------
+# The largest file a tool will open, in bytes. Each kind of file can have its own
+# limit; a special limit that is left out follows max_file_size.
+# In HTTP mode the dashboard (Settings tab, "File size limits") can change all
+# four while the server runs. It saves them in surgicalfs-limits.json next to
+# this file, which then takes precedence; "Reset to config file" deletes it.
+
+# Every tool without its own limit: text, JSON, CSV, Word, spreadsheets, ...
+# (default 5 MiB). A file over the limit gets an error that suggests a
+# partial-read tool such as file_read_lines or json_query.
+max_file_size = 5_242_880
+
+# pdf_info and pdf_extract. PDFs are often larger than text files. PDFs are
+# read by a helper process with its own memory budget, so a PDF larger than
+# 64 MiB is refused whatever this value says.
+# max_pdf_file_size = 41_943_040
+
+# read_media_file, and each picture pptx_image reads from a slide deck.
+# Must be 1 MiB - 1 GiB (1_048_576 - 1_073_741_824); any other value stops
+# the server at startup with a message naming this key.
+# max_image_file_size = 20_971_520
+
+# pptx_info, pptx_extract and pptx_image (the deck file). Same range rule.
+# max_pptx_file_size = 52_428_800
+
+# --- Old spreadsheet formats ------------------------------------------------
+# Let the spreadsheet tools open old Excel files (.xls, and any file in the old
+# Office container - this includes password-protected workbooks) and
+# OpenDocument (.ods) files. Default false: they are refused with the error
+# FORMAT_DISABLED. These formats are read whole, with no time or memory limit,
+# so a damaged or hostile file can crash the server - turn this on only for
+# files you trust. Modern .xlsx, .xlsm, .xlam and .xlsb always work.
+# allow_legacy_spreadsheets = false
+
 [search]
-# Path to ripgrep (rg) binary.
-# "auto" = check PATH, then check next to this exe, then fall back to
-#           PowerShell Select-String
-# Or specify an absolute path: "C:\\tools\\rg.exe"
+# Where to find ripgrep (rg), the fast search program.
+#   "auto" = look on PATH, then next to this server's executable, and fall back
+#            to the slower built-in search if neither has it.
+# Or give a full path, e.g. "C:\\tools\\rg.exe" or "/usr/local/bin/rg".
 ripgrep_path = "auto"
 
-# Maximum search results returned per file_search call
+# Default number of matches a search returns (a call can ask for more or fewer).
 max_results = 100
 
-# Lines of context shown around each search match
+# Lines of context shown around each match by file_search.
 default_context_lines = 2
 
-# Respect .gitignore files during search and directory listing (default: true)
-# When true, search results and directory listings skip gitignored paths.
-# Individual tool calls can override this with show_ignored=true.
+# Skip files that .gitignore excludes (node_modules, build output, ...) in
+# search results and directory listings (default true).
+# directory_list and directory_tree can override this per call (show_ignored).
 respect_gitignore = true
 
 [defaults]
-# Default line count for file_head operations
+# Lines returned by file_head / file_tail when the call does not say.
 head_lines = 50
-
-# Default line count for file_tail operations
 tail_lines = 50
 
-# Maximum lines allowed in a single file_read_lines call
-# Prevents accidentally loading huge ranges into context
+# The largest range one file_read_lines call may return.
 max_read_lines = 500
 
-# Text encoding: "utf-8", "utf-8-bom", "latin-1", or "auto"
-# "auto" = try UTF-8, detect BOM, fall back to Windows-1252
+# How text files are decoded:
+#   "auto"       - UTF-8 (with or without a byte-order mark), falling back to
+#                  Windows-1252 for files that are not valid UTF-8 (default)
+#   "utf-8"      - UTF-8 only
+#   "utf-8-bom"  - UTF-8, removing a byte-order mark
+#   "latin-1" or "windows-1252" - Windows-1252
 encoding = "auto"
+
+# Images (read_media_file, pptx_image). An AI model is charged for an image by
+# its pixel area, so the server shrinks pictures before sending them.
+# Longest side, in pixels, a picture is shrunk to (default 1024; allowed
+# 64-4096). A tool call can ask for a different size with max_dimension.
+# Start small, then use crop_* to look at a region in full detail.
+# image_max_dimension = 1024
+
+# The most bytes one returned picture may take, before base64 encoding adds a
+# third (default 600000; allowed 16 KiB - 16 MiB). Several MCP apps reject tool
+# results over about 1 MB, so keep it well below that.
+# image_max_output_bytes = 600000
 
 [response_budget]
 # ============================================================================
-# CONTEXT WINDOW PROTECTION
-# These settings cap the size of ANY tool response before it enters
-# Claude Desktop's context window. This is a hard server-side limit.
+# HOW MUCH TEXT A TOOL MAY RETURN
+# A hard limit on every text reply before it reaches the AI model, so one
+# careless call cannot flood the conversation. Pictures are limited separately
+# (image_max_output_bytes above). Paged tools (pptx_extract, pptx_info) stop at
+# this limit and tell the model where to continue.
 # ============================================================================
 
-# Maximum lines in any single tool response (0 = unlimited)
+# Most lines in one reply (0 = no limit).
 max_response_lines = 200
 
-# Maximum bytes in any single tool response (0 = unlimited)
+# Most bytes in one reply (0 = no limit). 32 KB is roughly 8,000 tokens.
 max_response_bytes = 32_768
 
-# How to truncate when over budget:
-#   "smart" = cut at the nearest line break before the limit (clean output)
-#   "hard"  = cut at exact byte offset (may split mid-line)
+# How a reply that is too long is cut:
+#   "smart" - at the last line break before the limit (cleaner output)
+#   "hard"  - at the exact byte limit (never splits a character)
 truncation_mode = "smart"
 
 [tools]
 # ============================================================================
-# TOOL CATEGORY SELECTION
-# Control which tool categories are registered. Reducing tool count lowers
-# context window overhead from tool definitions (~250-500 tokens per tool).
-# Default: all categories enabled (47 tools, ~14K tokens).
+# WHICH TOOLS THE SERVER OFFERS
+# Every tool's description is sent to the AI model in every conversation, so
+# fewer tools means a smaller fixed cost. Default: all 11 categories
+# (50 tools, roughly 15,000 tokens of descriptions - an estimate).
+# In HTTP mode the dashboard's Tools tab can switch single tools on and off
+# while the server runs; it saves the result in surgicalfs-state.json next to
+# this file, which then takes precedence (delete it to return to this list).
 # ============================================================================
 #
-# Available categories:
-#   inspect      - file_info, file_head, file_tail, file_read_lines (4 tools)
-#   search       - file_search, file_grep, file_search_replace_preview (3 tools)
-#   mutate       - file_replace, file_insert, file_append, file_patch_lines, file_batch_edit (5 tools)
-#   json         - json_query, json_mutate (2 tools)
-#   csv          - csv_info, csv_read, csv_query, csv_write (4 tools)
-#   document     - pdf_info, pdf_extract, docx_extract (3 tools)
-#   spreadsheet  - xlsx_info, xlsx_read, xlsx_query (3 tools)
-#   manage       - file_write, file_write_chunked, file_write_stream, file_copy, file_delete, file_move (6 tools)
-#   directory    - directory_list, directory_tree (2 tools)
-#   utility      - file_checksum (1 tool)
-#   compat       - 14 drop-in replacements for the default MCP filesystem server
+# Categories:
+#   inspect      file_info, file_head, file_tail, file_read_lines (4)
+#   search       file_search, file_grep, file_search_replace_preview (3)
+#   mutate       file_replace, file_insert, file_append, file_patch_lines,
+#                file_batch_edit (5)
+#   json         json_query, json_mutate (2)
+#   csv          csv_info, csv_read, csv_query, csv_write (4)
+#   document     pdf_info, pdf_extract, docx_extract,
+#                pptx_info, pptx_extract, pptx_image (6)
+#   spreadsheet  xlsx_info, xlsx_read, xlsx_query (3)
+#   manage       file_write, file_write_chunked, file_write_stream, file_copy,
+#                file_delete, file_move (6)
+#   directory    directory_list, directory_tree (2)
+#   utility      file_checksum (1)
+#   compat       14 tools with the same names as the reference MCP filesystem
+#                server, including read_media_file (the image viewer)
 #
 # Examples:
-#   All tools (default):
-#     # enable = [...]   (omit the field entirely)
+#   All tools (default): leave "enable" out.
 #
-#   Core only (~17 tools, ~5K tokens, fits Cursor's 40-tool limit):
+#   Core (21 tools) - read, search, edit and manage files:
 #     enable = ["inspect", "search", "mutate", "manage", "directory", "utility"]
 #
-#   Core + structured formats (~29 tools, ~9K tokens):
+#   Core + formats (36 tools) - adds JSON, CSV, PDF, Word, PowerPoint, Excel:
 #     enable = ["inspect", "search", "mutate", "json", "csv", "document", "spreadsheet", "manage", "directory", "utility"]
 #
+# An empty list is an error (it would switch every tool off).
 # enable = ["inspect", "search", "mutate", "manage", "directory", "utility"]
 
 [runtime]
 # ============================================================================
-# PROCESS LIFECYCLE
+# PROCESS LIFETIME (stdio only)
 # ============================================================================
-# Seconds of no tool activity after which the server self-exits (0 = never).
+# Exit after this many seconds without a tool call (default 0 = never).
 #
-# Leave 0 for local stdio clients (Claude Desktop, Cursor, VS Code, etc.): the
-# client closes stdin when it shuts down — that is the real exit signal — and an
-# idle pause mid-session is normal, so a timer would kill a live server.
+# Leave 0 for apps that start the server themselves: they close its input when
+# they shut down, which is the real exit signal, and a quiet pause in a
+# conversation is normal.
 #
-# Set a non-zero value ONLY for remote deployments behind `supergateway`, whose
-# stateless streamableHttp mode spawns a fresh child per request and cannot
-# reliably reap it on Windows. Without a self-imposed idle exit those children
-# accumulate as orphans until the gateway exhausts its handles. See src/lifecycle.rs.
-#   - Stateless supergateway (one child per request): 30 is plenty — each child
-#     is single-shot, so it self-reaps ~30s after its one request.
-#   - Stateful supergateway (one child per session): use a value LARGER than the
-#     longest expected mid-conversation pause (e.g. 600), or a session's child
-#     will be killed during think-time and the session will break.
-#
-# Can also be set via CLI (overrides this value): surgicalfs-mcp --idle-timeout-secs 30
+# A non-zero value is only for old setups that bridge stdio through a gateway
+# which starts one server process per request and never stops it; each process
+# then exits on its own once idle. HTTP mode ignores this setting.
+# The command-line flag --idle-timeout-secs overrides it.
 # idle_timeout_secs = 0
 
 [logging]
 # ============================================================================
-# STRUCTURED FILE LOGGING (HTTP mode)
-# Rolling daily JSON log files. Independent of the analytics JSONL below.
-# Can also be toggled from the dashboard, which writes a surgicalfs-logging.json
-# override sidecar next to the config (delete it to revert to this TOML).
+# LOG FILES (HTTP mode)
+# Logs always go to the console (standard error). Set log_dir to also write a
+# daily JSON log file (surgicalfs.log.YYYY-MM-DD).
+# The dashboard's Logs tab can switch file logging on or off: it saves the
+# choice in surgicalfs-logging.json next to this file, which then overrides
+# this section AND [analytics] log_dir. Applies after a restart.
 # ============================================================================
 
-# Directory for daily log files (surgicalfs.log.YYYY-MM-DD). Empty (default) =
-# stderr only — backward compatible with every prior release.
-# log_dir = "C:\\Users\\James\\AppData\\Local\\Claude\\mcp\\logs"
+# Folder for the daily log files. Empty (default) = console only.
+# log_dir = "C:\\path\\to\\surgicalfs\\logs"
 
-# Days to retain log files (default: 0 = keep forever). Older files are deleted
-# on startup and every 5 minutes. ACTIVE since v0.6.0 (was a placeholder before).
+# Delete log files older than this many days (default 0 = keep forever).
+# Old files are removed at startup and every 5 minutes.
 # retention_days = 30
 
 [analytics]
 # ============================================================================
-# ANALYTICS (HTTP mode — operator-only)
-# Tracks response bytes / estimated tokens per tool and per repo, with an
-# append-only daily JSONL audit log and time-bucketed rollups surfaced on the
-# control plane's /analytics endpoint and the dashboard's Analytics section.
+# USAGE HISTORY (HTTP mode, shown on the dashboard's Usage tab)
+# Counts the bytes (and estimated tokens) each tool returns, per tool and per
+# folder. Counts for the current run are always kept in memory; set log_dir to
+# also keep a daily history file (surgicalfs-analytics-YYYY-MM-DD.jsonl) for
+# the today / 7-day / 30-day views and downloads.
 #
-# SECURITY: the JSONL log and /analytics contain FULL file paths (for repo
-# aggregation). Both are operator-only — the JSONL file is a local artifact and
-# /analytics is on the localhost-only, token-authenticated control plane. The
-# redacted /events SSE stream is unaffected.
+# These files contain FULL file paths. They stay on this computer and are only
+# shown on the dashboard; the dashboard's live activity feed shows file names
+# only.
 # ============================================================================
 
-# Directory for daily JSONL analytics files. Empty (default) = analytics
-# logging DISABLED — only in-memory session counters run, no files are written
-# and the dashboard's day/week/month cards show "N/A". When set, daily files
-# are written as surgicalfs-analytics-YYYY-MM-DD.jsonl.
-# log_dir = "C:\\Users\\James\\AppData\\Local\\Claude\\mcp\\analytics"
+# Folder for the daily history files. Empty (default) = no history files.
+# log_dir = "C:\\path\\to\\surgicalfs\\analytics"
 
-# Days to retain analytics files (default: 90). 0 = keep forever. Older files
-# are deleted on startup and every 5 minutes by the maintenance timer.
+# Delete history files older than this many days (default 90; 0 = keep forever).
 # retention_days = 90
 
-# Characters-per-token estimate for the token display (default: 4.0).
+# Characters per token, used to turn bytes into an estimated token count
+# (default 4.0).
 # chars_per_token = 4.0
 
 [dashboard]
 # ============================================================================
-# DASHBOARD DISPLAY (HTTP mode — informational only)
-# Settings that affect what the control-plane dashboard shows. They do NOT
-# change routing, auth, or any data-plane behavior.
+# DASHBOARD DISPLAY (HTTP mode, information only)
 # ============================================================================
 
-# Public tunnel URL, shown in the dashboard's connection trace so an operator can
-# see the end-to-end path (Claude.ai -> CF edge -> cloudflared -> local binds).
-# Empty (default) = the trace shows only the local bind addresses.
-# tunnel_url = "https://your-tunnel-host.example.com/mcp"
+# The public address of your tunnel or proxy, shown on the Overview tab as the
+# connection path ("AI app -> <tunnel_url> -> tunnel -> <bind>").
+# Empty (default) = not shown. It changes nothing about routing or sign-in.
+# tunnel_url = "https://mcp.example.com/mcp"
 
 [oauth]
 # ============================================================================
-# FULL OAUTH — GOOGLE SIGN-IN (only used when [server] oauth_mode = "full")
+# SIGN-IN SETTINGS (used when [server] oauth_mode is "auto_approve" or "full")
+# Most people set this up in the dashboard (Access tab) instead; the dashboard
+# saves its own copy in surgicalfs-oauth.json, which replaces this whole
+# section at startup. Use "Reset" on the Access tab to go back to this file.
 # ============================================================================
-# One-time Google setup (console.cloud.google.com):
-#   1. APIs & Services -> OAuth consent screen: External; add your account as a
-#      test user (or publish the app). Scopes: openid, email.
-#   2. Credentials -> Create credentials -> OAuth client ID -> Web application.
-#      Authorized redirect URI: <issuer>/oauth/google/callback
-#   3. Copy the client ID and secret here (or into the dashboard OAuth panel).
+
+# This server's public address: the https origin AI apps reach it at, without
+# a path and without a trailing slash. Required for "full".
+# Sign-in pages, invite links and each provider's callback address are built
+# from it: <issuer>/oauth/<provider id>/callback.
+# Plain http is accepted only for a loopback address (for local testing).
+# issuer = "https://mcp.example.com"
+
+# Allow apps that finish sign-in on this computer (redirect addresses such as
+# http://127.0.0.1:<port>/...; desktop and command-line apps use these).
+# Default true.
+# allow_loopback_redirects = true
+
+# Redirect addresses of other apps you allow, matched exactly (no wildcards).
+# Each must be https://... or an app scheme such as com.example.app:/callback.
+# Usually you do not type these: connect from the app, then approve its request
+# in the dashboard (Access tab, Requests).
+# allowed_redirect_uris = ["https://app.example.com/oauth/callback"]
+
+# --- Sign-in providers --------------------------------------------------------
+# The services people sign in with. Add one [[oauth.providers]] block each.
+#   id            short name: lowercase letters, digits and dashes, up to 32.
+#                 It is part of the callback address, so do not change it later.
+#   kind          "oidc" (any OpenID Connect provider) or "github"
+#   name          label on the sign-in page (default: the id)
+#   issuer        oidc only: the provider's issuer URL
+#   base_url      github only: default "https://github.com"
+#   api_url       github only: default "https://api.github.com"
+#                 (change both only for a self-hosted GitHub Enterprise Server)
+#   client_id     from the app registration you create at the provider
+#   client_secret SECRET. Prefer setting it in the dashboard (it is stored in
+#                 surgicalfs-oauth.json, readable only by you). If you put it
+#                 here, make sure only you can read this file.
+#   enabled       default true
+# At the provider, register <issuer>/oauth/<id>/callback as the redirect or
+# callback URL. Provider changes apply after a restart.
 #
-# Public origin the server is reached at (no path, no trailing slash). Used as
-# the OAuth issuer; the resource is <issuer>/mcp.
-# issuer = "https://your-public-host.example.com"
+# [[oauth.providers]]
+# id = "google"
+# kind = "oidc"
+# name = "Google"
+# issuer = "https://accounts.google.com"
+# client_id = "<client id from the provider>"
+# client_secret = "<client secret>"
 #
-# google_client_id = "1234567890-abc.apps.googleusercontent.com"
+# [[oauth.providers]]
+# id = "microsoft"
+# kind = "oidc"
+# name = "Microsoft"
+# issuer = "https://login.microsoftonline.com/common/v2.0"
+# client_id = "<client id>"
+# client_secret = "<client secret>"
 #
-# SECRET: keep this file ACL-restricted, or set it from the dashboard instead
-# (stored in surgicalfs-oauth.json with an owner-only ACL).
+# [[oauth.providers]]
+# id = "github"
+# kind = "github"
+# name = "GitHub"
+# client_id = "<client id>"
+# client_secret = "<client secret>"
+
+# --- People who may sign in ---------------------------------------------------
+# Usually you add people from the dashboard: "Invite" creates a one-time link
+# (valid 10 minutes) that adds the account which signs in with it. Here you can
+# list people by email instead:
+#   provider  the id of a provider above
+#   email     matches only when the provider confirms the address as verified
+#             AND has one fixed sign-in address (not multi-tenant ones such as
+#             the Microsoft "common" issuer - use an invite for those)
+#   label     optional name shown in the dashboard
+#
+# [[oauth.identities]]
+# provider = "google"
+# email = "you@example.com"
+# label = "Me"
+#
+# An entry can instead name one exact account (what invites create):
+#   provider, issuer (the provider's issuer for that account) and subject (the
+#   account's permanent id at that provider).
+
+# --- Settings from version 0.6 -------------------------------------------------
+# These older keys still work. At startup they become one provider "google"
+# plus one email entry per address, so the callback address stays
+# <issuer>/oauth/google/callback. They are ignored (with a warning) when
+# [[oauth.providers]] or [[oauth.identities]] are present.
+# google_client_id = ""
 # google_client_secret = ""
-#
-# Google accounts allowed to sign in (verified email, case-insensitive).
-# allowed_emails = ["you@gmail.com"]
+# allowed_emails = []

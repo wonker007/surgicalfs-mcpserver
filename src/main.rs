@@ -65,12 +65,36 @@ struct Cli {
     /// Allowed directories (fallback if no config file)
     #[arg(trailing_var_arg = true)]
     directories: Vec<String>,
+
+    /// Internal: run as the contained PDF helper (one request on stdin, one
+    /// reply on stdout). Started by the server itself; see `tools::pdfworker`.
+    #[arg(long, hide = true)]
+    pdf_worker: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// The allocator: the system's, except that in PDF-helper mode a refused
+/// allocation (the helper's memory limit) ends the helper with a distinct exit
+/// code (see `tools::pdfworker::WorkerAlloc`).
+#[global_allocator]
+static ALLOCATOR: tools::pdfworker::WorkerAlloc = tools::pdfworker::WorkerAlloc;
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.pdf_worker {
+        // Helper mode does nothing else: no config, logging, runtime or server.
+        std::process::exit(tools::pdfworker::worker_main());
+    }
+    // The PDF helper is this same executable, captured once at start.
+    tools::pdfworker::set_worker_exe(std::env::current_exe().ok());
+    // Helpers inherit only the pipes they are given (see `seal_std_handles`).
+    tools::pdfworker::seal_std_handles();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_server(cli))
+}
+
+async fn run_server(cli: Cli) -> Result<()> {
     // Load config BEFORE initializing logging: structured file logging needs
     // `cfg.logging.log_dir`. The config source is captured here and logged once
     // below, after the subscriber is up, so the breadcrumb isn't lost.
@@ -180,7 +204,10 @@ async fn main() -> Result<()> {
         cfg.security.max_file_size,
     )
     .map_err(|e| anyhow::anyhow!("{}", e.0.message))?
-    .with_max_pdf_file_size(cfg.security.max_pdf_file_size);
+    .with_max_pdf_file_size(cfg.security.max_pdf_file_size)
+    .with_max_image_file_size(cfg.security.max_image_file_size)
+    .with_max_pptx_file_size(cfg.security.max_pptx_file_size)
+    .with_allow_legacy_spreadsheets(cfg.security.allow_legacy_spreadsheets);
 
     match transport.as_str() {
         // stdio path is UNCHANGED: it returns `Result<()>` and `main` exits
@@ -326,21 +353,14 @@ async fn run_http(
 
     // Capture the control-plane bind before `cfg` is consumed below.
     let control_bind = cfg.server.control_bind.clone();
+    // F4: the control plane only ever listens on this computer.
+    config::validate_control_bind(&control_bind).map_err(|e| anyhow::anyhow!(e))?;
 
     // Control-plane token (DEC-DRAFT-M): minted per boot, written to disk with a
     // restricted ACL on Windows, injected into `/dashboard`, and NEVER logged.
     let ctl_token_path = state::ctl_token_path(config_path.as_deref());
     let ctl_token = state::generate_ctl_token();
-    state::write_ctl_token(&ctl_token_path, &ctl_token).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to write control token to {}: {e}",
-            ctl_token_path.display()
-        )
-    })?;
-    tracing::info!(
-        "Control-plane token written to {} (value not logged)",
-        ctl_token_path.display()
-    );
+    write_ctl_token_nonfatal(&ctl_token_path, &ctl_token);
 
     // Dual-shutdown watch channel, created up-front (before `SharedState`) so the
     // Sender can be handed to `SharedState`: the control plane's `POST /admin/server`
@@ -426,20 +446,19 @@ async fn run_http(
         Some(t) => (t, "sidecar"),
         None => (cfg.server.auth_token.clone(), "config"),
     };
-    if auth_token.is_empty() {
-        tracing::warn!(
-            "MCP auth: DISABLED (from {auth_src}); /mcp is UNAUTHENTICATED. Set a bearer token \
-             before any non-loopback exposure."
-        );
-    } else {
-        tracing::info!("MCP auth: bearer (from {auth_src})");
-    }
+    // What /mcp runs with, so /admin/auth can report a staged change
+    // (restart_required) without ever returning either value.
+    let mcp_auth = control::McpAuth {
+        running: auth_token.clone(),
+        config_default: cfg.server.auth_token.clone(),
+    };
     // OAuth mode: the `surgicalfs-oauth.json` sidecar (dashboard) overrides
     // `[server] oauth_mode` + `[oauth]`. A sidecar that EXISTS but can't be read
     // or parsed FAILS CLOSED (full mode, misconfigured: no sign-ins, /mcp
     // rejects OAuth tokens) — never a silent downgrade to the TOML mode, which
     // could leave /mcp open when the operator believes full OAuth is on.
     let config_source = shared.config_snapshot.config_source.clone();
+    let oauth_toml_settings = oauth::settings_from_toml(&cfg.server.oauth_mode, &cfg.oauth);
     let (oauth_settings, oauth_src, oauth_sidecar_error) =
         match state::read_oauth_sidecar(&state::oauth_sidecar_path(config_source.as_deref())) {
             Ok(sc) => {
@@ -456,6 +475,18 @@ async fn run_http(
             ),
         };
     let oauth_mode = oauth_settings.mode.clone();
+    // The LIVE access lists (apps + people), shared by the OAuth routers and the
+    // control plane. Invalid entries are dropped (logged) — they never grant.
+    let oauth_policy = std::sync::Arc::new(oauth::policy::Policy::from_settings(&oauth_settings));
+    // The ONE persist-then-apply path for OAuth settings writes (dashboard AND
+    // invite enrolment on the data plane); it also derives the live set of
+    // blocked providers.
+    let oauth_writer = std::sync::Arc::new(oauth::writer::SettingsWriter::new(
+        state::oauth_sidecar_path(config_source.as_deref()),
+        oauth_settings.clone(),
+        oauth_toml_settings,
+        oauth_policy.clone(),
+    ));
     let oauth_full: Option<std::sync::Arc<oauth::full::FullState>> = match oauth_mode.as_str() {
         "auto_approve" => {
             tracing::warn!(
@@ -465,16 +496,19 @@ async fn run_http(
             if !auth_token.is_empty() {
                 tracing::warn!(
                     "OAuth auto-approve + static bearer token: OAuth-issued tokens will NOT pass \
-                     the static /mcp bearer check, so OAuth clients (Claude.ai) will be rejected."
+                     the static /mcp bearer check, so OAuth-only clients will be rejected."
                 );
             }
             None
         }
         "full" => {
             let fs = std::sync::Arc::new(match &oauth_sidecar_error {
-                Some(e) => oauth::full::FullState::failed(format!(
-                    "OAuth settings file is unreadable ({e}) - fix or re-save it in the dashboard"
-                )),
+                Some(e) => oauth::full::FullState::failed(
+                    format!(
+                        "OAuth settings file is unreadable ({e}) - fix it, or reset it in the dashboard"
+                    ),
+                    oauth_policy.clone(),
+                ),
                 None => {
                     // No config path → keep tokens in memory rather than in a
                     // shared temp dir (a restart then signs clients out).
@@ -482,29 +516,54 @@ async fn run_http(
                         Some(p) => oauth::store::Store::load(state::oauth_store_path(Some(p))),
                         None => oauth::store::Store::in_memory(),
                     };
-                    oauth::full::FullState::new(&oauth_settings, store)
+                    oauth::full::FullState::new(&oauth_settings, store, oauth_policy.clone())
+                        .with_writer(oauth_writer.clone())
                 }
             });
             match fs.misconfigured() {
                 None => tracing::info!(
-                    "OAuth: FULL (from {oauth_src}) - Google sign-in, issuer {}; /mcp requires a \
-                     valid access token{}",
+                    "OAuth: FULL (from {oauth_src}) - sign-in providers [{}], issuer {}; /mcp \
+                     requires a valid access token{}",
+                    oauth_settings
+                        .providers
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .map(|p| p.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     fs.issuer(),
                     if auth_token.is_empty() { "" } else { " (or the static bearer token)" }
                 ),
                 Some(why) => tracing::error!(
                     "OAuth: FULL mode is MISCONFIGURED ({why}) - every authorization is refused and \
-                     /mcp accepts no OAuth token until fixed (dashboard OAuth panel)"
+                     /mcp accepts no OAuth token until fixed - fix it on the dashboard's Access tab"
                 ),
             }
             Some(fs)
         }
         _ => None,
     };
+    // The access-token line is decided only now, once the sign-in mode is
+    // known (full mode protects /mcp even with no token — misconfigured full
+    // mode fails closed). The token itself is never logged.
+    match (auth_token.is_empty(), oauth_mode == "full") {
+        (true, true) => tracing::info!("Access token: none - /mcp requires sign-in"),
+        (true, false) => tracing::warn!(
+            "/mcp is open to anyone who can reach it (no access token, no sign-in required). \
+             Do not expose it beyond this computer without a firewall in front."
+        ),
+        (false, true) => tracing::info!(
+            "Access token: set (from {auth_src}); accepted on /mcp alongside sign-in"
+        ),
+        (false, false) => tracing::info!("Access token: required (from {auth_src})"),
+    }
+    let oauth_issuer = oauth_settings.issuer.clone();
     let _ = shared.oauth.set(oauth::Runtime {
         settings: oauth_settings,
         source: oauth_src,
         full: oauth_full.clone(),
+        policy: oauth_policy.clone(),
+        writer: oauth_writer,
     });
 
     // Mint an inert `Peer<RoleServer>` once. No tool method reads it, but rmcp's
@@ -553,10 +612,10 @@ async fn run_http(
         .route("/health", get(health_handler))
         .with_state(app_state);
     // OAuth surface (opt-in, `[server] oauth_mode`): discovery + DCR + authorize
-    // + token for the Claude.ai connector validator. Off → those paths 404.
+    // + token. Off → those paths 404.
     let mcp_app = match (&oauth_full, oauth_mode.as_str()) {
         (Some(fs), _) => mcp_app.merge(oauth::full::router(fs.clone())),
-        (None, "auto_approve") => mcp_app.merge(oauth::router()),
+        (None, "auto_approve") => mcp_app.merge(oauth::router(oauth_policy, &oauth_issuer)),
         _ => mcp_app,
     };
     // Access log wraps everything incl. unmatched paths (404s such as OAuth
@@ -565,7 +624,7 @@ async fn run_http(
 
     // Control-plane router (Stage 3): localhost-only operator surface on a
     // separate listener (DEC-DRAFT-A). Never routed through the Cloudflare Tunnel.
-    let ctl_app = control::control_router(shared, ctl_token, &control_bind);
+    let ctl_app = control::control_router(shared, ctl_token, &control_bind, mcp_auth);
 
     // Bind both listeners up front so a bind failure aborts startup cleanly.
     let mcp_listener = tokio::net::TcpListener::bind(&bind)
@@ -575,13 +634,20 @@ async fn run_http(
         "MCP data plane ready (stateless JSON-RPC) on http://{bind} (routes: /mcp, /health{})",
         match oauth_mode.as_str() {
             "auto_approve" => ", OAuth auto-approve",
-            "full" => ", OAuth full (Google)",
+            "full" => ", OAuth full",
             _ => "",
         }
     );
     let ctl_listener = tokio::net::TcpListener::bind(&control_bind)
         .await
         .map_err(|e| anyhow::anyhow!("failed to bind control plane on {control_bind}: {e}"))?;
+    // R4: the address actually bound must be loopback, whatever the name
+    // resolved to; otherwise close the listener and stop.
+    let bound = ctl_listener.local_addr()?;
+    if let Err(e) = config::check_bound_control_addr(bound, &control_bind) {
+        drop(ctl_listener);
+        anyhow::bail!(e);
+    }
     tracing::info!("Control plane ready on http://{control_bind}/dashboard");
 
     // Dual graceful shutdown: a single Ctrl+C fans out to both servers via the
@@ -669,4 +735,55 @@ async fn health_handler() -> axum::Json<serde_json::Value> {
         "transport": "http",
         "pid": std::process::id(),
     }))
+}
+
+/// Write the control-token file; a failure is logged and NOT fatal (F6.4): the
+/// dashboard carries the token, only scripts that read the file are affected.
+/// Returns whether the file was written.
+fn write_ctl_token_nonfatal(path: &std::path::Path, token: &str) -> bool {
+    match state::write_ctl_token(path, token) {
+        Ok(()) => {
+            tracing::info!(
+                "Control-plane token written to {} (value not logged)",
+                path.display()
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                "Could not write the control-plane token file {}: {e} — the dashboard still \
+                 works; scripts that read the token file will not",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_file_tests {
+    /// F6.4: an unwritable token file is reported, not fatal.
+    #[test]
+    fn token_file_failure_is_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("sfs-main-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The parent "directory" is a FILE, so nothing can be created under it.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(!super::write_ctl_token_nonfatal(
+            &blocker.join("surgicalfs-ctl.token"),
+            "t"
+        ));
+        // No private folder at all (empty path): also just reported.
+        assert!(!super::write_ctl_token_nonfatal(
+            std::path::Path::new(""),
+            "t"
+        ));
+        assert!(super::write_ctl_token_nonfatal(
+            &dir.join("surgicalfs-ctl.token"),
+            "t"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -27,10 +27,10 @@ pub fn summarize_args(
 
     // Path — basename only (DEC-DRAFT-N: "Paths: basename only by default").
     if let Some(p) = obj.get("path").and_then(|v| v.as_str()) {
-        let basename = std::path::Path::new(p)
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_string());
+        // With no name in it, the path is only separators, dots or a drive.
+        let basename = base_name(p).unwrap_or(p);
+        // L2: a file name can carry direction overrides too — same sanitiser.
+        let basename = crate::oauth::providers::sanitize(basename, MAX_FIELD_CHARS);
         parts.push(format!("path:{basename}"));
     }
 
@@ -38,10 +38,26 @@ pub fn summarize_args(
     for key in ALLOWED_FIELDS {
         if let Some(v) = obj.get(*key) {
             if let Some(s) = v.as_str() {
-                parts.push(format!("{key}:{s}"));
+                // F8 + R5: format/control characters stripped, then cut to 200
+                // characters (the sign-in code's display-name sanitiser).
+                let cut = crate::oauth::providers::sanitize(s, MAX_FIELD_CHARS);
+                parts.push(format!("{key}:{cut}"));
             } else if v.is_number() || v.is_boolean() {
                 parts.push(format!("{key}:{v}"));
             }
+        }
+    }
+
+    // Typed parameters: emitted only when they carry the type they are defined
+    // with, so a caller cannot put arbitrary text into the feed through them.
+    for key in NUMERIC_FIELDS {
+        if let Some(v) = obj.get(*key).filter(|v| v.is_number()) {
+            parts.push(format!("{key}:{v}"));
+        }
+    }
+    for key in BOOLEAN_FIELDS {
+        if let Some(v) = obj.get(*key).filter(|v| v.is_boolean()) {
+            parts.push(format!("{key}:{v}"));
         }
     }
 
@@ -59,7 +75,25 @@ pub fn summarize_args(
     parts.join(", ")
 }
 
-/// Fields safe to emit as-is (non-sensitive metadata).
+/// The file name at the end of `p`. The path is split at both `/` and `\` on
+/// every system, so a Windows path seen by a Linux build loses its folders
+/// too. A leading drive (`C:`), trailing separators and `.` parts are skipped.
+/// `None` when no name is left.
+fn base_name(p: &str) -> Option<&str> {
+    let b = p.as_bytes();
+    let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &p[2..]
+    } else {
+        p
+    };
+    rest.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty() && *s != ".")
+}
+
+/// Longest allowlisted string value shown in the feed (F8).
+const MAX_FIELD_CHARS: usize = 200;
+
+/// Fields safe to emit as-is (non-sensitive metadata, strings cut to 200 chars).
 const ALLOWED_FIELDS: &[&str] = &[
     "start_line",
     "end_line",
@@ -82,6 +116,23 @@ const ALLOWED_FIELDS: &[&str] = &[
     "tail",
 ];
 
+/// Image / PowerPoint parameters that are numbers by definition: emitted only
+/// when the caller sent a number.
+const NUMERIC_FIELDS: &[&str] = &[
+    "max_dimension",
+    "start_slide",
+    "end_slide",
+    "max_slides",
+    "crop_x",
+    "crop_y",
+    "crop_width",
+    "crop_height",
+];
+
+/// Image / PowerPoint parameters that are booleans by definition: emitted only
+/// when the caller sent a boolean.
+const BOOLEAN_FIELDS: &[&str] = &["info_only", "include_notes"];
+
 /// Fields that MUST be redacted (sensitive content).
 const REDACTED_FIELDS: &[&str] = &[
     "content",
@@ -98,6 +149,7 @@ const REDACTED_FIELDS: &[&str] = &[
     "new_content",
     "file_text",
     "text",
+    "contains",
 ];
 
 #[cfg(test)]
@@ -136,6 +188,24 @@ mod tests {
         let m = obj(json!({ "path": "/home/user/.ssh/id_rsa" }));
         let s = summarize_args("read_file", Some(&m));
         assert_eq!(s, "path:id_rsa");
+    }
+
+    /// Both separators split on every system; trailing separators, `.` parts
+    /// and a drive are skipped; a path with no name in it is shown as it is.
+    #[test]
+    fn path_basename_edge_cases() {
+        let base = |p: &str| summarize_args("t", Some(&obj(json!({ "path": p }))));
+        assert_eq!(base(r"C:\Users\u/mixed\name.txt"), "path:name.txt");
+        assert_eq!(base(r"D:\dir\sub\\"), "path:sub");
+        assert_eq!(base("/srv/data/./"), "path:data");
+        assert_eq!(base("C:relative.txt"), "path:relative.txt");
+        assert_eq!(base(r"\\server\share"), "path:share");
+        assert_eq!(base(r"\\?\C:\x\y.pdf"), "path:y.pdf");
+        assert_eq!(base("/a/b/.."), "path:..");
+        assert_eq!(base("plain.txt"), "path:plain.txt");
+        for bare in ["", "/", r"C:\", "C:", "."] {
+            assert_eq!(base(bare), format!("path:{bare}"));
+        }
     }
 
     #[test]
@@ -196,5 +266,88 @@ mod tests {
         let s = summarize_args("file_search", Some(&m));
         assert_eq!(s, "max_results:5");
         assert!(!s.contains("leak me"), "leaked unknown field: {s}");
+    }
+
+    #[test]
+    fn image_and_pptx_params_pass_through_but_picture_name_does_not() {
+        let m = obj(json!({
+            "path": r"C:\Users\victim\decks\board.pptx",
+            "name": "ppt/media/image1.png",
+            "max_dimension": 1024,
+            "start_slide": 3,
+            "end_slide": 5,
+            "include_notes": false,
+            "info_only": true
+        }));
+        let s = summarize_args("pptx_image", Some(&m));
+        assert!(s.contains("path:board.pptx"), "got: {s}");
+        assert!(s.contains("max_dimension:1024"), "got: {s}");
+        assert!(s.contains("start_slide:3"), "got: {s}");
+        assert!(s.contains("end_slide:5"), "got: {s}");
+        assert!(s.contains("include_notes:false"), "got: {s}");
+        assert!(s.contains("info_only:true"), "got: {s}");
+        assert!(!s.contains("victim"), "leaked directory: {s}");
+        assert!(
+            !s.contains("ppt/media"),
+            "picture name is not allowlisted: {s}"
+        );
+    }
+
+    #[test]
+    fn typed_image_and_pptx_params_drop_values_of_the_wrong_type() {
+        let m = obj(json!({
+            "max_dimension": "SECRET-TEXT",
+            "crop_x": {"nested": "SECRET"},
+            "start_slide": ["SECRET"],
+            "end_slide": null,
+            "info_only": "yes SECRET",
+            "include_notes": 1,
+            "max_slides": 7,
+            "crop_width": 12.5,
+        }));
+        let s = summarize_args("pptx_extract", Some(&m));
+        assert!(!s.contains("SECRET"), "leaked: {s}");
+        assert!(!s.contains("max_dimension"), "{s}");
+        assert!(!s.contains("info_only"), "{s}");
+        assert!(
+            !s.contains("include_notes"),
+            "a number is not a boolean: {s}"
+        );
+        assert!(s.contains("max_slides:7"), "{s}");
+        assert!(s.contains("crop_width:12.5"), "{s}");
+    }
+
+    /// F8: an allowlisted string field is cut to 200 characters.
+    #[test]
+    fn allowlisted_strings_are_cut_to_200_chars() {
+        let long = "m".repeat(500);
+        let s = summarize_args("t", Some(&obj(serde_json::json!({ "mode": long }))));
+        assert_eq!(s, format!("mode:{}", "m".repeat(200)));
+    }
+
+    /// R5: direction overrides and zero-width characters are stripped before
+    /// the cut; control characters cannot reach the feed either.
+    #[test]
+    fn feed_strings_lose_format_and_control_characters() {
+        let s = summarize_args(
+            "t",
+            Some(&obj(
+                serde_json::json!({ "mode": "ab\u{202E}cd\u{200D}ef\ngh" }),
+            )),
+        );
+        assert_eq!(s, "mode:abcdef?gh");
+        assert!(!s.contains('\u{202E}') && !s.contains('\u{200D}'));
+    }
+
+    /// L2: the path basename is sanitised like the other text fields.
+    #[test]
+    fn path_basename_is_sanitised() {
+        let s = summarize_args(
+            "t",
+            Some(&obj(
+                serde_json::json!({ "path": "/x/report\u{202E}fdp.exe\u{2028}" }),
+            )),
+        );
+        assert_eq!(s, "path:reportfdp.exe?");
     }
 }

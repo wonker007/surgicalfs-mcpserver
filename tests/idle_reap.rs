@@ -52,7 +52,7 @@ fn idle_watchdog_reaps_child_stuck_before_init() {
 }
 
 /// With idle-exit disabled (the default, 0), an idle process must NOT self-exit
-/// — otherwise local stdio clients (Claude Desktop, IDEs) would be killed during
+/// — otherwise local stdio clients (desktop AI apps, IDEs) would be killed during
 /// a normal think-time pause.
 #[test]
 fn no_idle_exit_when_disabled() {

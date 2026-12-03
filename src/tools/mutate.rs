@@ -759,7 +759,7 @@ pub fn file_batch_edit(
     }
 
     // Sort resolved edits by start_line descending (bottom-to-top)
-    resolved.sort_by(|a, b| b.start_line.cmp(&a.start_line));
+    resolved.sort_by_key(|e| std::cmp::Reverse(e.start_line));
 
     // Apply edits (or preview)
     for edit in &resolved {
@@ -859,7 +859,10 @@ mod tests {
                 follow_symlinks: false,
                 max_file_size: 5_242_880,
                 max_pdf_file_size: None,
+                max_image_file_size: None,
+                max_pptx_file_size: None,
                 read_only: false,
+                allow_legacy_spreadsheets: false,
             },
             search: Default::default(),
             defaults: Default::default(),
@@ -1170,7 +1173,7 @@ mod tests {
         let path = std::env::temp_dir().join("surgicalfs_insert_str_anchor.txt");
         fs::write(&path, "line1\nline2\nline3").unwrap();
 
-        // Simulate anchor serialized as a string (as Claude Web UI sends it)
+        // Simulate anchor serialized as a string (some web clients send it this way)
         let anchor = serde_json::Value::String(r#"{"after": "line2"}"#.to_string());
         let result = file_insert(
             &guard,

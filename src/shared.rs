@@ -75,7 +75,7 @@ pub struct SharedState {
     /// collide on the temp file or invert the persisted-vs-live order.
     pub sidecar_lock: Mutex<()>,
 
-    /// Tool-name → description map for the whole tool surface (all 47 tools,
+    /// Tool-name → description map for the whole tool surface (every tool,
     /// enabled or not). Initialized empty in `new()` and populated ONCE in
     /// `run_http` from the server's compiled `#[tool(description = …)]` metadata
     /// after the server is built (it is constructed before the server, so the
@@ -140,7 +140,8 @@ impl SharedState {
         // "delete the sidecar".
         if let Some(ref sfp) = state_file_path {
             match crate::state::read_sidecar(sfp) {
-                Ok(Some(sidecar_tools)) => {
+                Ok(Some(sidecar)) => {
+                    let sidecar_tools = sidecar.enabled_set();
                     if sidecar_tools.is_empty() {
                         tracing::warn!(
                             "Sidecar at {} enables ZERO tools — the server will expose none. \
@@ -153,7 +154,20 @@ impl SharedState {
                         sfp.display(),
                         sidecar_tools.len()
                     );
-                    enabled_tools = sidecar_tools;
+                    // A tool the sidecar has never heard of (added by an upgrade) takes
+                    // its config default instead of booting disabled: a sidecar only
+                    // lists what is ENABLED, so absence alone cannot tell "new" from
+                    // "switched off" — `known_tools` can. Legacy (v1) sidecars are
+                    // treated as knowing every pre-v0.7 tool. The operator's intent
+                    // for the category wins: if every known tool of the new tool's
+                    // category is off, the new one stays off too.
+                    let (merged, added) = sidecar.overlay(&enabled_tools);
+                    for t in &added {
+                        tracing::info!(
+                            "Tool '{t}' is new since the sidecar was written; enabling it per the config default"
+                        );
+                    }
+                    enabled_tools = merged;
                 }
                 Ok(None) => {
                     tracing::debug!("No sidecar tool state at {}", sfp.display());
@@ -188,6 +202,8 @@ impl SharedState {
         let size_limits = Arc::new(SizeLimits::new(
             config.security.max_file_size,
             config.security.max_pdf_file_size,
+            config.security.max_image_file_size,
+            config.security.max_pptx_file_size,
         ));
         let limits_file_path = source_path
             .as_ref()
@@ -195,12 +211,23 @@ impl SharedState {
         if let Some(ref lfp) = limits_file_path {
             match crate::state::read_limits_sidecar(lfp) {
                 Ok(Some(sc)) => {
-                    size_limits.set(sc.max_file_size, sc.max_pdf_file_size);
+                    // Image / deck keys a pre-v0.7 sidecar never recorded (`None`) keep
+                    // their TOML value; `null` (`Some(None)`) means "follow max_file_size".
+                    let image = sc
+                        .max_image_file_size
+                        .unwrap_or(config.security.max_image_file_size);
+                    let pptx = sc
+                        .max_pptx_file_size
+                        .unwrap_or(config.security.max_pptx_file_size);
+                    size_limits.set(sc.max_file_size, sc.max_pdf_file_size, image, pptx);
                     tracing::info!(
-                        "Loaded size limits from {} (max_file_size={}, max_pdf_file_size={:?})",
+                        "Loaded size limits from {} (max_file_size={}, max_pdf_file_size={:?}, \
+                         max_image_file_size={:?}, max_pptx_file_size={:?})",
                         lfp.display(),
                         sc.max_file_size,
-                        sc.max_pdf_file_size
+                        sc.max_pdf_file_size,
+                        image,
+                        pptx
                     );
                 }
                 Ok(None) => {}
@@ -263,6 +290,8 @@ pub struct ConfigSnapshot {
     /// `reset` restores). The LIVE values are in `SharedState::size_limits`.
     pub max_file_size: u64,
     pub max_pdf_file_size: Option<u64>,
+    pub max_image_file_size: Option<u64>,
+    pub max_pptx_file_size: Option<u64>,
 }
 
 impl ConfigSnapshot {
@@ -282,6 +311,8 @@ impl ConfigSnapshot {
             start_time: Instant::now(),
             max_file_size: config.security.max_file_size,
             max_pdf_file_size: config.security.max_pdf_file_size,
+            max_image_file_size: config.security.max_image_file_size,
+            max_pptx_file_size: config.security.max_pptx_file_size,
         }
     }
 }
@@ -514,12 +545,16 @@ mod tests {
             &crate::state::LimitsSidecar {
                 max_file_size: 20 << 20,
                 max_pdf_file_size: Some(40 << 20),
+                max_image_file_size: Some(Some(30 << 20)),
+                max_pptx_file_size: Some(None),
             },
         )
         .unwrap();
         let shared = SharedState::new(&cfg, Some(source.clone()), None);
         assert_eq!(shared.size_limits.max_file_size(), 20 << 20);
         assert_eq!(shared.size_limits.pdf_override(), Some(40 << 20));
+        assert_eq!(shared.size_limits.image_override(), Some(30 << 20));
+        assert_eq!(shared.size_limits.pptx_override(), None);
         assert_eq!(
             shared.config_snapshot.max_file_size,
             cfg.security.max_file_size
@@ -532,6 +567,254 @@ mod tests {
             shared.size_limits.max_file_size(),
             cfg.security.max_file_size
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOML `max_image_file_size` / `max_pptx_file_size` seed the live limits and the
+    /// snapshot; a sidecar overlays them — but a sidecar written before v0.7 (keys
+    /// absent) must NOT discard the TOML values, while an explicit `null` means
+    /// "follow max_file_size".
+    #[test]
+    fn image_and_pptx_limits_from_toml_and_sidecar_overlay() {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-img-limits-{}-{}",
+            std::process::id(),
+            crate::state::generate_ctl_token().get(..8).unwrap_or("x")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut cfg, source) = cfg_with_source(&dir);
+        cfg.security.max_image_file_size = Some(25 << 20);
+        cfg.security.max_pptx_file_size = Some(60 << 20);
+
+        // No sidecar: the TOML values are live and in the snapshot.
+        let shared = SharedState::new(&cfg, Some(source.clone()), None);
+        assert_eq!(shared.size_limits.image_override(), Some(25 << 20));
+        assert_eq!(shared.size_limits.pptx_override(), Some(60 << 20));
+        assert_eq!(shared.config_snapshot.max_image_file_size, Some(25 << 20));
+        assert_eq!(shared.config_snapshot.max_pptx_file_size, Some(60 << 20));
+
+        // Pre-v0.7 sidecar (no image/pptx keys): TOML values survive.
+        let sidecar = dir.join("surgicalfs-limits.json");
+        std::fs::write(&sidecar, r#"{"max_file_size": 8388608}"#).unwrap();
+        let shared = SharedState::new(&cfg, Some(source.clone()), None);
+        assert_eq!(shared.size_limits.max_file_size(), 8 << 20);
+        assert_eq!(shared.size_limits.image_override(), Some(25 << 20));
+        assert_eq!(shared.size_limits.pptx_override(), Some(60 << 20));
+
+        // Explicit null → follow the general limit; a number → that override.
+        std::fs::write(
+            &sidecar,
+            r#"{"max_file_size": 8388608, "max_image_file_size": null, "max_pptx_file_size": 3145728}"#,
+        )
+        .unwrap();
+        let shared = SharedState::new(&cfg, Some(source), None);
+        assert_eq!(shared.size_limits.image_override(), None);
+        assert_eq!(shared.size_limits.effective_image_file_size(), 8 << 20);
+        assert_eq!(shared.size_limits.pptx_override(), Some(3 << 20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tool_state_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-toolstate-{tag}-{}-{}",
+            std::process::id(),
+            crate::state::generate_ctl_token().get(..8).unwrap_or("x")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const PPTX_TOOLS: [&str; 3] = ["pptx_info", "pptx_extract", "pptx_image"];
+
+    /// A legacy (v1) tool-state sidecar from before v0.7 lists only enabled tools.
+    /// After an upgrade the three new pptx tools must come up ENABLED (config
+    /// default), while a tool the operator had switched off stays off.
+    #[test]
+    fn legacy_sidecar_enables_new_tools_but_keeps_disabled_ones_off() {
+        let dir = tool_state_dir("legacy");
+        // Pre-v0.7 world: all 47 old tools minus one the operator disabled.
+        let mut enabled: Vec<String> = crate::config::legacy_known_tool_names()
+            .into_iter()
+            .filter(|t| t != "file_checksum")
+            .collect();
+        enabled.sort();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "enabled_tools": enabled,
+            "updated_at": "2026-01-01T00:00:00Z",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), legacy.to_string()).unwrap();
+
+        let (cfg, source) = cfg_with_source(&dir);
+        let shared = SharedState::new(&cfg, Some(source), None);
+        let on = shared.enabled_tools.read().unwrap().clone();
+        for t in PPTX_TOOLS {
+            assert!(on.contains(t), "{t} should default on after the upgrade");
+        }
+        assert!(
+            !on.contains("file_checksum"),
+            "an operator-disabled tool must stay off"
+        );
+        assert!(on.contains("pdf_info"));
+        assert_eq!(on.len(), 49); // 50 tools minus file_checksum
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A v2 sidecar records `known_tools`: a known tool the operator disabled stays
+    /// off — including a pptx tool — while a tool it has never heard of defaults on.
+    #[test]
+    fn v2_sidecar_keeps_known_disabled_tool_off_and_enables_unknown_one() {
+        let dir = tool_state_dir("v2");
+        let all = crate::config::all_tool_names();
+        // The sidecar knows every tool except `pptx_image` (as if that tool were
+        // added after it was written) and has `pptx_info` switched off.
+        let known: Vec<&String> = all.iter().filter(|t| *t != "pptx_image").collect();
+        let enabled: Vec<&String> = known
+            .iter()
+            .copied()
+            .filter(|t| *t != "pptx_info")
+            .collect();
+        let v2 = serde_json::json!({
+            "version": 2,
+            "enabled_tools": enabled,
+            "known_tools": known,
+            "updated_at": "2026-12-01T00:00:00Z",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), v2.to_string()).unwrap();
+
+        let (cfg, source) = cfg_with_source(&dir);
+        let shared = SharedState::new(&cfg, Some(source), None);
+        let on = shared.enabled_tools.read().unwrap().clone();
+        assert!(
+            !on.contains("pptx_info"),
+            "known + disabled in a v2 sidecar must stay off"
+        );
+        assert!(on.contains("pptx_extract"));
+        assert!(
+            on.contains("pptx_image"),
+            "unknown to the sidecar → config default"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// New tools take the CONFIG default: with the `document` category excluded
+    /// from `[tools] enable`, the pptx tools stay off even though the sidecar has
+    /// never heard of them; and read-only mode still strips write tools.
+    #[test]
+    fn new_tools_follow_config_default_and_read_only_still_wins() {
+        let dir = tool_state_dir("cfgdefault");
+        let legacy = serde_json::json!({
+            "version": 1,
+            "enabled_tools": ["file_info", "file_write"],
+            "updated_at": "x",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), legacy.to_string()).unwrap();
+
+        let (mut cfg, source) = cfg_with_source(&dir);
+        cfg.tools.enable = Some(vec!["inspect".to_string()]);
+        let shared = SharedState::new(&cfg, Some(source.clone()), None);
+        let on = shared.enabled_tools.read().unwrap().clone();
+        for t in PPTX_TOOLS {
+            assert!(!on.contains(t), "{t}: document category is not enabled");
+        }
+
+        // All categories on + read-only: pptx tools (read-only tools) come on when
+        // the operator kept a document tool on; write tools are stripped.
+        let legacy = serde_json::json!({
+            "version": 1,
+            "enabled_tools": ["file_info", "file_write", "pdf_info"],
+            "updated_at": "x",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), legacy.to_string()).unwrap();
+        cfg.tools.enable = None;
+        cfg.security.read_only = true;
+        let shared = SharedState::new(&cfg, Some(source), None);
+        let on = shared.enabled_tools.read().unwrap().clone();
+        for t in PPTX_TOOLS {
+            assert!(on.contains(t), "{t} is read-only and must be available");
+        }
+        assert!(!on.contains("file_write"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F7: the operator's intent for a category carries over to the tools an
+    /// upgrade adds to it.
+    #[test]
+    fn new_tools_stay_off_when_their_whole_category_was_off() {
+        let dir = tool_state_dir("category");
+        // Every pre-v0.7 tool EXCEPT the document category (pdf_info, pdf_extract,
+        // docx_extract) was left on.
+        let document = crate::config::tools_in_category("document");
+        let enabled: Vec<String> = crate::config::legacy_known_tool_names()
+            .into_iter()
+            .filter(|t| !document.contains(&t.as_str()))
+            .collect();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "enabled_tools": enabled,
+            "updated_at": "x",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), legacy.to_string()).unwrap();
+        let (cfg, source) = cfg_with_source(&dir);
+        let on = SharedState::new(&cfg, Some(source.clone()), None)
+            .enabled_tools
+            .read()
+            .unwrap()
+            .clone();
+        for t in PPTX_TOOLS {
+            assert!(!on.contains(t), "{t}: the operator had documents off");
+        }
+        // One document tool on is enough to bring the new ones in.
+        let mut with_docx = enabled.clone();
+        with_docx.push("docx_extract".to_string());
+        let legacy =
+            serde_json::json!({"version": 1, "enabled_tools": with_docx, "updated_at": "x"});
+        std::fs::write(dir.join("surgicalfs-state.json"), legacy.to_string()).unwrap();
+        let on = SharedState::new(&cfg, Some(source.clone()), None)
+            .enabled_tools
+            .read()
+            .unwrap()
+            .clone();
+        for t in PPTX_TOOLS {
+            assert!(on.contains(t), "{t}");
+        }
+        // A version-2 file with an EMPTY known_tools list is treated as legacy,
+        // not as "knows nothing" (which would switch every disabled tool back on).
+        let v2 = serde_json::json!({
+            "version": 2,
+            "enabled_tools": ["file_info"],
+            "known_tools": [],
+            "updated_at": "x",
+        });
+        std::fs::write(dir.join("surgicalfs-state.json"), v2.to_string()).unwrap();
+        let on = SharedState::new(&cfg, Some(source), None)
+            .enabled_tools
+            .read()
+            .unwrap()
+            .clone();
+        assert!(on.contains("file_info"));
+        assert!(
+            !on.contains("file_head"),
+            "a known, disabled tool stays off"
+        );
+        assert!(!on.contains("pptx_info"), "documents were off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writing the sidecar (what `POST /admin/tools` does) upgrades it to v2 and
+    /// records the full current tool list, so the next boot sees no "new" tools.
+    #[test]
+    fn written_sidecar_round_trips_through_boot_without_resurrecting_disabled_tools() {
+        let dir = tool_state_dir("roundtrip");
+        let (cfg, source) = cfg_with_source(&dir);
+        let mut want: HashSet<String> = crate::config::all_tool_names().into_iter().collect();
+        want.remove("pptx_info");
+        want.remove("file_checksum");
+        crate::state::write_sidecar(&dir.join("surgicalfs-state.json"), &want).unwrap();
+
+        let shared = SharedState::new(&cfg, Some(source), None);
+        let on = shared.enabled_tools.read().unwrap().clone();
+        assert_eq!(on, want, "a tool disabled via the sidecar stays disabled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

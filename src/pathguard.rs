@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 /// Live file-size limits. Atomics so the control plane (`POST /admin/limits`) can
 /// change them at runtime: every `PathGuard` clone holding the same `Arc` sees the
-/// new values on its next check, with no restart. The two values are independent,
-/// so `Relaxed` ordering is sufficient.
+/// new values on its next check, with no restart. The values are independent, so
+/// `Relaxed` ordering is sufficient.
 #[derive(Debug)]
 pub struct SizeLimits {
     /// `[security] max_file_size` — applies to every size-checked tool.
@@ -14,6 +14,12 @@ pub struct SizeLimits {
     /// `[security] max_pdf_file_size` for `pdf_info`/`pdf_extract`. `0` = unset,
     /// i.e. PDFs follow `max_file_size`.
     max_pdf_file_size: AtomicU64,
+    /// `[security] max_image_file_size` for `read_media_file` and the pictures
+    /// inside a deck (`pptx_image`). `0` = unset (follow `max_file_size`).
+    max_image_file_size: AtomicU64,
+    /// `[security] max_pptx_file_size` for the three `pptx_*` tools. `0` = unset
+    /// (follow `max_file_size`).
+    max_pptx_file_size: AtomicU64,
 }
 
 impl SizeLimits {
@@ -27,37 +33,160 @@ impl SizeLimits {
         (Self::MIN..=Self::MAX).contains(&value)
     }
 
-    pub fn new(max_file_size: u64, max_pdf_file_size: Option<u64>) -> Self {
+    /// `None` for any per-type override = that type follows `max_file_size`.
+    pub fn new(
+        max_file_size: u64,
+        max_pdf_file_size: Option<u64>,
+        max_image_file_size: Option<u64>,
+        max_pptx_file_size: Option<u64>,
+    ) -> Self {
         Self {
             max_file_size: AtomicU64::new(max_file_size),
             max_pdf_file_size: AtomicU64::new(max_pdf_file_size.unwrap_or(0)),
+            max_image_file_size: AtomicU64::new(max_image_file_size.unwrap_or(0)),
+            max_pptx_file_size: AtomicU64::new(max_pptx_file_size.unwrap_or(0)),
         }
     }
 
-    /// Replace both limits. `None` for the PDF limit = follow `max_file_size`.
-    pub fn set(&self, max_file_size: u64, max_pdf_file_size: Option<u64>) {
+    /// Replace all four limits. `None` for a per-type override = follow
+    /// `max_file_size`.
+    pub fn set(
+        &self,
+        max_file_size: u64,
+        max_pdf_file_size: Option<u64>,
+        max_image_file_size: Option<u64>,
+        max_pptx_file_size: Option<u64>,
+    ) {
         self.max_file_size.store(max_file_size, Ordering::Relaxed);
         self.max_pdf_file_size
             .store(max_pdf_file_size.unwrap_or(0), Ordering::Relaxed);
+        self.max_image_file_size
+            .store(max_image_file_size.unwrap_or(0), Ordering::Relaxed);
+        self.max_pptx_file_size
+            .store(max_pptx_file_size.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub fn max_file_size(&self) -> u64 {
         self.max_file_size.load(Ordering::Relaxed)
     }
 
-    /// The PDF override, or `None` when PDFs follow `max_file_size`.
-    pub fn pdf_override(&self) -> Option<u64> {
-        match self.max_pdf_file_size.load(Ordering::Relaxed) {
+    fn override_of(slot: &AtomicU64) -> Option<u64> {
+        match slot.load(Ordering::Relaxed) {
             0 => None,
             n => Some(n),
         }
+    }
+
+    /// The PDF override, or `None` when PDFs follow `max_file_size`.
+    pub fn pdf_override(&self) -> Option<u64> {
+        Self::override_of(&self.max_pdf_file_size)
     }
 
     /// The limit actually enforced for PDFs.
     pub fn effective_pdf_file_size(&self) -> u64 {
         self.pdf_override().unwrap_or_else(|| self.max_file_size())
     }
+
+    /// The image override, or `None` when images follow `max_file_size`.
+    pub fn image_override(&self) -> Option<u64> {
+        Self::override_of(&self.max_image_file_size)
+    }
+
+    /// The limit actually enforced for images.
+    pub fn effective_image_file_size(&self) -> u64 {
+        self.image_override()
+            .unwrap_or_else(|| self.max_file_size())
+    }
+
+    /// The PowerPoint override, or `None` when decks follow `max_file_size`.
+    pub fn pptx_override(&self) -> Option<u64> {
+        Self::override_of(&self.max_pptx_file_size)
+    }
+
+    /// The limit actually enforced for PowerPoint decks.
+    pub fn effective_pptx_file_size(&self) -> u64 {
+        self.pptx_override().unwrap_or_else(|| self.max_file_size())
+    }
 }
+
+/// Which size limit a file is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeKind {
+    /// `max_file_size`.
+    General,
+    /// `max_pdf_file_size` (falls back to `max_file_size`).
+    Pdf,
+    /// `max_image_file_size` (falls back to `max_file_size`).
+    #[allow(dead_code)] // the image tools read through `read_file_bounded`
+    Image,
+    /// `max_pptx_file_size` (falls back to `max_file_size`).
+    Pptx,
+}
+
+/// A file opened once, held to the length it had when its size limit was
+/// checked: reads stop there and `SeekFrom::End` is relative to it, so growing or
+/// rewriting the file afterwards changes nothing a reader can reach beyond it.
+#[derive(Debug)]
+pub struct BoundedFile {
+    file: std::fs::File,
+    len: u64,
+    pos: u64,
+}
+
+impl BoundedFile {
+    /// The checked length (the file's size when it was opened).
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    #[allow(dead_code)] // pairs with `len`
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::io::Read for BoundedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek;
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.len - self.pos).unwrap_or(usize::MAX));
+        // Keep the handle's position in step with ours (a seek past the end may
+        // have left it elsewhere).
+        self.file.seek(std::io::SeekFrom::Start(self.pos))?;
+        let n = self.file.read(&mut buf[..want])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for BoundedFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::End(d) => self.len.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        let target = target.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek out of range")
+        })?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+/// Files opened through [`PathGuard::open_bounded`] on this thread (tests count
+/// them to prove a tool opens its file once).
+#[cfg(test)]
+#[allow(clippy::missing_const_for_thread_local)] // it is const; the lint misfires on the macro
+mod open_count {
+    std::thread_local!(pub static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+}
+#[cfg(test)]
+pub(crate) use open_count::OPENS;
 
 /// Security guard that validates all file paths against an allowlist.
 #[derive(Debug, Clone)]
@@ -67,6 +196,8 @@ pub struct PathGuard {
     /// Live size limits, shared (via `Arc`) by every clone and — in HTTP mode —
     /// by `SharedState`, so control-plane changes apply immediately.
     limits: Arc<SizeLimits>,
+    /// `[security] allow_legacy_spreadsheets` (boot-time only).
+    allow_legacy_spreadsheets: bool,
 }
 
 impl PathGuard {
@@ -89,14 +220,55 @@ impl PathGuard {
         Ok(Self {
             allowed_dirs,
             follow_symlinks,
-            limits: Arc::new(SizeLimits::new(max_file_size, None)),
+            limits: Arc::new(SizeLimits::new(max_file_size, None, None, None)),
+            allow_legacy_spreadsheets: false,
         })
+    }
+
+    /// Allow (or keep refusing) legacy `.xls` / `.ods` spreadsheets.
+    pub fn with_allow_legacy_spreadsheets(mut self, allow: bool) -> Self {
+        self.allow_legacy_spreadsheets = allow;
+        self
+    }
+
+    /// Are legacy `.xls` / `.ods` spreadsheets allowed on this server?
+    pub fn allow_legacy_spreadsheets(&self) -> bool {
+        self.allow_legacy_spreadsheets
     }
 
     /// Override the PDF size limit. `None` keeps it equal to `max_file_size`.
     pub fn with_max_pdf_file_size(self, max_pdf_file_size: Option<u64>) -> Self {
-        self.limits
-            .set(self.limits.max_file_size(), max_pdf_file_size);
+        let l = &self.limits;
+        l.set(
+            l.max_file_size(),
+            max_pdf_file_size,
+            l.image_override(),
+            l.pptx_override(),
+        );
+        self
+    }
+
+    /// Override the image size limit. `None` keeps it equal to `max_file_size`.
+    pub fn with_max_image_file_size(self, max_image_file_size: Option<u64>) -> Self {
+        let l = &self.limits;
+        l.set(
+            l.max_file_size(),
+            l.pdf_override(),
+            max_image_file_size,
+            l.pptx_override(),
+        );
+        self
+    }
+
+    /// Override the PowerPoint size limit. `None` keeps it equal to `max_file_size`.
+    pub fn with_max_pptx_file_size(self, max_pptx_file_size: Option<u64>) -> Self {
+        let l = &self.limits;
+        l.set(
+            l.max_file_size(),
+            l.pdf_override(),
+            l.image_override(),
+            max_pptx_file_size,
+        );
         self
     }
 
@@ -203,12 +375,38 @@ impl PathGuard {
     }
 
     /// Check a PDF's size against the PDF limit (`max_pdf_file_size`).
+    #[allow(dead_code)] // the PDF tools now check on the open handle (`open_bounded`)
     pub fn check_pdf_size(&self, path: &Path) -> SurgicalResult<u64> {
         Self::check_size_against(
             path,
             self.limits.effective_pdf_file_size(),
             "max_pdf_file_size",
         )
+    }
+
+    /// Check an image's size against the image limit (`max_image_file_size`).
+    pub fn check_image_size(&self, path: &Path) -> SurgicalResult<u64> {
+        Self::check_size_against(
+            path,
+            self.limits.effective_image_file_size(),
+            "max_image_file_size",
+        )
+    }
+
+    /// Check a PowerPoint deck's size against the deck limit (`max_pptx_file_size`).
+    #[allow(dead_code)] // the deck tools now check on the open handle (`open_bounded`)
+    pub fn check_pptx_size(&self, path: &Path) -> SurgicalResult<u64> {
+        Self::check_size_against(
+            path,
+            self.limits.effective_pptx_file_size(),
+            "max_pptx_file_size",
+        )
+    }
+
+    /// The image size limit currently in force (a picture inside a deck is held
+    /// to the same cap as a standalone image file).
+    pub fn effective_image_limit(&self) -> u64 {
+        self.limits.effective_image_file_size()
     }
 
     fn check_size_against(path: &Path, max: u64, config_key: &str) -> SurgicalResult<u64> {
@@ -228,6 +426,72 @@ impl PathGuard {
             ));
         }
         Ok(size)
+    }
+
+    /// The size limit (bytes) and its config key for a kind of file.
+    fn limit_for(&self, kind: SizeKind) -> (u64, &'static str) {
+        match kind {
+            SizeKind::General => (self.limits.max_file_size(), "max_file_size"),
+            SizeKind::Pdf => (self.limits.effective_pdf_file_size(), "max_pdf_file_size"),
+            SizeKind::Image => (
+                self.limits.effective_image_file_size(),
+                "max_image_file_size",
+            ),
+            SizeKind::Pptx => (self.limits.effective_pptx_file_size(), "max_pptx_file_size"),
+        }
+    }
+
+    /// Open a file ONCE and hold every later read to the size it had when its
+    /// limit was checked: the size comes from the open handle (not from a second
+    /// look-up by path), and the returned [`BoundedFile`] never reads past it. A
+    /// file swapped or grown after this call cannot make a reader do more than
+    /// the limit allows.
+    pub fn open_bounded(&self, path: &Path, kind: SizeKind) -> SurgicalResult<BoundedFile> {
+        #[cfg(test)]
+        OPENS.with(|n| n.set(n.get() + 1));
+        let (max, key) = self.limit_for(kind);
+        let file = std::fs::File::open(path)
+            .map_err(|e| SurgicalError::io_error(&e, "Cannot open file"))?;
+        let size = file
+            .metadata()
+            .map_err(|e| {
+                SurgicalError::io_error(
+                    &e,
+                    &format!("Cannot read metadata for '{}'", path.display()),
+                )
+            })?
+            .len();
+        if size > max {
+            return Err(SurgicalError::file_too_large(
+                &path.display().to_string(),
+                size,
+                max,
+                key,
+            ));
+        }
+        Ok(BoundedFile {
+            file,
+            len: size,
+            pos: 0,
+        })
+    }
+
+    /// Read a whole file exactly once (see [`PathGuard::open_bounded`]).
+    /// `before_read` runs with the checked size before anything is read — e.g.
+    /// to reserve work memory for it — and its result is returned with the bytes.
+    pub fn read_once<T>(
+        &self,
+        path: &Path,
+        kind: SizeKind,
+        before_read: impl FnOnce(u64) -> SurgicalResult<T>,
+    ) -> SurgicalResult<(Vec<u8>, T)> {
+        use std::io::Read;
+        let mut file = self.open_bounded(path, kind)?;
+        let held = before_read(file.len())?;
+        let mut bytes = Vec::with_capacity(file.len() as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|e| SurgicalError::io_error(&e, "Read failed"))?;
+        Ok((bytes, held))
     }
 
     /// Check that no path component is a symlink.
@@ -284,8 +548,12 @@ mod tests {
 
     #[test]
     fn test_null_bytes_rejected() {
-        let guard = PathGuard::new(&["C:\\".into()], false, 5_000_000).unwrap();
-        assert!(guard.validate("C:\\test\0file.txt").is_err());
+        // A folder that exists on every system.
+        let temp = std::env::temp_dir();
+        let guard =
+            PathGuard::new(&[temp.to_string_lossy().to_string()], false, 5_000_000).unwrap();
+        let bad = temp.join("test\0file.txt");
+        assert!(guard.validate(&bad.to_string_lossy()).is_err());
     }
 
     #[test]
@@ -367,13 +635,55 @@ mod tests {
     }
 
     #[test]
+    fn test_image_and_pptx_size_overrides_are_independent() {
+        let temp = std::env::temp_dir();
+        let temp_str = temp.to_string_lossy().to_string();
+        let test_file = temp.join("surgicalfs_test_image_pptx_size.bin");
+        fs::write(&test_file, "twenty bytes of data").unwrap(); // 20 bytes
+
+        // Unset: both follow max_file_size (10) and reject.
+        let guard = PathGuard::new(std::slice::from_ref(&temp_str), false, 10).unwrap();
+        assert!(guard.check_image_size(&test_file).is_err());
+        assert!(guard.check_pptx_size(&test_file).is_err());
+
+        // Image override alone: images pass, decks and PDFs still fail.
+        let guard = guard.with_max_image_file_size(Some(40));
+        assert_eq!(guard.check_image_size(&test_file).unwrap(), 20);
+        assert!(guard.check_pptx_size(&test_file).is_err());
+        assert!(guard.check_pdf_size(&test_file).is_err());
+        assert_eq!(guard.effective_image_limit(), 40);
+
+        // The PDF/PPTX builders keep the image override intact.
+        let guard = guard.with_max_pdf_file_size(Some(50));
+        let guard = guard.with_max_pptx_file_size(Some(60));
+        assert!(guard.check_image_size(&test_file).is_ok());
+        assert!(guard.check_pdf_size(&test_file).is_ok());
+        assert!(guard.check_pptx_size(&test_file).is_ok());
+        assert!(guard.check_size(&test_file).is_err());
+
+        // Override below the file size: rejected, and the error names the right key.
+        let guard = PathGuard::new(&[temp_str], false, 1_000)
+            .unwrap()
+            .with_max_image_file_size(Some(10))
+            .with_max_pptx_file_size(Some(5));
+        let err = guard.check_image_size(&test_file).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::FileTooLarge);
+        assert!(err.0.suggestion.contains("max_image_file_size"));
+        let err = guard.check_pptx_size(&test_file).unwrap_err();
+        assert!(err.0.suggestion.contains("max_pptx_file_size"));
+        assert!(guard.check_size(&test_file).is_ok());
+
+        fs::remove_file(&test_file).ok();
+    }
+
+    #[test]
     fn test_shared_limits_apply_live_to_clones() {
         let temp = std::env::temp_dir();
         let temp_str = temp.to_string_lossy().to_string();
         let test_file = temp.join("surgicalfs_test_live_limits.pdf");
         fs::write(&test_file, "twenty bytes of data").unwrap(); // 20 bytes
 
-        let limits = Arc::new(SizeLimits::new(10, None));
+        let limits = Arc::new(SizeLimits::new(10, None, None, None));
         let guard = PathGuard::new(&[temp_str], false, 1_000)
             .unwrap()
             .with_size_limits(limits.clone());
@@ -382,16 +692,28 @@ mod tests {
         assert!(clone.check_pdf_size(&test_file).is_err()); // follows global
 
         // A change through the shared handle is seen by every clone immediately.
-        limits.set(10, Some(40));
+        limits.set(10, Some(40), None, None);
         assert!(clone.check_size(&test_file).is_err());
         assert!(clone.check_pdf_size(&test_file).is_ok());
         assert_eq!(limits.pdf_override(), Some(40));
 
-        limits.set(100, None);
+        // Image / deck limits are live through the same handle.
+        assert!(clone.check_image_size(&test_file).is_err());
+        assert!(clone.check_pptx_size(&test_file).is_err());
+        limits.set(10, Some(40), Some(40), Some(40));
+        assert!(clone.check_image_size(&test_file).is_ok());
+        assert!(clone.check_pptx_size(&test_file).is_ok());
+        assert_eq!(limits.image_override(), Some(40));
+        assert_eq!(limits.pptx_override(), Some(40));
+
+        limits.set(100, None, None, None);
         assert!(guard.check_size(&test_file).is_ok());
         assert_eq!(guard.max_file_size(), 100);
         assert_eq!(limits.pdf_override(), None);
         assert_eq!(limits.effective_pdf_file_size(), 100);
+        assert_eq!(limits.image_override(), None);
+        assert_eq!(limits.effective_image_file_size(), 100);
+        assert_eq!(limits.effective_pptx_file_size(), 100);
 
         fs::remove_file(&test_file).ok();
     }

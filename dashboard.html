@@ -3,250 +3,612 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SurgicalFS — Control Plane</title>
+<meta name="sfs-ctl-token" content="__SURGICALFS_CTL_TOKEN__">
+<link rel="icon" href="data:,">
+<title>SurgicalFS — Control panel</title>
 <link rel="stylesheet" href="/dashboard.css">
 </head>
 <body>
-<div class="container">
 
-  <div class="header">
-    <div class="header-left">
-      <h1>SurgicalFS</h1>
-      <span class="subtitle">Control Plane</span>
+<header class="topbar">
+  <div class="wrap topbar-row">
+    <div class="brand">
+      <span class="brand-name">SurgicalFS</span>
+      <span class="brand-sub">Control panel</span>
     </div>
-    <div class="header-right">
-      <span class="status-pill"><span class="status-dot" id="statusDot"></span><span id="statusText">connecting…</span></span>
-      <button class="srv-btn" id="btnRestart" onclick="confirmServerAction('restart')" title="Restart the server (Shawl auto-restarts)">Restart</button>
-      <button class="srv-btn danger" id="btnStop" onclick="confirmServerAction('stop')" title="Stop the server (manual restart required)">Stop</button>
-      <select class="mini-select" id="refreshSelect" title="Auto-refresh interval" onchange="setRefreshInterval(this.value)">
-        <option value="1000">1s</option>
-        <option value="5000" selected>5s</option>
-        <option value="15000">15s</option>
-        <option value="30000">30s</option>
-      </select>
-      <span class="version-badge" id="versionBadge">v—</span>
-      <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode" id="themeBtn">&#9790;</button>
+    <div class="top-status" id="topStatus" aria-live="polite">
+      <span class="dot" id="statusDot"></span>
+      <span id="statusText">Connecting…</span>
+      <span class="top-meta" id="topMeta"></span>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="icon-btn" id="themeBtn" aria-label="Switch theme" title="Switch theme"><svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg><svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+      <button type="button" class="btn" id="btnRestart" title="Restart the server (the service manager starts it again)">Restart</button>
+      <button type="button" class="btn danger" id="btnStop" title="Stop the server (you will need to start it manually)">Stop</button>
     </div>
   </div>
-  <!-- Stale-token banner: shown when polls 401 (server rebooted → new token) -->
-  <div class="banner warn" id="staleToken" style="display:none">
-    <span>Server restarted. The control token has changed. Please refresh the page to reconnect.</span>
-    <button class="srv-btn" style="margin-left:auto" onclick="location.reload()">Refresh</button>
+  <nav class="wrap tabs" role="tablist" aria-label="Sections" id="tabs">
+    <button type="button" role="tab" class="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview">Overview</button>
+    <button type="button" role="tab" class="tab" id="tab-access" data-tab="access" aria-controls="panel-access">Access<span class="badge" id="accessBadge" hidden></span></button>
+    <button type="button" role="tab" class="tab" id="tab-tools" data-tab="tools" aria-controls="panel-tools">Tools</button>
+    <button type="button" role="tab" class="tab" id="tab-usage" data-tab="usage" aria-controls="panel-usage">Usage</button>
+    <button type="button" role="tab" class="tab" id="tab-logs" data-tab="logs" aria-controls="panel-logs">Logs</button>
+    <button type="button" role="tab" class="tab" id="tab-settings" data-tab="settings" aria-controls="panel-settings">Settings</button>
+  </nav>
+</header>
+
+<div class="wrap banners">
+  <!-- Stale token: polls answer 401 (the server rebooted and minted a new control token) -->
+  <div class="bar bar-warn" id="staleToken" hidden>
+    <span class="bar-text"><b>The server restarted.</b> Reload this page to reconnect.</span>
+    <button type="button" class="btn primary" id="btnReload">Reload</button>
   </div>
-  <!-- Recovery panel: shown after a Stop, or after 3 consecutive poll failures -->
-  <div class="recovery" id="recoveryPanel" style="display:none">
+  <!-- Recovery: after Stop, or after 3 consecutive poll failures -->
+  <div class="bar bar-bad recovery" id="recoveryPanel" hidden>
     <details open>
-      <summary id="recoverySummary">Server is not running</summary>
+      <summary id="recoverySummary">The server is not responding</summary>
       <div class="recovery-body">
-        To restart manually:
-        <ul>
-          <li>Open PowerShell as Administrator</li>
-          <li>Run: <code>sc.exe start SurgicalFS-MCP</code></li>
-          <li>Or: <code>net start SurgicalFS-MCP</code></li>
-        </ul>
-        To check service status:
-        <ul>
-          <li>Run: <code>sc.exe query SurgicalFS-MCP</code></li>
-        </ul>
-        After the server starts, refresh this page to reconnect.<br>
-        The control token changes on each boot, so a page refresh is required.
-        <div id="recoveryLog" style="margin-top:8px"></div>
+        <p>To start it again, open PowerShell as Administrator and run
+          <code>sc.exe start SurgicalFS-MCP</code> (or <code>net start SurgicalFS-MCP</code>).
+          To check the service: <code>sc.exe query SurgicalFS-MCP</code>.</p>
+        <p>When it is running again, reload this page — the control token changes on every start.</p>
+        <p class="muted" id="recoveryLog"></p>
       </div>
     </details>
   </div>
-  <!-- Status / process cards -->
-  <div class="section">
-    <div class="section-title">Overview</div>
-    <div class="cards">
-      <div class="card"><div class="label">Uptime</div><div class="value small" id="mUptime">—</div></div>
-      <div class="card"><div class="label">Requests</div><div class="value" id="mRequests">—</div><div id="sparkRequests"></div></div>
-      <div class="card"><div class="label">Errors</div><div class="value" id="mErrors">—</div><div id="sparkErrors"></div></div>
-      <div class="card"><div class="label">Error Rate</div><div class="value" id="mErrRate">—</div><div class="sub" id="mErrRateSub"></div></div>
-      <div class="card"><div class="label">In-flight</div><div class="value" id="mInflight">—</div><div class="sub" id="mInflightSub"></div></div>
-      <div class="card"><div class="label">Avg latency</div><div class="value small" id="mAvgLat">—</div><div id="sparkLat"></div></div>
-      <div class="card"><div class="label">RSS</div><div class="value small" id="mRss">—</div><div id="sparkRss"></div></div>
-      <div class="card"><div class="label">Handles</div><div class="value small" id="mHandles">—</div></div>
-      <div class="card"><div class="label">PID</div><div class="value small" id="mPid">—</div></div>
-    </div>
+  <!-- One restart bar for every staged (restart-applied) change -->
+  <div class="bar bar-warn" id="restartBar" hidden>
+    <span class="bar-text"><b>Restart required to apply your changes</b> <span class="muted" id="restartWhat"></span></span>
+    <button type="button" class="btn primary" id="btnRestartNow">Restart now</button>
   </div>
-  <!-- Latency distribution (vertical histogram, Phase 3.5) -->
-  <div class="section">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>Latency Distribution</span>
-      <span id="histSub" style="color:var(--text-dim);font-weight:400;font-size:12px"></span>
-      <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
-        <select class="mini-select" id="histRecent" title="Recent window" onchange="renderHistogram()">
-          <option value="0" selected>Session</option>
-          <option value="5">5m</option>
-          <option value="15">15m</option>
-          <option value="30">30m</option>
-          <option value="60">1h</option>
-        </select>
-        <select class="mini-select" id="histCompare" title="Comparison" onchange="onHistCompareChange()">
-          <option value="none" selected>None</option>
-          <option value="24h">24h</option>
-          <option value="7d">7d</option>
-          <option value="both">24h + 7d</option>
-        </select>
-      </span>
+</div>
+
+<main class="wrap">
+
+  <!-- ═════════════ Overview ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0" hidden>
+    <a class="strip" id="accessStrip" href="#access">
+      <span class="strip-dot" id="stripDot"></span>
+      <span class="strip-text" id="stripText">Remote access: loading…</span>
+      <span class="chip chip-attn" id="stripReq" hidden></span>
+      <span class="strip-go">Manage access &rarr;</span>
+    </a>
+
+    <div class="metrics">
+      <div class="metric"><div class="m-label">Requests</div><div class="m-value" id="mRequests">—</div><div class="m-sub">since start</div><div class="m-spark" id="sparkRequests"></div></div>
+      <div class="metric"><div class="m-label">Errors</div><div class="m-value" id="mErrors">—</div><div class="m-sub" id="mErrRate">—</div><div class="m-spark" id="sparkErrors"></div></div>
+      <div class="metric"><div class="m-label">Average response</div><div class="m-value" id="mAvgLat">—</div><div class="m-sub">per tool call</div><div class="m-spark" id="sparkLat"></div></div>
+      <div class="metric"><div class="m-label">In progress</div><div class="m-value" id="mInflight">—</div><div class="m-sub" id="mInflightSub">—</div></div>
+      <div class="metric"><div class="m-label">Memory</div><div class="m-value" id="mRss">—</div><div class="m-sub">resident</div><div class="m-spark" id="sparkRss"></div></div>
     </div>
-    <div class="hist-container"><div id="histChart"></div></div>
-    <div class="hist-legend" id="histLegend"></div>
-  </div>
-  <!-- Analytics -->
-  <div class="section">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>Analytics</span>
-      <span id="anStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">load to view</span>
-      <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
-        <button class="srv-btn" onclick="loadAnalytics()">Refresh</button>
-        <select class="mini-select" id="anExport" title="Download raw JSONL" onchange="exportAnalytics(this.value)">
-          <option value="">Export ▾</option>
+    <p class="process-line" id="processLine"></p>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Response times</h2>
+          <p class="card-sub" id="histSub">Share of tool calls by how long they took</p>
+        </div>
+        <div class="card-tools">
+          <label class="inline-field">Window
+            <select id="histRecent">
+              <option value="0" selected>Since start</option>
+              <option value="5">Last 5 min</option>
+              <option value="15">Last 15 min</option>
+              <option value="30">Last 30 min</option>
+              <option value="60">Last hour</option>
+            </select>
+          </label>
+          <label class="inline-field">Compare with
+            <select id="histCompare">
+              <option value="none" selected>Nothing</option>
+              <option value="24h">Today</option>
+              <option value="7d">Last 7 days</option>
+              <option value="both">Today and 7 days</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="hist" id="histChart"></div>
+      <div class="legend" id="histLegend"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Live activity</h2>
+          <p class="card-sub">Newest first · file contents are never shown · last <span id="feedLimitLabel">100</span> calls</p>
+        </div>
+      </div>
+      <div class="feed" id="feed" aria-live="off"><div class="empty" id="feedEmpty">Waiting for the first tool call…</div></div>
+    </div>
+
+    <div class="card card-quiet" id="connTrace" hidden>
+      <h2>Connection path</h2>
+      <p class="path" id="connPath"></p>
+    </div>
+  </section>
+
+  <!-- ═════════════ Access ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-access" aria-labelledby="tab-access" tabindex="0" hidden>
+    <div class="state-line" id="accessState">
+      <span class="state-icon" id="accessStateIcon" aria-hidden="true"></span>
+      <div>
+        <p class="state-text" id="accessStateText">Loading…</p>
+        <p class="state-sub" id="accessStateSub"></p>
+      </div>
+    </div>
+    <div id="accessNotices"></div>
+
+    <!-- Requests -->
+    <div class="card card-attn" id="requestsCard" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Requests <span class="count" id="reqCount"></span></h2>
+          <p class="card-sub">Apps that tried to connect. Only allow apps you recognise — Allow takes effect immediately.</p>
+        </div>
+        <button type="button" class="btn sm" id="reqClear" hidden>Clear list</button>
+      </div>
+      <ul class="rows" id="reqList"></ul>
+      <p class="help" id="reqHidden" hidden></p>
+      <div class="result" id="reqResult" aria-live="polite"></div>
+    </div>
+
+    <!-- First-run guide -->
+    <div class="card" id="setupCard" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Set up sign-in</h2>
+          <p class="card-sub">Five steps to let your AI app reach this server safely from anywhere.</p>
+        </div>
+        <button type="button" class="link-btn" id="setupHide">Hide guide</button>
+      </div>
+      <ol class="steps" id="setupSteps"></ol>
+      <div class="result" id="setupResult" aria-live="polite"></div>
+    </div>
+
+    <!-- Sign-in mode + public address -->
+    <div class="card" id="signinCard">
+      <div class="card-head">
+        <div>
+          <h2>Sign-in</h2>
+          <p class="card-sub">How remote AI apps get in. Changes here apply after a restart.</p>
+        </div>
+      </div>
+      <div class="choices" role="radiogroup" aria-label="Sign-in mode" id="modeChoices">
+        <label class="choice" data-mode="off">
+          <input type="radio" name="oauthMode" value="off">
+          <span class="choice-title">Off</span>
+          <span class="choice-desc">No sign-in. Apps connect with the access token further down — or freely, if no token is set.</span>
+          <span class="choice-tag" data-tag="off"></span>
+        </label>
+        <label class="choice" data-mode="auto_approve">
+          <input type="radio" name="oauthMode" value="auto_approve">
+          <span class="choice-title">Open, no sign-in</span>
+          <span class="choice-desc">Any app that reaches this address is let in. Only safe when a firewall already limits who can reach it.</span>
+          <span class="choice-tag" data-tag="auto_approve"></span>
+        </label>
+        <label class="choice" data-mode="full">
+          <input type="radio" name="oauthMode" value="full">
+          <span class="choice-title">Sign-in required <span class="rec">Recommended</span></span>
+          <span class="choice-desc">People sign in with a provider you choose. Only the apps and people you allow get in.</span>
+          <span class="choice-tag" data-tag="full"></span>
+        </label>
+      </div>
+      <div class="notice notice-bad" id="noAuthWarn" hidden></div>
+      <div class="result" id="modeResult" aria-live="polite"></div>
+
+      <div class="field-block" id="issuerBlock">
+        <label class="field-label" for="issuerInput">Public address</label>
+        <div class="input-row">
+          <input type="url" id="issuerInput" class="input mono" placeholder="https://files.example.com" spellcheck="false" autocomplete="off">
+          <button type="button" class="btn" id="issuerSave">Save address</button>
+        </div>
+        <p class="help">The https address AI apps use to reach this server, without <code>/mcp</code>. Needed for “Sign-in required”. <span class="help-term">(Also called the issuer.)</span></p>
+        <div class="result" id="issuerResult" aria-live="polite"></div>
+      </div>
+    </div>
+
+    <!-- Sign-in providers -->
+    <div class="card" id="providersCard">
+      <div class="card-head">
+        <div>
+          <h2>Sign-in providers</h2>
+          <p class="card-sub">The services people sign in with. Changes apply after a restart.</p>
+        </div>
+        <button type="button" class="btn" id="provAdd">Add provider</button>
+      </div>
+      <ul class="rows" id="provList"></ul>
+      <div class="result" id="provResult" aria-live="polite"></div>
+
+      <form class="subform" id="provForm" hidden novalidate>
+        <h3 id="provFormTitle">Add a sign-in provider</h3>
+        <div class="form-grid">
+          <label class="field" id="pfPresetField">
+            <span class="field-label">Service</span>
+            <select id="pfPreset" class="input"></select>
+          </label>
+          <div class="field" id="pfKindField" hidden>
+            <span class="field-label">Type</span>
+            <span class="static-value" id="pfKindText"></span>
+          </div>
+          <label class="field">
+            <span class="field-label">Name on the sign-in page</span>
+            <input id="pfName" class="input" maxlength="64" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">Short name</span>
+            <input id="pfId" class="input mono" maxlength="32" spellcheck="false" autocomplete="off" placeholder="e.g. company-sso">
+            <span class="help">Lowercase letters, numbers and dashes. Part of the address below; cannot be changed later.</span>
+          </label>
+          <label class="field field-wide" id="pfIssuerField">
+            <span class="field-label">Provider address</span>
+            <input id="pfIssuer" class="input mono" spellcheck="false" autocomplete="off" placeholder="https://login.example.com">
+            <span class="help">The provider's OpenID Connect issuer URL, from its documentation.</span>
+          </label>
+          <label class="field">
+            <span class="field-label">Client ID</span>
+            <input id="pfClientId" class="input mono" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">Client secret</span>
+            <input id="pfSecret" class="input mono" type="password" autocomplete="new-password">
+          </label>
+        </div>
+        <details class="advanced" id="pfAdvanced" hidden>
+          <summary>Advanced</summary>
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">Web address</span>
+              <input id="pfBaseUrl" class="input mono" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="field">
+              <span class="field-label">API address</span>
+              <input id="pfApiUrl" class="input mono" spellcheck="false" autocomplete="off">
+            </label>
+          </div>
+          <p class="help">Change these only for a self-hosted installation.</p>
+        </details>
+        <div class="callout">
+          <span class="field-label">Address to register at the provider</span>
+          <div class="copy-row"><code id="pfCallback" class="mono"></code><button type="button" class="btn sm" id="pfCallbackCopy">Copy</button></div>
+          <p class="help">When you create the app at the provider, paste this where it asks for the redirect or callback URL. The provider then gives you the client ID and secret.</p>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary" id="pfSave">Save provider</button>
+          <button type="button" class="btn" id="pfCancel">Cancel</button>
+        </div>
+        <div class="result" id="pfResult" aria-live="polite"></div>
+      </form>
+    </div>
+
+    <!-- AI apps -->
+    <div class="card" id="appsCard">
+      <div class="card-head">
+        <div>
+          <h2>AI apps</h2>
+          <p class="card-sub">Apps allowed to connect. Changes apply immediately.</p>
+        </div>
+        <button type="button" class="link-btn" id="appAddToggle">Add manually</button>
+      </div>
+      <ul class="rows" id="appList"></ul>
+      <form class="subform inline-form" id="appAddForm" hidden novalidate>
+        <label class="field field-wide">
+          <span class="field-label">App address</span>
+          <input id="appAddUri" class="input mono" spellcheck="false" autocomplete="off" placeholder="https://app.example.com/oauth/callback">
+          <span class="help">The exact address the app returns to after sign-in (its redirect URI). Usually easier: connect from the app and allow its request above.</span>
+        </label>
+        <div class="actions">
+          <button type="submit" class="btn primary">Add app</button>
+          <button type="button" class="btn" id="appAddCancel">Cancel</button>
+        </div>
+        <div class="result" id="appAddResult" aria-live="polite"></div>
+      </form>
+      <label class="switch-row">
+        <input type="checkbox" role="switch" id="loopbackSwitch">
+        <span class="switch" aria-hidden="true"></span>
+        <span>
+          <span class="switch-title">Allow apps that run on this computer</span>
+          <span class="help">Desktop and command-line apps that finish sign-in on a loopback address such as 127.0.0.1.</span>
+        </span>
+      </label>
+      <details class="sub-details" id="clientsDetails">
+        <summary>Connected apps <span class="count" id="clientCount"></span></summary>
+        <ul class="rows" id="clientList"></ul>
+      </details>
+      <div class="result" id="appResult" aria-live="polite"></div>
+    </div>
+
+    <!-- People -->
+    <div class="card" id="peopleCard">
+      <div class="card-head">
+        <div>
+          <h2>People</h2>
+          <p class="card-sub">Who may sign in. Changes apply immediately.</p>
+        </div>
+        <button type="button" class="link-btn" id="personAddToggle">Add by email</button>
+      </div>
+      <ul class="rows" id="personList"></ul>
+      <div class="invite-box" id="inviteBox">
+        <div class="invite-head">
+          <div class="invite-text">
+            <div class="row-title">Invite someone</div>
+            <p class="help" id="inviteHelp">Creates a one-time invite link, valid for 10 minutes. Open the link in the browser that should be let in and follow the page, then connect from your AI app and sign in. You will be shown the account before it is added.</p>
+          </div>
+          <form class="input-row invite-form" id="inviteForm" novalidate>
+            <input id="inviteLabel" class="input" maxlength="100" autocomplete="off" placeholder="Who is it for? (optional)" aria-label="Who the invite is for (optional)">
+            <button type="submit" class="btn primary" id="inviteCreate">Invite</button>
+          </form>
+        </div>
+        <div class="result" id="inviteResult" aria-live="polite"></div>
+        <ul class="rows compact" id="inviteList"></ul>
+      </div>
+      <form class="subform inline-form" id="personAddForm" hidden novalidate>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">Signs in with</span>
+            <select id="paProvider" class="input"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">Email address</span>
+            <input id="paEmail" class="input" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com">
+          </label>
+          <label class="field">
+            <span class="field-label">Name <span class="optional">(optional)</span></span>
+            <input id="paLabel" class="input" maxlength="100" autocomplete="off">
+          </label>
+        </div>
+        <p class="help">Works only with providers that confirm email addresses and have one fixed sign-in address (not multi-tenant ones). For anyone else, use Invite.</p>
+        <div class="actions">
+          <button type="submit" class="btn primary">Add person</button>
+          <button type="button" class="btn" id="personAddCancel">Cancel</button>
+        </div>
+        <div class="result" id="paResult" aria-live="polite"></div>
+      </form>
+      <details class="sub-details" id="attemptsDetails" hidden>
+        <summary>Recent sign-in attempts that were turned away <span class="count" id="attemptCount"></span></summary>
+        <p class="help">People who signed in at a provider but are not on the list. Nothing here is let in — to allow someone, use Invite or Add by email.</p>
+        <ul class="rows" id="attemptList"></ul>
+      </details>
+      <div class="result" id="personResult" aria-live="polite"></div>
+    </div>
+
+    <!-- Static bearer token -->
+    <div class="card" id="tokenCard">
+      <div class="card-head">
+        <div>
+          <h2>Access token for header-based apps</h2>
+          <p class="card-sub" id="tokenStatus">Loading…</p>
+        </div>
+      </div>
+      <p class="help">For apps that let you add an <code>Authorization</code> header to the connection. Apps that sign in do not need it. Token changes apply after a restart; then update the header in your app.</p>
+      <div class="actions">
+        <button type="button" class="btn" id="tokGenerate">Generate new token</button>
+        <button type="button" class="btn" id="tokSetToggle">Use my own token</button>
+        <button type="button" class="btn danger" id="tokClear">Remove token</button>
+      </div>
+      <form class="subform inline-form" id="tokSetForm" hidden novalidate>
+        <div class="input-row">
+          <input type="password" id="tokInput" class="input mono" placeholder="Paste your token" autocomplete="new-password">
+          <button type="submit" class="btn primary">Save token</button>
+          <button type="button" class="btn" id="tokSetCancel">Cancel</button>
+        </div>
+      </form>
+      <div id="tokReveal" hidden>
+        <div class="token-box"><code class="mono" id="tokValue"></code><button type="button" class="btn sm" id="tokCopy">Copy</button></div>
+        <p class="help warn-text">Copy this token now — it will not be shown again.</p>
+      </div>
+      <div class="result" id="tokResult" aria-live="polite"></div>
+    </div>
+
+    <!-- Firewall help -->
+    <details class="card card-quiet fold" id="firewallCard">
+      <summary><h2>Firewall help</h2><span class="card-sub">Only needed if you limit who can reach this server by IP address</span></summary>
+      <div class="fold-body">
+        <p>If you restrict who can reach this server by IP address, browsers must still be able to open these paths — people sign in through them:</p>
+        <ul class="paths" id="fwPaths"></ul>
+        <p>An example rule you can adapt to your firewall:</p>
+        <pre class="code-block" id="fwExample"></pre>
+      </div>
+    </details>
+
+    <!-- Danger zone -->
+    <div class="card card-danger" id="dangerCard">
+      <h2>Reset and sign-out</h2>
+      <div class="danger-row">
+        <div>
+          <div class="row-title">Sign out everyone</div>
+          <p class="help" id="revokeHelp">Ends every app session now. Apps must sign in again.</p>
+        </div>
+        <button type="button" class="btn danger" id="revokeAll">Sign out everyone</button>
+      </div>
+      <div class="danger-row">
+        <div>
+          <div class="row-title">Reset to config file</div>
+          <p class="help">Discards the sign-in settings, apps and people saved from this page. The config file's settings apply after a restart.</p>
+        </div>
+        <button type="button" class="btn danger" id="oauthReset">Reset</button>
+      </div>
+      <div class="result" id="dangerResult" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- ═════════════ Tools ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-tools" aria-labelledby="tab-tools" tabindex="0" hidden>
+    <div class="toolbar">
+      <input type="search" id="toolFilter" class="input" placeholder="Filter tools by name or description" aria-label="Filter tools">
+      <span class="toolbar-note" id="toolSummary"></span>
+    </div>
+    <div class="notice notice-warn" id="roNotice" hidden>
+      <b>Read-only mode.</b> The server was started read-only: tools that change files are off and cannot be turned on here.
+    </div>
+    <div class="result" id="toolsResult" aria-live="polite"></div>
+    <div id="toolCats"></div>
+    <p class="empty" id="toolEmpty" hidden>No tools match this filter.</p>
+  </section>
+
+  <!-- ═════════════ Usage ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-usage" aria-labelledby="tab-usage" tabindex="0" hidden>
+    <div class="toolbar">
+      <span class="toolbar-note" id="anStatus">Loading…</span>
+      <span class="toolbar-spacer"></span>
+      <label class="inline-field">Download
+        <select id="anExport">
+          <option value="">Choose a range…</option>
           <option value="today">Today</option>
           <option value="week">Last 7 days</option>
           <option value="month">Last 30 days</option>
-          <option value="all">All</option>
+          <option value="all">Everything</option>
         </select>
-      </span>
+      </label>
+      <button type="button" class="btn" id="anRefresh">Refresh</button>
     </div>
-    <div id="anBody"><div class="feed-empty">Loading analytics…</div></div>
-  </div>
-  <!-- Activity feed -->
-  <div class="section">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px">
-      <span>Activity</span>
-      <span style="color:var(--text-dim);font-weight:400;font-size:12px">(live · redacted · newest first · last <span id="feedLimitLabel">100</span>)</span>
-      <select class="mini-select" id="feedLimit" title="Max feed entries" style="margin-left:auto" onchange="setFeedLimit(this.value)">
-        <option value="50">50</option>
-        <option value="100" selected>100</option>
-        <option value="250">250</option>
-        <option value="500">500</option>
-      </select>
+    <div class="notice notice-info" id="anHistoryNote" hidden>
+      History for today, 7 and 30 days needs file logging. <button type="button" class="link-btn" data-goto="logs">Turn it on in Logs</button>
     </div>
-    <div class="feed" id="feed"><div class="feed-empty" id="feedEmpty">Waiting for tool calls…</div></div>
-  </div>
-  <!-- MCP Authentication (Phase 4.5: relocated below the Activity feed) -->
-  <div class="section" id="authPanel">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>MCP Authentication</span>
-      <span id="authWarnIcon" style="display:none;color:var(--amber)" title="MCP auth is disabled">&#9888;</span>
-      <span id="authStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">—</span>
+    <div class="periods" id="anPeriods"></div>
+    <div class="card">
+      <h2>Where the tokens go <span class="card-sub inline">this session</span></h2>
+      <div class="split" id="anSplit"></div>
     </div>
-    <div class="auth-box">
-      <div class="auth-warn">⚠ Claude.ai web connector does not support custom Authorization headers. This token works for Claude Desktop, Claude Code, and API clients.</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
-        <button class="srv-btn" onclick="authGenerate()">Generate New Token</button>
-        <button class="srv-btn" onclick="authSetPrompt()">Set Custom Token</button>
-        <button class="srv-btn danger" onclick="authClear()">Clear Token</button>
-      </div>
-      <div id="authResult"></div>
-      <div style="font-size:12px;color:var(--text-dim)">After changing the token, restart the server for it to take effect, then update your MCP client's Authorization header to match.</div>
+    <div class="card">
+      <h2>By tool <span class="card-sub inline">this session</span></h2>
+      <div class="table-wrap" id="anToolTable"></div>
     </div>
-  </div>
-  <!-- Claude.ai OAuth (/admin/oauth — mode changes apply on restart) -->
-  <div class="section" id="oauthPanel">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>Claude.ai OAuth</span>
-      <span id="oauthStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">—</span>
+    <div class="card">
+      <h2>By folder <span class="card-sub inline">this session</span></h2>
+      <div class="table-wrap" id="anRepoTable"></div>
     </div>
-    <div class="auth-box">
-      <div class="oauth-modes">
-        <label><input type="radio" name="oauthMode" value="off" onchange="oauthModeChanged()"> Off</label>
-        <label><input type="radio" name="oauthMode" value="auto_approve" onchange="oauthModeChanged()"> Auto-approve <span class="lim-key">no login · not authentication</span></label>
-        <label><input type="radio" name="oauthMode" value="full" onchange="oauthModeChanged()"> Full <span class="lim-key">Google sign-in</span></label>
-      </div>
-      <div id="oauthFullFields" class="limits-grid">
-        <label for="oaIssuer">Public URL <span class="lim-key">issuer</span></label>
-        <input id="oaIssuer" class="mini-select oa-input" placeholder="https://your-public-host" spellcheck="false">
-        <label for="oaClientId">Google client ID</label>
-        <input id="oaClientId" class="mini-select oa-input" placeholder="….apps.googleusercontent.com" spellcheck="false">
-        <label for="oaSecret">Google client secret</label>
-        <input id="oaSecret" class="mini-select oa-input" type="password" autocomplete="new-password">
-        <label for="oaEmails">Allowed Google accounts</label>
-        <input id="oaEmails" class="mini-select oa-input" placeholder="you@gmail.com, other@example.com" spellcheck="false">
-      </div>
-      <div id="oauthHints" class="oauth-hints"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
-        <button class="srv-btn" onclick="oauthSave()">Save</button>
-        <button class="srv-btn" onclick="oauthClear()">Reset to Config</button>
-        <button class="srv-btn danger" id="oauthRevokeBtn" onclick="oauthRevokeAll()" title="Full mode only: invalidates every issued token immediately">Sign Out All Clients</button>
-      </div>
-      <div id="oauthResult"></div>
-      <div style="font-size:12px;color:var(--text-dim)">Saved to <code>surgicalfs-oauth.json</code>; mode and settings take effect after a server restart (Restart, top right). <b>Auto-approve</b> only satisfies Claude's connector check — anyone who can reach the server can connect. <b>Full</b> requires Google sign-in by an allowed account, and <code>/mcp</code> rejects requests without a valid token.</div>
-    </div>
-  </div>
-  <!-- File size limits (applied live via /admin/limits — no restart) -->
-  <div class="section" id="limitsPanel">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>File Size Limits</span>
-      <span id="limitsStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">—</span>
-    </div>
-    <div class="auth-box">
-      <div class="limits-grid">
-        <label for="limMax">All files <span class="lim-key">max_file_size</span></label>
-        <span><input id="limMax" class="mini-select lim-input" type="number" min="1" max="1024" step="any" oninput="limitsMaxChanged()"> MB</span>
-        <label for="limPdf">PDF tools <span class="lim-key">max_pdf_file_size</span></label>
-        <span>
-          <input id="limPdf" class="mini-select lim-input" type="number" min="1" max="1024" step="any"> MB
-          <label class="lim-inherit"><input type="checkbox" id="limPdfInherit" onchange="limitsInheritChanged()"> same as all files</label>
-        </span>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
-        <button class="srv-btn" onclick="limitsApply()">Apply</button>
-        <button class="srv-btn" onclick="limitsReset()">Reset to Config</button>
-      </div>
-      <div id="limitsResult"></div>
-      <div style="font-size:12px;color:var(--text-dim)">Changes take effect on the next tool call — no restart — and persist across restarts (<code>surgicalfs-limits.json</code>). Config defaults: <span id="limitsDefaults">—</span></div>
-    </div>
-  </div>
-  <!-- Tool inventory -->
-  <div class="section">
-    <div class="section-title">Tool inventory <span id="toolSummary" style="color:var(--text-muted);font-weight:400;font-size:13px"></span></div>
-    <div id="tools"></div>
-  </div>
-  <!-- Logs -->
-  <div class="section">
-    <div class="section-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>Logs</span>
-      <span id="logStatus" style="color:var(--text-dim);font-weight:400;font-size:12px">load to view</span>
-      <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
-        <select class="mini-select" id="logLines" title="Tail lines" onchange="loadLogs()">
-          <option value="50">50</option>
-          <option value="100" selected>100</option>
-          <option value="200">200</option>
-        </select>
-        <button class="srv-btn" onclick="loadLogs()">Refresh</button>
-      </span>
-    </div>
-    <div id="logBody"><div class="feed-empty">Loading logs…</div></div>
-  </div>
-  <!-- Connection trace (shown when [dashboard] tunnel_url is set) -->
-  <div class="conn-trace" id="connTrace" style="display:none"></div>
+  </section>
 
-  <div class="footer">
-    <span id="ftControlBind">control plane</span>
-    <span id="ftAuth"></span>
-    <span id="ftMode" style="display:none"></span>
-    <span id="ftConfigSource"></span>
-  </div>
-  <!-- Confirmation modal (restart / stop) -->
-  <div class="modal-overlay" id="modalOverlay" style="display:none" onclick="if(event.target===this)closeModal()">
-    <div class="modal">
-      <div class="modal-title" id="modalTitle">Confirm</div>
-      <div class="modal-body" id="modalBody"></div>
-      <div class="modal-actions">
-        <button class="srv-btn" onclick="closeModal()">Cancel</button>
-        <button class="srv-btn" id="modalConfirm">Confirm</button>
+  <!-- ═════════════ Logs ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabindex="0" hidden>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>File logging</h2>
+          <p class="card-sub" id="logState">Loading…</p>
+        </div>
+        <button type="button" class="btn" id="logToggle" hidden></button>
       </div>
+      <p class="help" id="logHelp">Writes server logs and usage history to files. Turning it on or off applies after a restart.</p>
+      <div class="result" id="logResult" aria-live="polite"></div>
+    </div>
+    <div class="card" id="logFilesCard" hidden>
+      <h2>Log files</h2>
+      <ul class="rows compact" id="logFiles"></ul>
+    </div>
+    <div class="card" id="logTailCard" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Recent entries</h2>
+          <p class="card-sub" id="logTailSub">From the newest file</p>
+        </div>
+        <div class="card-tools">
+          <label class="inline-field">Show
+            <select id="logLines">
+              <option value="50">50 lines</option>
+              <option value="100" selected>100 lines</option>
+              <option value="200">200 lines</option>
+            </select>
+          </label>
+          <button type="button" class="btn" id="logRefresh">Refresh</button>
+        </div>
+      </div>
+      <div class="log-tail" id="logTail"></div>
+    </div>
+  </section>
+
+  <!-- ═════════════ Settings ═════════════ -->
+  <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="0" hidden>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>File size limits</h2>
+          <p class="card-sub">The largest file each kind of tool will open. Changes take effect on the next tool call — no restart.</p>
+        </div>
+      </div>
+      <form id="limitsForm" novalidate>
+        <table class="limits">
+          <thead><tr><th scope="col">Files</th><th scope="col">Limit</th><th scope="col"><span class="sr-only">Follow the general limit</span></th></tr></thead>
+          <tbody>
+            <tr>
+              <th scope="row">All files</th>
+              <td><span class="num-input"><input type="number" id="limMax" class="input" min="1" max="1024" step="any" aria-label="Limit for all files in MB"><span>MB</span></span></td>
+              <td></td>
+            </tr>
+            <tr data-kind="pdf">
+              <th scope="row">PDF</th>
+              <td><span class="num-input"><input type="number" id="limPdf" class="input" min="1" max="1024" step="any" aria-label="Limit for PDF files in MB"><span>MB</span></span></td>
+              <td><label class="check"><input type="checkbox" id="limPdfSame"> Same as all files</label></td>
+            </tr>
+            <tr data-kind="image">
+              <th scope="row">Images</th>
+              <td><span class="num-input"><input type="number" id="limImage" class="input" min="1" max="1024" step="any" aria-label="Limit for images in MB"><span>MB</span></span></td>
+              <td><label class="check"><input type="checkbox" id="limImageSame"> Same as all files</label></td>
+            </tr>
+            <tr data-kind="pptx">
+              <th scope="row">PowerPoint</th>
+              <td><span class="num-input"><input type="number" id="limPptx" class="input" min="1" max="1024" step="any" aria-label="Limit for PowerPoint files in MB"><span>MB</span></span></td>
+              <td><label class="check"><input type="checkbox" id="limPptxSame"> Same as all files</label></td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="actions">
+          <button type="submit" class="btn primary">Apply</button>
+          <button type="button" class="btn" id="limReset">Reset to config file</button>
+        </div>
+        <div class="result" id="limResult" aria-live="polite"></div>
+        <p class="help" id="limSource"></p>
+        <p class="help" id="limDefaults"></p>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Dashboard</h2>
+      <div class="settings-grid">
+        <label class="field">
+          <span class="field-label">Refresh every</span>
+          <select id="refreshSelect" class="input">
+            <option value="1000">1 second</option>
+            <option value="5000" selected>5 seconds</option>
+            <option value="15000">15 seconds</option>
+            <option value="30000">30 seconds</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Live activity keeps</span>
+          <select id="feedLimit" class="input">
+            <option value="50">50 calls</option>
+            <option value="100" selected>100 calls</option>
+            <option value="250">250 calls</option>
+            <option value="500">500 calls</option>
+          </select>
+        </label>
+      </div>
+      <p class="help">Saved in this browser.</p>
+    </div>
+
+    <div class="card">
+      <h2>Server</h2>
+      <dl class="facts" id="serverFacts"></dl>
+    </div>
+  </section>
+
+</main>
+
+<!-- Confirmation dialog -->
+<div class="modal-overlay" id="modalOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalBody">
+    <h2 class="modal-title" id="modalTitle">Confirm</h2>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="modalCancel">Cancel</button>
+      <button type="button" class="btn primary" id="modalConfirm">Confirm</button>
     </div>
   </div>
-
 </div>
 
-<script>
-// The per-boot control token, template-injected by the server before serving.
-const CTL_TOKEN = '__SURGICALFS_CTL_TOKEN__';
-</script>
 <script src="/dashboard.js"></script>
 </body>
 </html>

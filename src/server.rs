@@ -3,7 +3,7 @@ use rmcp::{
     handler::server::tool::ToolCallContext,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams,
+        CallToolRequestParams, CallToolResult, Content, ListToolsResult, PaginatedRequestParams,
         ServerCapabilities, ServerInfo,
     },
     service::RequestContext,
@@ -13,11 +13,52 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::config::Config;
-use crate::errors::SurgicalError;
+use crate::errors::{SurgicalError, SurgicalResult};
 use crate::pathguard::PathGuard;
 use crate::response_budget::apply_response_budget;
 use crate::search_backend::SearchBackend;
 use crate::tools::manage::WriteSessionManager;
+use crate::tools::media::MediaReply;
+
+/// A tool call still running after this long is reported once in the log (a
+/// call cannot be cancelled from outside, so a hang must at least be visible).
+const SLOW_CALL_WARNING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Tools that triggered a slow-call warning (tests observe this).
+#[cfg(test)]
+static SLOW_CALLS_WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The armed slow-call timer of one tool call; dropping it (the call returned,
+/// failed or panicked) disarms it.
+struct SlowCallTimer(tokio::task::JoinHandle<()>);
+
+impl Drop for SlowCallTimer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Arm a timer that logs ONE warning with the tool name and the elapsed time if
+/// the call is still running after `after`. A lightweight task on the runtime;
+/// no effect on the call itself or on cancellation.
+fn arm_slow_call_warning(tool: &str, after: std::time::Duration) -> SlowCallTimer {
+    let tool = tool.to_string();
+    let start = std::time::Instant::now();
+    SlowCallTimer(tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let elapsed = start.elapsed().as_secs();
+        tracing::warn!(
+            tool = %tool,
+            elapsed_secs = elapsed,
+            "Tool call '{tool}' is still running after {elapsed} s"
+        );
+        #[cfg(test)]
+        SLOW_CALLS_WARNED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(tool);
+    }))
+}
 
 // ─── Parameter structs ──────────────────────────────────────────────────────
 
@@ -380,6 +421,65 @@ struct DocxExtractParams {
     offset: Option<u32>,
 }
 
+/// Schema for an optional non-negative integer parameter: just
+/// `{"type":["integer","null"]}`. The derived schema also carries
+/// `"format":"uint32","minimum":0`, which tool listings pay for on every
+/// conversation and no caller needs (the server rejects negatives itself).
+fn opt_uint(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": ["integer", "null"] })
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PptxInfoParams {
+    #[schemars(description = "File path")]
+    path: String,
+    #[schemars(description = "First slide (default 1)", schema_with = "opt_uint")]
+    start_slide: Option<u32>,
+    #[schemars(
+        description = "Rows per page (default 200, max 500)",
+        schema_with = "opt_uint"
+    )]
+    max_slides: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PptxExtractParams {
+    #[schemars(description = "File path")]
+    path: String,
+    #[schemars(description = "First slide (default 1)", schema_with = "opt_uint")]
+    start_slide: Option<u32>,
+    #[schemars(description = "Last slide (default: last)", schema_with = "opt_uint")]
+    end_slide: Option<u32>,
+    #[schemars(description = "Include speaker notes (default false)")]
+    include_notes: Option<bool>,
+    #[schemars(description = "Only slides containing this text (case-insensitive)")]
+    contains: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PptxImageParams {
+    #[schemars(description = "File path")]
+    path: String,
+    #[schemars(description = "Picture name from pptx_extract")]
+    name: String,
+    #[schemars(
+        description = "Longest side in px (default 1024)",
+        schema_with = "opt_uint"
+    )]
+    max_dimension: Option<u32>,
+    #[schemars(
+        description = "Crop left, px of the original (give all four crop_*)",
+        schema_with = "opt_uint"
+    )]
+    crop_x: Option<u32>,
+    #[schemars(description = "Crop top", schema_with = "opt_uint")]
+    crop_y: Option<u32>,
+    #[schemars(description = "Crop width", schema_with = "opt_uint")]
+    crop_width: Option<u32>,
+    #[schemars(description = "Crop height", schema_with = "opt_uint")]
+    crop_height: Option<u32>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct XlsxInfoParams {
     #[schemars(description = "Path to .xlsx/.xls/.ods file")]
@@ -426,6 +526,30 @@ struct ReadTextFileParams {
     head: Option<u32>,
     #[schemars(description = "Return last N lines")]
     tail: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadMediaFileParams {
+    #[schemars(description = "File path")]
+    path: String,
+    #[schemars(
+        description = "Longest side in px (default 1024)",
+        schema_with = "opt_uint"
+    )]
+    max_dimension: Option<u32>,
+    #[schemars(description = "Metadata only, no picture")]
+    info_only: Option<bool>,
+    #[schemars(
+        description = "Crop left, px of the original (give all four crop_*)",
+        schema_with = "opt_uint"
+    )]
+    crop_x: Option<u32>,
+    #[schemars(description = "Crop top", schema_with = "opt_uint")]
+    crop_y: Option<u32>,
+    #[schemars(description = "Crop width", schema_with = "opt_uint")]
+    crop_width: Option<u32>,
+    #[schemars(description = "Crop height", schema_with = "opt_uint")]
+    crop_height: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -569,6 +693,40 @@ impl SurgicalFsServer {
                 apply_response_budget(text, &self.config.response_budget)
             }
             Err(e) => e.0.to_json(),
+        }
+    }
+    /// For tools that already return compact, line-oriented JSON (the PowerPoint
+    /// text tools): no pretty-printing, just the response budget as a safety net —
+    /// those tools page themselves, so a reply normally fits and is cut, if ever,
+    /// at a record boundary. Errors keep the structured-error JSON convention.
+    fn compact_budget(&self, result: Result<String, SurgicalError>) -> String {
+        match result {
+            Ok(text) => apply_response_budget(text, &self.config.response_budget),
+            Err(e) => e.0.to_json(),
+        }
+    }
+
+    /// Turn an image-producing tool's result into an MCP result: a compact JSON
+    /// text block of metadata, plus - unless `info_only` - a real `image` content
+    /// block the client can show a vision model. The picture deliberately
+    /// BYPASSES the text response budget (it is bounded by the image output budget
+    /// instead; base64 inside a budgeted text block would be cut off mid-data).
+    /// SVG comes back as ordinary budgeted text. Errors keep the existing
+    /// convention: the structured error JSON as a text block.
+    fn media_result(&self, result: SurgicalResult<MediaReply>) -> CallToolResult {
+        match result {
+            Ok(MediaReply::Image { meta, image }) => {
+                let text = apply_response_budget(meta, &self.config.response_budget);
+                let mut content = vec![Content::text(text)];
+                if let Some(img) = image {
+                    content.push(Content::image(img.base64(), img.mime));
+                }
+                CallToolResult::success(content)
+            }
+            Ok(MediaReply::Text(json)) => CallToolResult::success(vec![Content::text(
+                apply_response_budget(json, &self.config.response_budget),
+            )]),
+            Err(e) => CallToolResult::success(vec![Content::text(e.0.to_json())]),
         }
     }
 }
@@ -995,10 +1153,60 @@ impl SurgicalFsServer {
         ))
     }
 
+    #[tool(
+        description = "PowerPoint overview: slide count and one row per slide (title, text and notes length, pictures). Use it to choose slides for pptx_extract."
+    )]
+    fn pptx_info(&self, Parameters(p): Parameters<PptxInfoParams>) -> String {
+        self.compact_budget(crate::tools::pptx::pptx_info(
+            &self.path_guard,
+            &self.config,
+            &p.path,
+            p.start_slide,
+            p.max_slides,
+        ))
+    }
+
+    #[tool(
+        description = "Text of PowerPoint slides. Pass a slide range and/or contains to fetch only what you need; returns what fits the response budget plus next_slide."
+    )]
+    fn pptx_extract(&self, Parameters(p): Parameters<PptxExtractParams>) -> String {
+        let req = crate::tools::pptx::ExtractRequest {
+            start_slide: p.start_slide,
+            end_slide: p.end_slide,
+            include_notes: p.include_notes,
+            contains: p.contains,
+        };
+        self.compact_budget(crate::tools::pptx::pptx_extract(
+            &self.path_guard,
+            &self.config,
+            &p.path,
+            &req,
+        ))
+    }
+
+    #[tool(
+        description = "View one picture from a PowerPoint (name from pptx_extract). Same options as read_media_file."
+    )]
+    fn pptx_image(&self, Parameters(p): Parameters<PptxImageParams>) -> CallToolResult {
+        self.media_result(crate::tools::pptx::pptx_image(
+            &self.path_guard,
+            &self.config,
+            &p.path,
+            &p.name,
+            p.max_dimension,
+            crate::tools::media::CropArgs {
+                x: p.crop_x,
+                y: p.crop_y,
+                width: p.crop_width,
+                height: p.crop_height,
+            },
+        ))
+    }
+
     // ── Spreadsheet Operations ──
 
     #[tool(
-        description = "Get spreadsheet structure: sheet names and dimensions. Supports .xlsx, .xls, .ods."
+        description = "Get spreadsheet structure: sheet names and dimensions. Supports .xlsx, .xlsb (.xls, .ods only if enabled)."
     )]
     fn xlsx_info(&self, Parameters(p): Parameters<XlsxInfoParams>) -> String {
         self.budget(crate::tools::spreadsheet::xlsx_info(
@@ -1062,12 +1270,21 @@ impl SurgicalFsServer {
     }
 
     #[tool(
-        description = "Read a binary media file and return base64-encoded data with MIME type. Supports PNG, JPEG, GIF, WebP, BMP, SVG."
+        description = "View an image (PNG, JPEG, GIF, WebP, BMP; SVG as text). Cost grows with pixel area: start with the default or info_only, then crop_* to zoom into a region."
     )]
-    fn read_media_file(&self, Parameters(p): Parameters<PathParam>) -> String {
-        self.budget(crate::tools::compat::read_media_file(
+    fn read_media_file(&self, Parameters(p): Parameters<ReadMediaFileParams>) -> CallToolResult {
+        self.media_result(crate::tools::compat::read_media_file(
             &self.path_guard,
+            &self.config,
             &p.path,
+            p.max_dimension,
+            p.info_only,
+            crate::tools::media::CropArgs {
+                x: p.crop_x,
+                y: p.crop_y,
+                width: p.crop_width,
+                height: p.crop_height,
+            },
         ))
     }
 
@@ -1195,10 +1412,30 @@ impl SurgicalFsServer {
     }
 }
 
+/// Length in bytes of `value` serialized as JSON, counted without building the
+/// string: tool results can now carry a ~1 MB base64 image, and this runs on the
+/// event path whenever the dashboard is watching. The image data itself is never
+/// copied into the event (only this length is).
+fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 impl ServerHandler for SurgicalFsServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("SurgicalFS — high-performance filesystem MCP server. Provides surgical, token-efficient file operations, search, JSON/CSV/XLSX/PDF/DOCX processing, and context-aware write strategies.")
+            .with_instructions("SurgicalFS — high-performance filesystem MCP server. Provides surgical, token-efficient file operations, search, JSON/CSV/XLSX/PDF/DOCX/PPTX processing, image viewing, and context-aware write strategies.")
     }
 
     async fn list_tools(
@@ -1272,6 +1509,7 @@ impl ServerHandler for SurgicalFsServer {
         let start = std::time::Instant::now();
 
         let tcc = ToolCallContext::new(self, request, context);
+        let slow_call_timer = arm_slow_call_warning(&tool_name, SLOW_CALL_WARNING);
         // Tool bodies are synchronous blocking `std::fs` work (DEC-DRAFT-T,
         // refining DEC-DRAFT-O). Run them on a thread Tokio knows is blocking so
         // a slow/wedged syscall cannot starve the async workers (which would also
@@ -1298,6 +1536,8 @@ impl ServerHandler for SurgicalFsServer {
             })
         });
 
+        drop(slow_call_timer);
+
         // Metrics are always recorded. NOTE: `success` reflects the protocol-level
         // Result, not tool-level success — tool bodies return `String` and surface
         // their own errors as a *successful* CallToolResult whose JSON body carries
@@ -1315,10 +1555,7 @@ impl ServerHandler for SurgicalFsServer {
         if self.shared.event_bus.receiver_count() > 0 {
             // Actual serialized JSON length (not Debug-format), matching what the
             // HTTP client receives and what the analytics path measures (Phase 2).
-            let result_size = result
-                .as_ref()
-                .map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0))
-                .unwrap_or(0);
+            let result_size = result.as_ref().map(serialized_len).unwrap_or(0);
             let _ = self
                 .shared
                 .event_bus
@@ -1332,5 +1569,261 @@ impl ServerHandler for SurgicalFsServer {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::media::testutil as img;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-server-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn server_for(dir: &std::path::Path) -> SurgicalFsServer {
+        let dirs = vec![dir.to_string_lossy().to_string()];
+        let cfg = Config::from_directories(dirs.clone()).unwrap();
+        let guard = PathGuard::new(&dirs, false, 5_242_880).unwrap();
+        SurgicalFsServer::new(cfg, guard)
+    }
+
+    /// The `#[tool]` router and the config's category table must list exactly the
+    /// same tools — a tool in only one of them is invisible or un-toggleable.
+    #[test]
+    fn tool_router_matches_the_config_inventory() {
+        let dir = temp_dir("inventory");
+        let server = server_for(&dir);
+        let mut routed: Vec<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        routed.sort();
+        let mut configured = crate::config::all_tool_names();
+        configured.sort();
+        assert_eq!(routed, configured);
+        assert_eq!(routed.len(), 50);
+        for t in ["pptx_info", "pptx_extract", "pptx_image", "read_media_file"] {
+            assert!(routed.contains(&t.to_string()), "{t} not registered");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The image and PowerPoint tools advertise their parameters in the tool schema,
+    /// and keep descriptions short (they are sent to the model in every
+    /// conversation).
+    #[test]
+    fn media_tool_schemas_expose_the_parameters_and_stay_short() {
+        let dir = temp_dir("schema");
+        let server = server_for(&dir);
+        let tools = server.tool_router.list_all();
+        let props = |name: &str| -> Vec<String> {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let mut k: Vec<String> = tool.input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            k.sort();
+            k
+        };
+        let crop = ["crop_height", "crop_width", "crop_x", "crop_y"];
+        let sorted = |mut v: Vec<&str>| -> Vec<String> {
+            v.sort_unstable();
+            v.into_iter().map(String::from).collect()
+        };
+        assert_eq!(
+            props("read_media_file"),
+            sorted([&["info_only", "max_dimension", "path"][..], &crop].concat())
+        );
+        assert_eq!(
+            props("pptx_image"),
+            sorted([&["max_dimension", "name", "path"][..], &crop].concat())
+        );
+        assert_eq!(
+            props("pptx_info"),
+            sorted(vec!["max_slides", "path", "start_slide"])
+        );
+        assert_eq!(
+            props("pptx_extract"),
+            sorted(vec![
+                "contains",
+                "end_slide",
+                "include_notes",
+                "path",
+                "start_slide"
+            ])
+        );
+
+        // Short descriptions.
+        let mut total = 0;
+        for name in ["read_media_file", "pptx_info", "pptx_extract", "pptx_image"] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let desc = tool.description.as_deref().unwrap_or("");
+            assert!(
+                (20..=200).contains(&desc.len()),
+                "{name}: {} chars",
+                desc.len()
+            );
+            total += desc.len();
+            for (pname, p) in tool.input_schema["properties"].as_object().unwrap() {
+                let d = p["description"].as_str().unwrap_or("");
+                assert!(d.len() <= 70, "{name}.{pname}: {} chars: {d}", d.len());
+                // Integer params carry no format/minimum noise in the listing.
+                if p["type"] == serde_json::json!(["integer", "null"]) {
+                    assert!(
+                        p.get("format").is_none() && p.get("minimum").is_none(),
+                        "{name}.{pname}: {p}"
+                    );
+                }
+                total += d.len();
+            }
+        }
+        assert!(total <= 1_200, "descriptions total {total} chars");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_call_is_reported_once_and_a_finished_one_never() {
+        let warned = |tool: &str| {
+            SLOW_CALLS_WARNED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| *t == tool)
+                .count()
+        };
+        // Still running past the threshold: exactly one warning.
+        let slow = arm_slow_call_warning("probe_slow_tool", std::time::Duration::from_millis(20));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(warned("probe_slow_tool"), 1);
+        drop(slow);
+        // Finished before the threshold: the timer is disarmed, no warning.
+        let quick =
+            arm_slow_call_warning("probe_quick_tool", std::time::Duration::from_millis(200));
+        drop(quick);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(warned("probe_quick_tool"), 0);
+    }
+
+    /// `media_result` builds the MCP shape: metadata text first, then a real
+    /// `{"type":"image","data":…,"mimeType":…}` block that bypasses the text budget.
+    #[test]
+    fn media_result_emits_text_then_a_real_image_block() {
+        let dir = temp_dir("mediares");
+        let mut server = server_for(&dir);
+        // A text budget far smaller than the picture: the image must not be cut.
+        server.config.response_budget.max_response_bytes = 400;
+        let png = img::png(&img::noisy(64, 64)); // ~12 KB, base64 ~16 KB
+        let path = dir.join("p.png");
+        std::fs::write(&path, &png).unwrap();
+
+        let result = server.media_result(crate::tools::compat::read_media_file(
+            &server.path_guard,
+            &server.config,
+            &path.to_string_lossy(),
+            None,
+            None,
+            crate::tools::media::CropArgs::default(),
+        ));
+        let v = serde_json::to_value(&result).unwrap();
+        let content = v["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{v}");
+        assert_eq!(content[0]["type"], "text");
+        let meta: serde_json::Value =
+            serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["format"], "png");
+        assert_eq!(meta["width"], 64);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        let b64 = content[1]["data"].as_str().unwrap();
+        assert!(
+            b64.len() > 400,
+            "the image bypasses the 400-byte text budget"
+        );
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(decoded, png);
+        assert_eq!(v["isError"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_result_info_only_error_and_svg_shapes() {
+        let dir = temp_dir("mediashapes");
+        let server = server_for(&dir);
+        let png = dir.join("a.png");
+        std::fs::write(&png, img::png(&img::gradient(20, 10))).unwrap();
+
+        // info_only: exactly one (text) block, no image.
+        let r = server.media_result(crate::tools::compat::read_media_file(
+            &server.path_guard,
+            &server.config,
+            &png.to_string_lossy(),
+            None,
+            Some(true),
+            crate::tools::media::CropArgs::default(),
+        ));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["content"].as_array().unwrap().len(), 1);
+        assert_eq!(v["content"][0]["type"], "text");
+
+        // Error: structured error JSON as text (today's convention), no image.
+        let r = server.media_result(crate::tools::compat::read_media_file(
+            &server.path_guard,
+            &server.config,
+            &dir.join("missing.png").to_string_lossy(),
+            None,
+            None,
+            crate::tools::media::CropArgs::default(),
+        ));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["content"].as_array().unwrap().len(), 1);
+        let err: serde_json::Value =
+            serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "FILE_NOT_FOUND");
+
+        // SVG: budgeted text, no image block.
+        let svg = dir.join("v.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>"#,
+        )
+        .unwrap();
+        let r = server.media_result(crate::tools::compat::read_media_file(
+            &server.path_guard,
+            &server.config,
+            &svg.to_string_lossy(),
+            None,
+            None,
+            crate::tools::media::CropArgs::default(),
+        ));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["content"].as_array().unwrap().len(), 1);
+        assert!(v["content"][0]["text"].as_str().unwrap().contains("<svg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialized_len_matches_to_string_without_allocating_it() {
+        let value = serde_json::json!({"a": "x".repeat(1000), "b": [1, 2, 3], "c": "é"});
+        assert_eq!(
+            serialized_len(&value),
+            serde_json::to_string(&value).unwrap().len()
+        );
     }
 }

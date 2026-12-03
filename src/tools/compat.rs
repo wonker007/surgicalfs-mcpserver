@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::encoding;
 use crate::errors::{ErrorCode, SurgicalError, SurgicalResult};
 use crate::pathguard::PathGuard;
+use crate::tools::media::{self, CropArgs, ImageOptions, MediaReply};
 use serde_json::json;
 use std::fs;
 use walkdir::WalkDir;
@@ -93,45 +94,33 @@ pub fn read_text_file(
     Ok(json!(text))
 }
 
-/// Read a binary media file and return base64-encoded data (default server: `read_media_file`).
-pub fn read_media_file(path_guard: &PathGuard, path: &str) -> SurgicalResult<serde_json::Value> {
-    use base64::Engine;
-
+/// Read an image and prepare it for an MCP client (default server: `read_media_file`).
+///
+/// The result is an image the model can actually see: the original bytes when they
+/// are already model-sized, else a (cropped and) downscaled / re-encoded copy within
+/// the output budget (see `tools::media`). `info_only` returns just the metadata,
+/// `crop` selects a region of the original, SVG comes back as text. Size is checked
+/// against `max_image_file_size`.
+pub fn read_media_file(
+    path_guard: &PathGuard,
+    config: &Config,
+    path: &str,
+    max_dimension: Option<u32>,
+    info_only: Option<bool>,
+    crop: CropArgs,
+) -> SurgicalResult<MediaReply> {
     let canonical = path_guard.validate(path)?;
-    path_guard.check_size(&canonical)?;
-
-    let ext = canonical
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    let mime_type = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        _ => {
-            return Err(SurgicalError::new(
-                ErrorCode::BinaryFile,
-                format!("Unsupported media format '.{}'", ext),
-                "Supported formats: PNG, JPEG, GIF, WebP, BMP, SVG.",
-            ));
-        }
-    };
-
-    let bytes = fs::read(&canonical).map_err(|e| SurgicalError::io_error(&e, "Read failed"))?;
-    let size = bytes.len();
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-
-    Ok(json!({
-        "path": canonical.display().to_string(),
-        "mime_type": mime_type,
-        "data_base64": data_base64,
-        "size_bytes": size,
-    }))
+    // Bad parameters fail before the file is read.
+    let opts = ImageOptions::resolve(max_dimension, info_only, crop, &config.defaults)?
+        .with_text_budget(config.response_budget.max_response_bytes);
+    path_guard.check_image_size(&canonical)?;
+    let bytes = media::read_file_bounded(
+        &canonical,
+        path_guard.effective_image_limit(),
+        "max_image_file_size",
+    )?;
+    let ext = canonical.extension().and_then(|e| e.to_str());
+    media::reply_from_bytes(&bytes, ext, &opts)
 }
 
 /// Read multiple files in a single call (default server: `read_multiple_files`).
@@ -642,7 +631,10 @@ mod tests {
                 follow_symlinks: false,
                 max_file_size: 5_242_880,
                 max_pdf_file_size: None,
+                max_image_file_size: None,
+                max_pptx_file_size: None,
                 read_only: false,
+                allow_legacy_spreadsheets: false,
             },
             search: Default::default(),
             defaults: Default::default(),
@@ -805,27 +797,231 @@ mod tests {
         fs::remove_file(&p1).ok();
     }
 
+    /// Unique temp file name per test (tests run in parallel in one directory).
+    fn media_tmp(tag: &str, ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "surgicalfs_media_{tag}_{}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    /// `read_media_file` with default options and no crop.
+    fn read_default(
+        guard: &PathGuard,
+        config: &Config,
+        path: &std::path::Path,
+    ) -> SurgicalResult<MediaReply> {
+        read_media_file(
+            guard,
+            config,
+            &path.to_string_lossy(),
+            None,
+            None,
+            CropArgs::default(),
+        )
+    }
+
+    /// Unwrap an image reply into (parsed metadata, picture).
+    fn image_reply(
+        r: SurgicalResult<MediaReply>,
+    ) -> (serde_json::Value, Option<media::EncodedImage>) {
+        match r.unwrap() {
+            MediaReply::Image { meta, image } => (serde_json::from_str(&meta).unwrap(), image),
+            other => panic!("expected an image reply, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_read_media_file_png() {
         let guard = test_guard();
-        let path = std::env::temp_dir().join("surgicalfs_media.png");
-        // Minimal 1x1 PNG
-        let png_bytes: Vec<u8> = vec![
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-            0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63,
-            0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
+        let config = test_config();
+        let path = media_tmp("png", "png");
+        // A 1x1 PNG. (The old hand-typed bytes here had a bad IDAT checksum, which
+        // never mattered while the file was only base64-encoded; it is decoded now.)
+        let png_bytes = media::testutil::png(&media::testutil::gradient(1, 1));
         fs::write(&path, &png_bytes).unwrap();
 
-        let result = read_media_file(&guard, &path.to_string_lossy()).unwrap();
-        assert_eq!(result["mime_type"], "image/png");
-        assert!(!result["data_base64"].as_str().unwrap().is_empty());
-        assert_eq!(result["size_bytes"], png_bytes.len());
+        let (meta, image) = image_reply(read_default(&guard, &config, &path));
+        assert_eq!(meta["format"], "png");
+        assert_eq!(meta["size_bytes"], png_bytes.len());
+        // No echo of what the caller sent or the image block carries.
+        assert!(meta.get("path").is_none() && meta.get("mime_type").is_none());
+        let image = image.expect("picture block");
+        assert_eq!(image.mime, "image/png");
+        assert_eq!(image.data, png_bytes, "tiny PNG passes through unchanged");
+        assert!(!image.base64().is_empty());
 
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_read_media_file_detects_format_from_bytes_not_extension() {
+        let guard = test_guard();
+        let config = test_config();
+        // JPEG bytes in a file named .png, and PNG bytes with no extension at all.
+        let jpg = media_tmp("liar", "png");
+        fs::write(
+            &jpg,
+            media::testutil::jpeg(&media::testutil::gradient(30, 20), 80),
+        )
+        .unwrap();
+        let noext =
+            std::env::temp_dir().join(format!("surgicalfs_media_noext_{}", std::process::id()));
+        fs::write(
+            &noext,
+            media::testutil::png(&media::testutil::gradient(30, 20)),
+        )
+        .unwrap();
+
+        let (meta, image) = image_reply(read_default(&guard, &config, &jpg));
+        assert_eq!(meta["format"], "jpeg");
+        assert_eq!(image.unwrap().mime, "image/jpeg");
+        let (meta, _) = image_reply(read_default(&guard, &config, &noext));
+        assert_eq!(meta["format"], "png");
+
+        fs::remove_file(&jpg).ok();
+        fs::remove_file(&noext).ok();
+    }
+
+    #[test]
+    fn test_read_media_file_info_only_max_dimension_and_crop() {
+        let guard = test_guard();
+        let config = test_config();
+        let path = media_tmp("dims", "png");
+        fs::write(
+            &path,
+            media::testutil::png(&media::testutil::gradient(300, 150)),
+        )
+        .unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let (meta, image) = image_reply(read_media_file(
+            &guard,
+            &config,
+            &p,
+            None,
+            Some(true),
+            CropArgs::default(),
+        ));
+        assert!(image.is_none(), "info_only returns no picture");
+        assert!(meta.get("returned").is_none());
+        assert_eq!(meta["width"], 300);
+
+        // max_dimension below the floor is clamped to 64.
+        let (meta, _) = image_reply(read_media_file(
+            &guard,
+            &config,
+            &p,
+            Some(1),
+            None,
+            CropArgs::default(),
+        ));
+        assert_eq!(meta["returned"], serde_json::json!([64, 32]));
+
+        // A crop is passed through to the pipeline and reported (clamped).
+        let (meta, image) = image_reply(read_media_file(
+            &guard,
+            &config,
+            &p,
+            None,
+            None,
+            CropArgs {
+                x: Some(250),
+                y: Some(0),
+                width: Some(100),
+                height: Some(40),
+            },
+        ));
+        assert_eq!(meta["crop"], serde_json::json!([250, 0, 50, 40]));
+        assert_eq!(meta["returned"], serde_json::json!([50, 40]));
+        assert!(image.is_some());
+
+        // A partial crop fails before any file work, with a clear error.
+        let err = read_media_file(
+            &guard,
+            &config,
+            &p,
+            None,
+            None,
+            CropArgs {
+                x: Some(1),
+                ..CropArgs::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::InvalidParam);
+
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_read_media_file_enforces_image_size_limit_and_path_guard() {
+        let config = test_config();
+        let path = media_tmp("big", "png");
+        let png = media::testutil::png(&media::testutil::noisy(64, 64)); // ~12 KB
+        fs::write(&path, &png).unwrap();
+
+        // Image limit below the file size: rejected, error names the image key —
+        // even though the general limit would allow it.
+        let tight = test_guard().with_max_image_file_size(Some(1_000));
+        let err = read_default(&tight, &config, &path).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::FileTooLarge);
+        assert!(
+            err.0.suggestion.contains("max_image_file_size"),
+            "{}",
+            err.0.suggestion
+        );
+
+        // The image override can also be ABOVE the general limit.
+        let strict_general = PathGuard::new(
+            &[std::env::temp_dir().to_string_lossy().to_string()],
+            false,
+            1_000,
+        )
+        .unwrap()
+        .with_max_image_file_size(Some(5_000_000));
+        assert!(read_default(&strict_general, &config, &path).is_ok());
+
+        // Outside the allowlist: path denied before any read.
+        let other =
+            std::env::temp_dir().join(format!("surgicalfs_media_denied_{}", std::process::id()));
+        fs::create_dir_all(&other).unwrap();
+        let outside_guard =
+            PathGuard::new(&[other.to_string_lossy().to_string()], false, 5_242_880).unwrap();
+        let err = read_default(&outside_guard, &config, &path).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::PathDenied);
+
+        fs::remove_file(&path).ok();
+        fs::remove_dir_all(&other).ok();
+    }
+
+    #[test]
+    fn test_read_media_file_rejects_non_images_and_serves_svg_as_text() {
+        let guard = test_guard();
+        let config = test_config();
+        let txt = media_tmp("fake", "png");
+        fs::write(&txt, b"definitely not a png").unwrap();
+        let err = read_default(&guard, &config, &txt).unwrap_err();
+        assert_eq!(err.0.code, ErrorCode::BinaryFile);
+        assert!(err.0.suggestion.contains("PNG"));
+
+        let svg = media_tmp("vector", "svg");
+        fs::write(
+            &svg,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>"#,
+        )
+        .unwrap();
+        match read_default(&guard, &config, &svg).unwrap() {
+            MediaReply::Text(json) => {
+                let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(v["format"], "svg");
+                assert!(v["content"].as_str().unwrap().contains("<circle"));
+            }
+            other => panic!("SVG must come back as text, got {other:?}"),
+        }
+
+        fs::remove_file(&txt).ok();
+        fs::remove_file(&svg).ok();
     }
 
     #[test]

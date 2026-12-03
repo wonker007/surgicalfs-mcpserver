@@ -396,28 +396,79 @@ mod tests {
     /// Full-mode OAuth guard: no/garbage token → 401 + WWW-Authenticate
     /// pointing at the PRM; a valid issued token passes; an empty static token
     /// does NOT open /mcp; a configured static token still works; a token whose
-    /// subject is no longer allowlisted is rejected.
+    /// identity is not on the live list (or whose client is unknown) is rejected.
     #[tokio::test(flavor = "multi_thread")]
     async fn full_oauth_guard_on_mcp() {
         let settings = crate::state::OAuthSettings {
             mode: "full".into(),
             issuer: "https://mcp.example.com".into(),
-            google_client_id: "gid".into(),
-            google_client_secret: "gsecret".into(),
-            allowed_emails: vec!["me@example.com".into()],
+            providers: vec![crate::state::ProviderSettings {
+                id: "idp".into(),
+                kind: "oidc".into(),
+                issuer: "https://idp.example.com".into(),
+                client_id: "cid-at-idp".into(),
+                client_secret: "fake-secret".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            identities: vec![crate::state::IdentityEntry {
+                provider: "idp".into(),
+                email: Some("me@example.com".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
         };
         let guard = std::sync::Arc::new(crate::oauth::full::FullState::new(
             &settings,
             crate::oauth::store::Store::in_memory(),
+            std::sync::Arc::new(crate::oauth::policy::Policy::from_settings(&settings)),
         ));
-        let (good, _) =
+        assert!(guard.misconfigured().is_none());
+        let (cid, _) = guard
+            .store
+            .register_client(
+                vec!["http://127.0.0.1/cb".into()],
+                "App".into(),
+                "none".into(),
+            )
+            .unwrap();
+        let who = |email: &str| crate::oauth::store::TokenIdentity {
+            pid: "idp".into(),
+            uiss: "https://idp.example.com".into(),
+            sub: format!("sub-{email}"),
+            email: email.into(),
+        };
+        let aud = "https://mcp.example.com/mcp";
+        let ruri = "http://127.0.0.1/cb";
+        // A real issuance (establishes the client, binds the redirect URI).
+        let good = guard
+            .store
+            .issue_tokens(
+                &who("me@example.com"),
+                &cid,
+                ruri,
+                aud,
+                None,
+                guard.store.epoch(),
+            )
+            .unwrap()
+            .access_token;
+        let (stranger, _) = guard
+            .store
+            .mint_access_token(&who("x@example.com"), &cid, ruri, aud);
+        let (unknown_client, _) =
             guard
                 .store
-                .mint_access_token("me@example.com", "cid", "https://mcp.example.com/mcp");
-        let (stranger, _) =
-            guard
-                .store
-                .mint_access_token("x@example.com", "cid", "https://mcp.example.com/mcp");
+                .mint_access_token(&who("me@example.com"), "not-registered", ruri, aud);
+        let body0 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (mut st0, _rs0) = build_state("").await;
+        st0.oauth_guard = Some(guard.clone());
+        assert_eq!(
+            call(&st0, Some(&format!("Bearer {unknown_client}")), body0)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
 
         let (mut state, _rs) = build_state("").await;
@@ -571,5 +622,279 @@ mod tests {
         let (st, v) = call(&state, Some("Bearer s3cret"), list).await;
         assert_eq!(st, StatusCode::OK);
         assert!(v["result"]["tools"].is_array());
+    }
+
+    // ── Image / PowerPoint results over the real /mcp handler ──
+
+    /// A unique file under the temp dir (the test server allowlists the temp dir).
+    fn tmp_file(tag: &str, ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sfs-handler-{tag}-{}.{ext}", std::process::id()))
+    }
+
+    fn tools_call(name: &str, args: Value) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string()
+    }
+
+    /// Acceptance: `tools/call read_media_file` over HTTP returns the JSON-RPC result
+    /// with a REAL image content block alongside the metadata text, the image is a
+    /// valid picture of the reported size, and analytics counts the image payload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_media_file_over_http_returns_an_image_content_block() {
+        let (state, _rs) = build_state("").await;
+        // A dashboard-style subscriber, to prove the activity event never carries
+        // the image data.
+        let mut events = state.server.shared().event_bus.subscribe();
+        let path = tmp_file("img", "png");
+        // 3000x2000 noisy PNG would be heavy; a 1200x800 gradient needs downscaling
+        // with max_dimension 300 and stays small enough for the 1 MiB test reader.
+        let big = crate::tools::media::testutil::gradient(1200, 800);
+        std::fs::write(&path, crate::tools::media::testutil::png(&big)).unwrap();
+
+        let (st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_media_file",
+                serde_json::json!({"path": path.to_string_lossy(), "max_dimension": 300}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let content = v["result"]["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 2, "metadata text + image: {v}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        let data = content[1]["data"].as_str().unwrap();
+        // The documented acceptance output (truncated):
+        eprintln!(
+            "HTTP result (truncated): {{\"type\":\"image\",\"data\":\"{}...\",\"mimeType\":{}}}",
+            &data[..40],
+            content[1]["mimeType"]
+        );
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let decoded = image::load_from_memory(&bytes).expect("a valid image");
+        assert_eq!((decoded.width(), decoded.height()), (300, 200));
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        // Minimal metadata: format + original size + returned size, nothing echoed.
+        assert_eq!(meta["format"], "png");
+        assert_eq!(
+            (meta["width"].as_u64(), meta["height"].as_u64()),
+            (Some(1200), Some(800))
+        );
+        assert_eq!(meta["returned"], serde_json::json!([300, 200]));
+        let mut keys: Vec<&str> = meta
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["format", "height", "returned", "size_bytes", "width"]
+        );
+        assert_eq!(v["result"]["isError"], false);
+
+        // The /events activity event carries only the size, never the picture.
+        let ev = events.try_recv().expect("a tool_call event was emitted");
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            ev_json.contains("\"tool\":\"read_media_file\""),
+            "{ev_json}"
+        );
+        assert!(
+            !ev_json.contains(&data[..64]),
+            "image data leaked into the event"
+        );
+        assert!(
+            ev_json.len() < 1_000,
+            "event should be tiny: {} bytes",
+            ev_json.len()
+        );
+        match ev {
+            crate::shared::ActivityEvent::ToolCall { result_size, .. } => assert!(
+                result_size >= data.len(),
+                "result_size {result_size} must count the image payload ({})",
+                data.len()
+            ),
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        // Analytics measured the whole serialized response, image included.
+        let totals = state.server.shared().analytics.session_totals();
+        assert!(
+            totals.content_bytes >= data.len() as u64,
+            "analytics counted {} bytes, image alone is {}",
+            totals.content_bytes,
+            data.len()
+        );
+
+        // crop_* over HTTP: a 200x100 region of the original at full detail.
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_media_file",
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "crop_x": 100, "crop_y": 50, "crop_width": 200, "crop_height": 100
+                }),
+            ),
+        )
+        .await;
+        let content = v["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["crop"], serde_json::json!([100, 50, 200, 100]));
+        assert_eq!(meta["returned"], serde_json::json!([200, 100]));
+        // A partial crop is a structured INVALID_PARAM error.
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_media_file",
+                serde_json::json!({"path": path.to_string_lossy(), "crop_x": 1}),
+            ),
+        )
+        .await;
+        let err: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "INVALID_PARAM");
+
+        // info_only over HTTP: no image block.
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_media_file",
+                serde_json::json!({"path": path.to_string_lossy(), "info_only": true}),
+            ),
+        )
+        .await;
+        assert_eq!(v["result"]["content"].as_array().unwrap().len(), 1);
+
+        // A corrupt file: structured error as text, still HTTP 200, no image.
+        std::fs::write(&path, &crate::tools::media::testutil::png(&big)[..500]).unwrap();
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_media_file",
+                serde_json::json!({"path": path.to_string_lossy()}),
+            ),
+        )
+        .await;
+        let content = v["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        let err: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "IMAGE_PARSE_ERROR");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The three PowerPoint tools are listed and callable over HTTP; `pptx_image`
+    /// returns an image block for a picture embedded in a deck built in the test.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pptx_tools_work_over_http() {
+        use crate::tools::pptx::testutil as deck;
+        let (state, _rs) = build_state("").await;
+
+        let (_st, v) = call(
+            &state,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        let names: Vec<&str> = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 50, "{names:?}");
+        for t in ["pptx_info", "pptx_extract", "pptx_image"] {
+            assert!(names.contains(&t), "{t} not listed");
+        }
+
+        let png =
+            crate::tools::media::testutil::png(&crate::tools::media::testutil::gradient(40, 30));
+        let path = tmp_file("deck", "pptx");
+        std::fs::write(&path, deck::sample_deck(&png)).unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call("pptx_info", serde_json::json!({"path": p})),
+        )
+        .await;
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        let info: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(info["slide_count"], 2);
+        assert_eq!(
+            info["columns"],
+            serde_json::json!(["slide", "title", "text_chars", "notes_chars", "pictures"])
+        );
+        assert_eq!(info["rows"][0][1], "Welcome to the deck");
+        assert!(!text.contains("  "), "compact, no indentation: {text}");
+
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "pptx_extract",
+                serde_json::json!({"path": p, "start_slide": 1, "end_slide": 1}),
+            ),
+        )
+        .await;
+        let ex_text = v["result"]["content"][0]["text"].as_str().unwrap();
+        let ex: Value = serde_json::from_str(ex_text).unwrap();
+        assert_eq!(ex["slides"][0]["pictures"][0]["name"], "image1.png");
+        assert!(ex["slides"][0]["pictures"][0]["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            ex_text.lines().count(),
+            3,
+            "header, one slide, closing: {ex_text}"
+        );
+
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "pptx_image",
+                serde_json::json!({"path": p, "name": "image1.png"}),
+            ),
+        )
+        .await;
+        let content = v["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        // The meta text is minimal: no path, no name.
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(meta.get("path").is_none() && meta.get("name").is_none());
+        assert_eq!(meta["format"], "png");
+
+        // The full ppt/media/ form is still accepted.
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "pptx_image",
+                serde_json::json!({"path": p, "name": "ppt/media/image1.png"}),
+            ),
+        )
+        .await;
+        assert_eq!(v["result"]["content"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -22,8 +22,8 @@ pub struct WriteSession {
 /// Session manager for chunked writes. State is stored on disk under
 /// %TEMP%/surgicalfs-sessions/ so it persists across process boundaries.
 ///
-/// Concurrency model: MCP calls arrive sequentially from Claude (one tool call
-/// at a time per conversation), so true concurrent access to the same session
+/// Concurrency model: an MCP client normally sends one tool call at a time
+/// per conversation, so true concurrent access to the same session
 /// file is unlikely. The atomic-rename write pattern protects against crashes
 /// mid-write, and errors are propagated rather than swallowed.
 pub struct WriteSessionManager {

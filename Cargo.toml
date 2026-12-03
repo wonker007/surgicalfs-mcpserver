@@ -1,6 +1,6 @@
 [package]
 name = "surgicalfs-mcp"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/wonker007/surgicalfs-mcpserver"
@@ -37,8 +37,18 @@ ignore = "0.4"
 dunce = "1"
 csv = "1"
 pdf-extract = "0.12"
-dotext = "0.1"
 calamine = { version = "0.26", features = ["chrono"] }
+# Image reading (read_media_file / pptx_image): decode, downscale, re-encode. Only
+# the codecs we accept; no rayon, no metadata/exif crates.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# The PNG decoder `image` already uses, called directly so a 16-bit PNG is decoded
+# straight to 8 bits (never materialising the 16-bit buffer). Same version as in
+# the lock file; no new crate.
+png = "0.18"
+# PowerPoint (.pptx) parsing. Same versions/features calamine already pulls in, so
+# no second zip/XML stack lands in the build.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.31"
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 sysinfo = "0.35"
