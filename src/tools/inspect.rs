@@ -190,11 +190,8 @@ pub fn file_read_lines(
 }
 
 fn check_binary(path: &Path) -> SurgicalResult<()> {
-    let file = fs::File::open(path).map_err(|e| SurgicalError::io_error(&e, "Open failed"))?;
-    let mut reader = BufReader::new(file);
-    let mut buf = [0u8; 8192];
-    let n = std::io::Read::read(&mut reader, &mut buf).unwrap_or(0);
-    if encoding::is_binary(&buf[..n]) {
+    let head = super::read_head(path).map_err(|e| SurgicalError::io_error(&e, "Open failed"))?;
+    if encoding::is_binary(&head) {
         return Err(SurgicalError::binary_file(&path.display().to_string()));
     }
     Ok(())

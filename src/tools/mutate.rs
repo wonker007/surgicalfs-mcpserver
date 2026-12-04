@@ -456,11 +456,18 @@ pub fn file_append(
     newline: Option<bool>,
 ) -> SurgicalResult<serde_json::Value> {
     let canonical = path_guard.validate(path)?;
+    // Never add text to the end of a binary file.
+    super::refuse_binary_destination(&canonical, path, super::TextWrite::Extend)?;
 
     let newline = newline.unwrap_or(true);
-    let existing = fs::read_to_string(&canonical).unwrap_or_default();
+    // Only the last byte decides whether a newline goes in first. The file is
+    // never read into memory, however large it is.
+    let ends_mid_line = matches!(
+        last_byte(&canonical).map_err(|e| SurgicalError::io_error(&e, "Read failed"))?,
+        Some(b) if b != b'\n'
+    );
 
-    let to_append = if newline && !existing.is_empty() && !existing.ends_with('\n') {
+    let to_append = if newline && ends_mid_line {
         format!("\n{}", content)
     } else {
         content.to_string()
@@ -476,15 +483,28 @@ pub fn file_append(
     file.write_all(to_append.as_bytes())
         .map_err(|e| SurgicalError::io_error(&e, "Append failed"))?;
 
-    let new_total = fs::read_to_string(&canonical)
-        .unwrap_or_default()
-        .lines()
-        .count();
+    // The text is on disk at this point, so nothing below may fail the call or
+    // make it slow: an error or a timeout here would invite a second append. The
+    // count is null when the file is larger than `max_file_size` or unreadable.
+    let new_total = super::count_lines_within(&canonical, path_guard.max_file_size());
 
     Ok(json!({
         "new_line_count": new_total,
         "bytes_appended": to_append.len(),
     }))
+}
+
+/// The last byte of a file; `None` when it is empty.
+fn last_byte(path: &std::path::Path) -> std::io::Result<Option<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)?;
+    Ok(Some(byte[0]))
 }
 
 /// Replace a specific line range with new content.
@@ -1249,35 +1269,32 @@ mod tests {
 
     #[test]
     fn test_atomic_write_creates_file_no_temp() {
-        let path = std::env::temp_dir().join("surgicalfs_atomic_create.txt");
-        let tmp = std::env::temp_dir().join("surgicalfs_atomic_create.txt.surgicalfs-tmp");
-        fs::remove_file(&path).ok();
-        fs::remove_file(&tmp).ok();
+        let base = crate::tools::testkit::temp_dir("atomiccreate");
+        let path = base.join("new.txt");
 
         crate::tools::atomic_write(&path, b"hello world").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello world");
         assert!(
-            !tmp.exists(),
+            crate::tools::testkit::temp_files_beside(&path).is_empty(),
             "temp file must not remain after a successful write"
         );
 
-        fs::remove_file(&path).ok();
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]
     fn test_atomic_write_overwrites_existing_no_temp() {
-        let path = std::env::temp_dir().join("surgicalfs_atomic_overwrite.txt");
-        let tmp = std::env::temp_dir().join("surgicalfs_atomic_overwrite.txt.surgicalfs-tmp");
-        fs::remove_file(&tmp).ok();
+        let base = crate::tools::testkit::temp_dir("atomicoverwrite");
+        let path = base.join("existing.txt");
         fs::write(&path, "old content").unwrap();
 
         crate::tools::atomic_write(&path, b"new content").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new content");
         assert!(
-            !tmp.exists(),
+            crate::tools::testkit::temp_files_beside(&path).is_empty(),
             "temp file must not remain after an overwrite"
         );
 
-        fs::remove_file(&path).ok();
+        fs::remove_dir_all(&base).ok();
     }
 }

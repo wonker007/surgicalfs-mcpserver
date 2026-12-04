@@ -7,6 +7,14 @@ use regex::Regex;
 use serde_json::json;
 use std::fs;
 
+/// Limits a caller cannot raise. Every match is held in memory with its lines of
+/// context before the reply is cut to the response budget, so without them one
+/// call could ask for the whole of every file many times over.
+const MAX_SEARCH_RESULTS: u32 = 1000;
+const MAX_CONTEXT_LINES: u32 = 20;
+/// How many matches are gathered at most to serve `offset` paging.
+const MAX_GATHERED_MATCHES: u32 = 5000;
+
 /// Optional knobs for [`file_search`].
 #[derive(Default)]
 pub struct FileSearchOptions {
@@ -47,7 +55,9 @@ pub fn file_search(
     let is_regex = is_regex.unwrap_or(true);
     let case_sensitive = case_sensitive.unwrap_or(true);
     let file_globs = file_globs.unwrap_or_default();
-    let max_results = max_results.unwrap_or(config.search.max_results);
+    let max_results = max_results
+        .unwrap_or(config.search.max_results)
+        .min(MAX_SEARCH_RESULTS);
     let offset = offset.unwrap_or(0) as usize;
     let return_mode = return_mode.unwrap_or_else(|| "full".to_string());
 
@@ -55,7 +65,8 @@ pub fn file_search(
     let context_lines = match return_mode.as_str() {
         "lines" | "count" => context_lines.unwrap_or(0),
         _ => context_lines.unwrap_or(config.search.default_context_lines),
-    };
+    }
+    .min(MAX_CONTEXT_LINES);
 
     // Validate regex
     if is_regex {
@@ -63,7 +74,9 @@ pub fn file_search(
     }
 
     // Request offset + max_results from backend so we can skip then paginate
-    let backend_limit = max_results.saturating_add(offset as u32);
+    let backend_limit = max_results
+        .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
+        .min(MAX_GATHERED_MATCHES);
 
     let canonical_str = canonical.to_string_lossy();
     let result = search_backend
@@ -94,18 +107,18 @@ pub fn file_search(
         .take(max_results as usize)
         .collect();
 
-    match return_mode.as_str() {
+    let mut reply = match return_mode.as_str() {
         "lines" => {
             let hits: Vec<serde_json::Value> = paginated
                 .iter()
                 .map(|m| json!({ "file": m.file, "line": m.line_number }))
                 .collect();
-            Ok(json!({
+            json!({
                 "hits": hits,
                 "total_matches": total,
                 "truncated": result.truncated,
                 "offset": offset,
-            }))
+            })
         }
         "count" => {
             // Match count per file — smallest possible response
@@ -118,23 +131,31 @@ pub fn file_search(
                 .into_iter()
                 .map(|(f, c)| json!({ "file": f, "count": c }))
                 .collect();
-            Ok(json!({
+            json!({
                 "files": files,
                 "total_matches": total,
                 "truncated": result.truncated,
                 "offset": offset,
-            }))
+            })
         }
         _ => {
             // "full" — matching lines + context (original behavior)
-            Ok(json!({
+            json!({
                 "matches": paginated,
                 "total_matches": total,
                 "truncated": result.truncated,
                 "offset": offset,
-            }))
+            })
         }
+    };
+    // Asked to page past what a search gathers: say so, or the caller keeps
+    // asking for the next page and gets empty ones.
+    if offset as u64 + max_results as u64 > MAX_GATHERED_MATCHES as u64 {
+        reply["note"] = json!(format!(
+            "Only the first {MAX_GATHERED_MATCHES} matches can be paged through. Narrow the search."
+        ));
     }
+    Ok(reply)
 }
 
 /// Optional knobs for [`file_grep`].

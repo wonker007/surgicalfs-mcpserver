@@ -15,6 +15,9 @@ pub fn csv_info(
 
     let content = fs::read_to_string(&canonical)
         .map_err(|e| SurgicalError::io_error(&e, "Read CSV failed"))?;
+    if crate::encoding::is_binary(content.as_bytes()) {
+        return Err(SurgicalError::binary_file(path));
+    }
 
     let delim = detect_or_use_delimiter(&content, delimiter.as_deref());
 
@@ -63,6 +66,9 @@ pub fn csv_read(
 
     let content = fs::read_to_string(&canonical)
         .map_err(|e| SurgicalError::io_error(&e, "Read CSV failed"))?;
+    if crate::encoding::is_binary(content.as_bytes()) {
+        return Err(SurgicalError::binary_file(path));
+    }
 
     let delim = detect_or_use_delimiter(&content, delimiter.as_deref());
     let start_row = start_row.unwrap_or(1) as usize;
@@ -176,6 +182,9 @@ pub fn csv_query(
 
     let content = fs::read_to_string(&canonical)
         .map_err(|e| SurgicalError::io_error(&e, "Read CSV failed"))?;
+    if crate::encoding::is_binary(content.as_bytes()) {
+        return Err(SurgicalError::binary_file(path));
+    }
 
     let delim = detect_or_use_delimiter(&content, delimiter.as_deref());
     let max_rows = max_rows.unwrap_or(100) as usize;
@@ -300,6 +309,13 @@ pub fn csv_write(
     } else {
         path_guard.validate_new(path)?
     };
+    // Never put CSV text over, or onto the end of, a binary file.
+    let write = if append {
+        super::TextWrite::Extend
+    } else {
+        super::TextWrite::Replace
+    };
+    super::refuse_binary_destination(&canonical, path, write)?;
 
     let file_existed = canonical.exists();
 
@@ -327,21 +343,12 @@ pub fn csv_write(
         wtr.flush()
             .map_err(|e| SurgicalError::io_error(&e, "Flush failed"))?;
     } else {
-        // Create new file atomically: write CSV to a sibling temp file, then
-        // rename it over the destination so a hard kill / power loss can never
-        // leave a torn or partial file. (A rare mid-write error leaves the temp
-        // file but never touches the destination.)
-        let tmp_path = {
-            let mut t = canonical.as_os_str().to_owned();
-            t.push(".surgicalfs-tmp");
-            std::path::PathBuf::from(t)
-        };
-        let file = fs::File::create(&tmp_path)
-            .map_err(|e| SurgicalError::io_error(&e, "Create temp file failed"))?;
-
+        // Build the CSV in memory (the rows already are), then put it in place
+        // with the one safe-save step every tool uses: a new temp file, then a
+        // rename, so a crash never leaves a torn or partial file.
         let mut wtr = csv::WriterBuilder::new()
             .delimiter(delim_char as u8)
-            .from_writer(file);
+            .from_writer(Vec::new());
 
         if let Some(ref hdrs) = headers {
             wtr.write_record(hdrs).map_err(|e| {
@@ -362,19 +369,21 @@ pub fn csv_write(
                 )
             })?;
         }
-        wtr.flush()
-            .map_err(|e| SurgicalError::io_error(&e, "Flush failed"))?;
-        drop(wtr); // close the temp file before renaming (Windows sharing)
-        fs::rename(&tmp_path, &canonical).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            SurgicalError::io_error(&e, "Atomic rename failed")
+        let bytes = wtr.into_inner().map_err(|e| {
+            SurgicalError::new(
+                ErrorCode::CsvParseError,
+                format!("CSV write error: {}", e),
+                "Check row data.",
+            )
         })?;
+        super::atomic_write(&canonical, &bytes)?;
     }
 
-    // Count total rows in file now
-    let total = fs::read_to_string(&canonical)
-        .map(|c| c.lines().count().saturating_sub(1)) // subtract header
-        .unwrap_or(rows.len());
+    // Rows in the file now (lines minus the header). The rows are on disk at this
+    // point, so the count must not fail the call or make it slow: it is null when
+    // the file is larger than `max_file_size` or cannot be read.
+    let total = super::count_lines_within(&canonical, path_guard.max_file_size())
+        .map(|lines| lines.saturating_sub(1));
 
     Ok(json!({
         "rows_written": rows.len(),

@@ -93,39 +93,9 @@ impl SearchBackend {
     }
 
     fn search_ripgrep(&self, rg_path: &str, q: &SearchQuery) -> Result<SearchResult, String> {
-        let SearchQuery {
-            pattern,
-            path,
-            is_regex,
-            case_sensitive,
-            file_globs,
-            context_lines,
-            max_results,
-            respect_gitignore,
-        } = *q;
+        let max_results = q.max_results;
         let mut cmd = Command::new(rg_path);
-        cmd.arg("--json");
-        cmd.arg("--max-count").arg(max_results.to_string());
-        cmd.arg("--context").arg(context_lines.to_string());
-
-        if !respect_gitignore {
-            cmd.arg("--no-ignore");
-        }
-
-        if !case_sensitive {
-            cmd.arg("--ignore-case");
-        }
-
-        if !is_regex {
-            cmd.arg("--fixed-strings");
-        }
-
-        for g in file_globs {
-            cmd.arg("--glob").arg(g);
-        }
-
-        cmd.arg(pattern);
-        cmd.arg(path);
+        cmd.args(ripgrep_args(q));
 
         let output = cmd
             .output()
@@ -153,6 +123,58 @@ impl SearchBackend {
 }
 
 // ─── Native Rust search backend ──────────────────────────────────────────────
+
+/// How much match text the built-in search gathers at most. Every match is held
+/// with its lines of context, and a line can be as long as a file, so a count of
+/// matches alone does not bound memory. The reply is cut to the response budget
+/// afterwards, which is far smaller than this.
+const MAX_GATHERED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The arguments for one ripgrep run.
+///
+/// Every value that comes from the caller sits where ripgrep expects a value and
+/// can never be read as a flag: the search text after `--regexp`, each glob
+/// inside `--glob=...`, and the path after `--`, which ends the flags. Left as a
+/// bare argument, search text such as `--pre=<program>` was a flag, and ripgrep
+/// ran that program for every file it looked at.
+///
+/// `--no-config` keeps a ripgrep settings file named in the environment from
+/// adding flags of its own.
+fn ripgrep_args(q: &SearchQuery) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--no-config".into(),
+        "--json".into(),
+        "--max-count".into(),
+        q.max_results.to_string().into(),
+        "--context".into(),
+        q.context_lines.to_string().into(),
+    ];
+    if q.respect_gitignore {
+        // Ignore files in the tree only: not git's own exclude list or the
+        // global ignore file, which are reached through a `.git` pointer a
+        // caller may have written (see `collect_search_files`). A ripgrep too
+        // old to know these two flags stops with an error, and the built-in
+        // search answers instead.
+        args.push("--no-ignore-exclude".into());
+        args.push("--no-ignore-global".into());
+    } else {
+        args.push("--no-ignore".into());
+    }
+    if !q.case_sensitive {
+        args.push("--ignore-case".into());
+    }
+    if !q.is_regex {
+        args.push("--fixed-strings".into());
+    }
+    for glob in q.file_globs {
+        args.push(format!("--glob={glob}").into());
+    }
+    args.push("--regexp".into());
+    args.push(q.pattern.into());
+    args.push("--".into());
+    args.push(q.path.into());
+    args
+}
 
 /// Bundled search parameters shared by the search backends.
 #[derive(Clone, Copy)]
@@ -210,6 +232,8 @@ fn search_native(q: &SearchQuery) -> Result<SearchResult, String> {
     };
 
     let mut all_matches = Vec::new();
+    let mut gathered_bytes = 0usize;
+    let mut cut_by_size = false;
     let ctx = context_lines as usize;
 
     'outer: for file_path in &files {
@@ -219,9 +243,8 @@ fn search_native(q: &SearchQuery) -> Result<SearchResult, String> {
             Err(_) => continue,
         };
 
-        // Skip binary files (null byte in first 8KB)
-        let check_len = bytes.len().min(8192);
-        if bytes[..check_len].contains(&0) {
+        // Skip binary files (the same test every text tool uses)
+        if crate::encoding::is_binary(&bytes) {
             continue;
         }
 
@@ -235,6 +258,10 @@ fn search_native(q: &SearchQuery) -> Result<SearchResult, String> {
                 let ctx_start = idx.saturating_sub(ctx);
                 let ctx_end = (idx + 1 + ctx).min(lines.len());
 
+                gathered_bytes += lines[ctx_start..ctx_end]
+                    .iter()
+                    .map(|l| l.len())
+                    .sum::<usize>();
                 all_matches.push(SearchMatch {
                     file: file_str.clone(),
                     line_number: (idx + 1) as u32,
@@ -246,6 +273,10 @@ fn search_native(q: &SearchQuery) -> Result<SearchResult, String> {
                 if all_matches.len() >= max_results as usize {
                     break 'outer;
                 }
+                if gathered_bytes >= MAX_GATHERED_BYTES {
+                    cut_by_size = true;
+                    break 'outer;
+                }
             }
         }
     }
@@ -254,7 +285,7 @@ fn search_native(q: &SearchQuery) -> Result<SearchResult, String> {
     Ok(SearchResult {
         matches: all_matches,
         total_matches: total,
-        truncated: total >= max_results,
+        truncated: total >= max_results || cut_by_size,
     })
 }
 
@@ -275,11 +306,16 @@ fn collect_search_files(
 
     if respect_gitignore {
         // Use the `ignore` crate which respects .gitignore
+        // `.gitignore` and `.ignore` files in the tree only. Git's own exclude
+        // list (`.git/info/exclude`) and the account's global ignore file are
+        // found through pointers: `.git` can be a FILE holding `gitdir: <path>`,
+        // and whoever can write a file into the tree could point it at another
+        // computer. Neither is read.
         let walker = ignore::WalkBuilder::new(dir)
             .hidden(true) // skip hidden files/dirs
             .git_ignore(true) // respect .gitignore
-            .git_global(true) // respect global gitignore
-            .git_exclude(true) // respect .git/info/exclude
+            .git_global(false)
+            .git_exclude(false)
             .build();
 
         for entry in walker.filter_map(|e| e.ok()) {
@@ -361,7 +397,13 @@ fn parse_ripgrep_json(output: &str, max_results: u32) -> Result<SearchResult, St
     let mut collecting_after = 0u32;
     let mut max_after = 0u32;
 
+    let limit = max_results as usize;
     for line in output.lines() {
+        // ripgrep's own limit counts per file; ours counts the whole search.
+        if matches.len() >= limit {
+            pending_match = None;
+            break;
+        }
         let parsed: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
@@ -463,6 +505,146 @@ mod tests {
             SearchBackend::Ripgrep(_) => {}
             SearchBackend::Native => {}
         }
+    }
+
+    /// Search text, a glob or a path that looks like a flag is still only a
+    /// value: nothing the caller sends can switch a ripgrep option on.
+    #[test]
+    fn a_pattern_glob_or_path_that_looks_like_a_flag_is_never_a_flag() {
+        let globs = vec!["--pre=g.bat".to_string(), "*.rs".to_string()];
+        let q = SearchQuery {
+            pattern: "--pre=C:/allowed/x.bat",
+            path: "--files",
+            is_regex: false,
+            case_sensitive: false,
+            file_globs: &globs,
+            context_lines: 2,
+            max_results: 5,
+            respect_gitignore: false,
+        };
+        let args: Vec<String> = ripgrep_args(&q)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+
+        // The search text is the value of --regexp.
+        let pattern_at = args
+            .iter()
+            .position(|a| a == "--pre=C:/allowed/x.bat")
+            .unwrap();
+        assert_eq!(args[pattern_at - 1], "--regexp", "{args:?}");
+        // A glob travels inside its own flag.
+        assert!(args.contains(&"--glob=--pre=g.bat".to_string()), "{args:?}");
+        assert!(args.contains(&"--glob=*.rs".to_string()), "{args:?}");
+        // The path is the one and only argument after the end-of-flags mark.
+        let end_of_flags = args.iter().position(|a| a == "--").unwrap();
+        assert!(pattern_at < end_of_flags);
+        assert_eq!(&args[end_of_flags + 1..], ["--files"]);
+        // Before the mark, every argument that starts with a dash is one of ours
+        // or the value that follows --regexp.
+        let ours = [
+            "--no-config",
+            "--json",
+            "--max-count",
+            "--context",
+            "--no-ignore",
+            "--no-ignore-exclude",
+            "--no-ignore-global",
+            "--ignore-case",
+            "--fixed-strings",
+            "--regexp",
+        ];
+        for (i, arg) in args[..end_of_flags].iter().enumerate() {
+            if arg.starts_with('-') {
+                let is_value = i > 0 && args[i - 1] == "--regexp";
+                assert!(
+                    is_value || ours.contains(&arg.as_str()) || arg.starts_with("--glob="),
+                    "unexpected flag {arg:?} in {args:?}"
+                );
+            }
+        }
+        // No settings file from the environment.
+        assert_eq!(args[0], "--no-config");
+
+        // With ignore files honoured, git's pointer-found lists are still off.
+        let args: Vec<String> = ripgrep_args(&SearchQuery {
+            respect_gitignore: true,
+            ..q
+        })
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+        assert!(
+            args.contains(&"--no-ignore-exclude".to_string()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--no-ignore-global".to_string()), "{args:?}");
+        assert!(!args.contains(&"--no-ignore".to_string()), "{args:?}");
+    }
+
+    /// A `.git` FILE holds a pointer, `gitdir: <path>`, and git's own exclude
+    /// list is read from wherever it points. Anyone who can write a file into a
+    /// searched folder could point it at another computer. The search must not
+    /// follow it: here the pointer leads to a folder whose exclude list would
+    /// hide `hidden.txt`.
+    #[test]
+    fn a_dot_git_pointer_file_is_never_followed() {
+        let base = std::env::temp_dir().join(format!("sfs-gitptr-{}", std::process::id()));
+        let (tree, elsewhere) = (base.join("tree"), base.join("elsewhere"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(elsewhere.join("info")).unwrap();
+        std::fs::write(elsewhere.join("commondir"), ".").unwrap();
+        std::fs::write(elsewhere.join("info").join("exclude"), "hidden.txt\n").unwrap();
+        std::fs::write(
+            tree.join(".git"),
+            format!("gitdir: {}", elsewhere.display()),
+        )
+        .unwrap();
+        std::fs::write(tree.join("hidden.txt"), "needle").unwrap();
+        let path = tree.to_string_lossy().to_string();
+        let found = search_native(&SearchQuery {
+            pattern: "needle",
+            path: &path,
+            is_regex: false,
+            case_sensitive: true,
+            file_globs: &[],
+            context_lines: 0,
+            max_results: 10,
+            respect_gitignore: true,
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            found.total_matches, 1,
+            "the search followed the .git pointer"
+        );
+    }
+
+    /// ripgrep stops after N matches per FILE. Across files the parser keeps no
+    /// more than the search's own limit.
+    #[test]
+    fn ripgrep_output_is_cut_at_the_limit_across_files() {
+        let mut out = String::new();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            out.push_str(&format!(
+                "{{\"type\":\"begin\",\"data\":{{\"path\":{{\"text\":\"{f}\"}}}}}}\n"
+            ));
+            for n in 1..=5 {
+                out.push_str(&format!(
+                    "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"{f}\"}},\"lines\":{{\"text\":\"needle\\n\"}},\"line_number\":{n}}}}}\n"
+                ));
+            }
+            out.push_str(&format!(
+                "{{\"type\":\"end\",\"data\":{{\"path\":{{\"text\":\"{f}\"}}}}}}\n"
+            ));
+        }
+        let all = parse_ripgrep_json(&out, 100).unwrap();
+        assert_eq!(all.matches.len(), 15);
+        assert!(!all.truncated);
+        let cut = parse_ripgrep_json(&out, 5).unwrap();
+        assert_eq!(cut.matches.len(), 5);
+        assert!(cut.truncated);
+        assert!(cut.matches.iter().all(|m| m.file == "a.txt"));
     }
 
     #[test]

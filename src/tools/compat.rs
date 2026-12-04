@@ -169,13 +169,25 @@ fn read_file_entry(
 
 /// Create a directory (default server: `create_directory`).
 pub fn create_directory(path_guard: &PathGuard, path: &str) -> SurgicalResult<serde_json::Value> {
+    // This function looks at the path (does it exist?) before the path check
+    // runs, so a path that names another computer or a device is refused here
+    // first, as the check itself would.
+    if !path_guard.stays_on_this_computer(path) {
+        return Err(SurgicalError::path_denied(path));
+    }
+
     // For directories that may not exist yet, find the closest existing ancestor
     // and validate that it's within the allowlist.
     let target = std::path::Path::new(path);
 
+    // Every refusal below names the path that was asked for and nothing else. A
+    // message naming the nearest folder that exists would tell the caller what
+    // exists anywhere on the disk.
+    let denied = || SurgicalError::path_denied(path);
+
     // If the directory already exists, validate it directly
     if target.exists() {
-        let canonical = path_guard.validate(path)?;
+        let canonical = path_guard.validate(path).map_err(|_| denied())?;
         return Ok(json!({
             "created": true,
             "path": canonical.display().to_string(),
@@ -185,26 +197,29 @@ pub fn create_directory(path_guard: &PathGuard, path: &str) -> SurgicalResult<se
     // Walk up to find the closest existing ancestor
     let mut ancestor = target.to_path_buf();
     while !ancestor.exists() {
-        if let Some(parent) = ancestor.parent() {
-            ancestor = parent.to_path_buf();
-        } else {
-            return Err(SurgicalError::new(
-                ErrorCode::FileNotFound,
-                format!("No existing ancestor directory found for '{}'", path),
-                "Provide a path under an existing directory.",
-            ));
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent.to_path_buf(),
+            None => return Err(denied()),
         }
     }
 
-    // Validate the existing ancestor is in the allowlist
-    path_guard.validate(&ancestor.to_string_lossy())?;
+    // The existing ancestor must be in the allowlist; build the rest under its
+    // real path.
+    let canonical_ancestor = path_guard
+        .validate(&ancestor.to_string_lossy())
+        .map_err(|_| denied())?;
 
-    // Build the full target path under the canonical ancestor
-    let canonical_ancestor = dunce::canonicalize(&ancestor)
-        .map_err(|e| SurgicalError::io_error(&e, "Cannot canonicalize ancestor"))?;
-
-    // Compute the remaining relative path
+    // Compute the remaining relative path. Only the ancestor was checked, so
+    // every part still to be created must be one plain name: `..` (or a Windows
+    // spelling that hides one) would climb back out of the checked folder.
     let remaining = target.strip_prefix(&ancestor).unwrap_or(target);
+    let plain = remaining.components().all(|part| {
+        matches!(part, std::path::Component::Normal(name)
+            if crate::pathguard::is_plain_file_name(name))
+    });
+    if !plain {
+        return Err(SurgicalError::path_denied(path));
+    }
     let full_path = canonical_ancestor.join(remaining);
 
     fs::create_dir_all(&full_path)
@@ -264,7 +279,7 @@ pub fn edit_file(
     let diff = generate_unified_diff(path, &original_text, &text);
 
     if !dry_run.unwrap_or(false) {
-        fs::write(&canonical, &text).map_err(|e| SurgicalError::io_error(&e, "Write failed"))?;
+        crate::tools::atomic_write(&canonical, text.as_bytes())?;
     }
 
     Ok(json!(diff))
@@ -366,6 +381,10 @@ pub fn directory_tree_json(
     Ok(tree)
 }
 
+/// One node of the JSON tree. What `path` is comes from the entry itself, never
+/// from what a link points at: a link is listed as `"type": "link"` and is not
+/// walked through, because its target may lie outside the allowed folders (and
+/// two links pointing at each other would never end).
 fn build_json_tree(
     path: &std::path::Path,
     current_depth: usize,
@@ -376,7 +395,16 @@ fn build_json_tree(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
 
-    if path.is_file() {
+    let kind = fs::symlink_metadata(path).map(|m| m.file_type());
+    let is_link = kind.as_ref().map(|t| t.is_symlink()).unwrap_or(false);
+    let is_dir = kind.as_ref().map(|t| t.is_dir()).unwrap_or(false);
+    if is_link {
+        return json!({
+            "name": name,
+            "type": "link",
+        });
+    }
+    if !is_dir {
         return json!({
             "name": name,
             "type": "file",
@@ -437,11 +465,15 @@ pub fn search_files(
     let mut results: Vec<String> = Vec::new();
 
     if respect_gitignore {
+        // `.gitignore` and `.ignore` files in the tree only. Git's own exclude
+        // list and the account's global ignore file are found through pointers
+        // (`.git` can be a file holding `gitdir: <path>`), and following a
+        // pointer a caller may have written would open any path it names.
         let walker = ignore::WalkBuilder::new(&canonical)
             .hidden(true)
             .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
+            .git_global(false)
+            .git_exclude(false)
             .build();
         for entry in walker.filter_map(|e| e.ok()) {
             let name = entry.file_name().to_string_lossy().to_string();

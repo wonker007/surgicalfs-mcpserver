@@ -1,6 +1,6 @@
 [package]
 name = "surgicalfs-mcp"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/wonker007/surgicalfs-mcpserver"
@@ -33,6 +33,9 @@ anyhow = "1"
 thiserror = "1"
 chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
+# "Are these two paths the same file?" for copies (hard links and other second
+# names included). Already in the build through walkdir; no new crate.
+same-file = "1"
 ignore = "0.4"
 dunce = "1"
 csv = "1"

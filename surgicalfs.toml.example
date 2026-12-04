@@ -1,5 +1,5 @@
 # ============================================================================
-# SurgicalFS configuration (surgicalfs.toml) - version 0.7.0
+# SurgicalFS configuration (surgicalfs.toml) - version 0.7.1
 # ============================================================================
 # Where the server looks for its configuration, in this order:
 #   1. the path given with --config, e.g.
@@ -166,14 +166,17 @@ max_file_size = 5_242_880
 # Or give a full path, e.g. "C:\\tools\\rg.exe" or "/usr/local/bin/rg".
 ripgrep_path = "auto"
 
-# Default number of matches a search returns (a call can ask for more or fewer).
+# Default number of matches a search returns. A call can ask for more or fewer,
+# up to 1,000.
 max_results = 100
 
-# Lines of context shown around each match by file_search.
+# Lines of context shown around each match by file_search (at most 20).
 default_context_lines = 2
 
 # Skip files that .gitignore excludes (node_modules, build output, ...) in
-# search results and directory listings (default true).
+# search results and directory listings (default true). Only .gitignore and
+# .ignore files in the folders are read: not git's own exclude list
+# (.git/info/exclude) and not your global ignore file.
 # directory_list and directory_tree can override this per call (show_ignored).
 respect_gitignore = true
 

@@ -112,6 +112,101 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where a tool that writes a whole text file will put it: the real path of the
+/// file already there, or the new file's path under its checked parent folder.
+///
+/// Both rules are applied to that final path itself, whichever way it was
+/// reached, so a spelling `validate` does not accept as an existing file (a
+/// trailing separator, for one) cannot get around them:
+/// - something is there and `overwrite` is false: `FILE_EXISTS`;
+/// - a binary file is there: `BINARY_FILE` (text must not replace it).
+fn text_destination(
+    path_guard: &PathGuard,
+    path: &str,
+    overwrite: bool,
+) -> SurgicalResult<PathBuf> {
+    let canonical = match path_guard.validate(path) {
+        Ok(c) => c,
+        Err(_) => path_guard.validate_new(path)?,
+    };
+    if !overwrite && fs::symlink_metadata(&canonical).is_ok() {
+        return Err(SurgicalError::new(
+            ErrorCode::FileExists,
+            format!("File '{}' already exists.", path),
+            "Set overwrite=true to replace, or use a different path.",
+        ));
+    }
+    super::refuse_binary_destination(&canonical, path, super::TextWrite::Replace)?;
+    Ok(canonical)
+}
+
+/// The source of a copy must be an ordinary file, and not the destination
+/// itself: copying a file onto itself empties it on some systems, and
+/// `file_write_stream` would then delete it as "the staging file".
+fn check_copy_source(source: &Path, destination: &Path, shown: &str) -> SurgicalResult<()> {
+    let is_file = fs::metadata(source).map(|m| m.is_file()).unwrap_or(false);
+    if !is_file {
+        return Err(SurgicalError::invalid_param(
+            format!("Source '{}' is not a file.", shown),
+            "Give the path of a file.",
+        ));
+    }
+    // Compared as files, not as text: a second name for the same file (a hard
+    // link, or a spelling Windows reads as the same name) is the same file.
+    let same =
+        source == destination || same_file::is_same_file(source, destination).unwrap_or(false);
+    if same {
+        return Err(SurgicalError::invalid_param(
+            "Source and destination are the same file.",
+            "Give a different destination.",
+        ));
+    }
+    Ok(())
+}
+
+/// Where a tool that places a file (copy, move, promote a staging file) will put
+/// it: the real path of what is already there, or the new file's path under its
+/// checked parent folder.
+///
+/// What is there is judged on that final path itself, without following a link:
+/// - a link is refused. Copying "into" a link writes to whatever it points at,
+///   which may lie outside the allowed folders; if it points nowhere, the copy
+///   would create that target;
+/// - anything else there with `overwrite` false: `FILE_EXISTS`, however the path
+///   was spelled (a trailing separator used to get around it);
+/// - with `overwrite` true, only an ordinary file may be replaced.
+fn placement_destination(
+    path_guard: &PathGuard,
+    destination: &str,
+    overwrite: bool,
+) -> SurgicalResult<PathBuf> {
+    let canonical = match path_guard.validate(destination) {
+        Ok(c) => c,
+        Err(_) => path_guard.validate_new(destination)?,
+    };
+    match fs::symlink_metadata(&canonical) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(SurgicalError::new(
+            ErrorCode::PathDenied,
+            format!("Destination '{}' is a link.", destination),
+            "Give the path of the real file, or another destination.",
+        )),
+        Ok(_) if !overwrite => Err(SurgicalError::new(
+            ErrorCode::FileExists,
+            format!("Destination '{}' already exists.", destination),
+            "Set overwrite=true to replace.",
+        )),
+        // A folder, a pipe or a device cannot be replaced by a file (and
+        // opening a pipe to write to it would wait for ever).
+        Ok(meta) if !meta.is_file() => Err(SurgicalError::invalid_param(
+            format!("Destination '{}' exists and is not a file.", destination),
+            "Give the full path of the file to create or replace.",
+        )),
+        Ok(_) => Ok(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(canonical),
+        Err(e) => Err(SurgicalError::io_error(&e, "Cannot check the destination")),
+    }
+}
+
 /// Create or overwrite a file. Best for small files (<50 lines).
 pub fn file_write(
     path_guard: &PathGuard,
@@ -119,22 +214,7 @@ pub fn file_write(
     content: &str,
     overwrite: Option<bool>,
 ) -> SurgicalResult<serde_json::Value> {
-    let overwrite = overwrite.unwrap_or(false);
-
-    // Validate through pathguard first, then check existence.
-    let canonical = match path_guard.validate(path) {
-        Ok(c) => {
-            if !overwrite {
-                return Err(SurgicalError::new(
-                    ErrorCode::FileExists,
-                    format!("File '{}' already exists.", path),
-                    "Set overwrite=true to replace, or use a different path.",
-                ));
-            }
-            c
-        }
-        Err(_) => path_guard.validate_new(path)?,
-    };
+    let canonical = text_destination(path_guard, path, overwrite.unwrap_or(false))?;
 
     let bytes_written = content.len();
     let lines_written = content.lines().count();
@@ -170,19 +250,7 @@ pub fn file_write_chunked(
                 )
             })?;
 
-            let canonical = match path_guard.validate(path) {
-                Ok(c) => {
-                    if !overwrite.unwrap_or(false) {
-                        return Err(SurgicalError::new(
-                            ErrorCode::FileExists,
-                            format!("File '{}' already exists.", path),
-                            "Set overwrite=true or use a different path.",
-                        ));
-                    }
-                    c
-                }
-                Err(_) => path_guard.validate_new(path)?,
-            };
+            let canonical = text_destination(path_guard, path, overwrite.unwrap_or(false))?;
 
             // Create/truncate and write first chunk (atomic: temp + rename)
             super::atomic_write(&canonical, content.as_bytes())?;
@@ -325,19 +393,17 @@ pub fn file_write_stream(
     let delete_source = delete_source.unwrap_or(true);
     let verify = verify.unwrap_or(true);
 
-    let dst_canonical = if std::path::Path::new(destination).exists() {
-        let c = path_guard.validate(destination)?;
-        if !overwrite {
-            return Err(SurgicalError::new(
-                ErrorCode::FileExists,
-                format!("Destination '{}' already exists.", destination),
-                "Set overwrite=true to replace.",
-            ));
-        }
-        c
-    } else {
-        path_guard.validate_new(destination)?
-    };
+    let dst_canonical = placement_destination(path_guard, destination, overwrite)?;
+    check_copy_source(&src_canonical, &dst_canonical, source)?;
+
+    // This is where the text write tools' long-file route ends, so a text staging
+    // file must not replace a binary file either. Putting a binary file in place
+    // (binary source) is byte placement and is not judged here.
+    let source_head = super::read_head(&src_canonical)
+        .map_err(|e| SurgicalError::io_error(&e, "Cannot read the source file"))?;
+    if !crate::encoding::is_binary(&source_head) {
+        super::refuse_binary_destination(&dst_canonical, destination, super::TextWrite::Replace)?;
+    }
 
     // Copy file
     fs::copy(&src_canonical, &dst_canonical)
@@ -397,19 +463,8 @@ pub fn file_copy(
     let src_canonical = path_guard.validate(source)?;
     let overwrite = overwrite.unwrap_or(false);
 
-    let dst_canonical = if std::path::Path::new(destination).exists() {
-        let c = path_guard.validate(destination)?;
-        if !overwrite {
-            return Err(SurgicalError::new(
-                ErrorCode::FileExists,
-                format!("Destination '{}' already exists.", destination),
-                "Set overwrite=true to replace.",
-            ));
-        }
-        c
-    } else {
-        path_guard.validate_new(destination)?
-    };
+    let dst_canonical = placement_destination(path_guard, destination, overwrite)?;
+    check_copy_source(&src_canonical, &dst_canonical, source)?;
 
     let bytes_copied = fs::copy(&src_canonical, &dst_canonical)
         .map_err(|e| SurgicalError::io_error(&e, "Copy failed"))?;
@@ -444,19 +499,7 @@ pub fn file_move(
     let src_canonical = path_guard.validate(source)?;
     let overwrite = overwrite.unwrap_or(false);
 
-    let dst_canonical = if std::path::Path::new(destination).exists() {
-        let c = path_guard.validate(destination)?;
-        if !overwrite {
-            return Err(SurgicalError::new(
-                ErrorCode::FileExists,
-                format!("Destination '{}' already exists.", destination),
-                "Set overwrite=true to replace.",
-            ));
-        }
-        c
-    } else {
-        path_guard.validate_new(destination)?
-    };
+    let dst_canonical = placement_destination(path_guard, destination, overwrite)?;
 
     fs::rename(&src_canonical, &dst_canonical)
         .or_else(|_| {
@@ -696,38 +739,35 @@ mod tests {
     fn test_atomic_write_cleans_temp_on_rename_failure() {
         // Make the destination a directory so the rename fails; the temp file
         // must be cleaned up and the destination left untouched.
-        let dir = std::env::temp_dir().join("surgicalfs_atomic_renamefail_dir");
-        let tmp = std::env::temp_dir().join("surgicalfs_atomic_renamefail_dir.surgicalfs-tmp");
-        fs::remove_dir_all(&dir).ok();
-        fs::remove_file(&tmp).ok();
+        let base = crate::tools::testkit::temp_dir("renamefail");
+        let dir = base.join("is_a_dir");
         fs::create_dir(&dir).unwrap();
 
         let result = crate::tools::atomic_write(&dir, b"should not land");
         assert!(result.is_err(), "rename over a directory must fail");
         assert!(
-            !tmp.exists(),
+            crate::tools::testkit::temp_files_beside(&dir).is_empty(),
             "temp file must be cleaned up on rename failure"
         );
         assert!(dir.is_dir(), "destination directory must be untouched");
 
-        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]
     fn test_file_write_leaves_no_temp_file() {
-        let guard = test_guard();
-        let path = std::env::temp_dir().join("surgicalfs_atomic_filewrite.txt");
-        let tmp = std::env::temp_dir().join("surgicalfs_atomic_filewrite.txt.surgicalfs-tmp");
-        fs::remove_file(&path).ok();
-        fs::remove_file(&tmp).ok();
+        let base = crate::tools::testkit::temp_dir("filewrite");
+        let guard =
+            PathGuard::new(&[base.to_string_lossy().to_string()], false, 5_242_880).unwrap();
+        let path = base.join("atomic.txt");
 
         file_write(&guard, &path.to_string_lossy(), "atomic body", None).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "atomic body");
         assert!(
-            !tmp.exists(),
+            crate::tools::testkit::temp_files_beside(&path).is_empty(),
             "file_write must not leave a .surgicalfs-tmp behind"
         );
 
-        fs::remove_file(&path).ok();
+        fs::remove_dir_all(&base).ok();
     }
 }

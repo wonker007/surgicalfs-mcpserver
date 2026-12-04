@@ -5,7 +5,7 @@ conversation. SurgicalFS speaks the [Model Context Protocol](https://modelcontex
 (MCP), so any MCP app — desktop assistants, code editors, command-line agents, web-based
 AI apps — can use it to read, search, edit and inspect files on your computer.
 
-**Version 0.7.0** · **50 tools** · single Rust binary · developed and tested on
+**Version 0.7.1** · **50 tools** · single Rust binary · developed and tested on
 Windows; also builds and passes its tests on Linux; not yet built on macOS · MIT
 licence
 
@@ -67,6 +67,7 @@ cost on your setup.
 - [Remote access](#remote-access)
 - [The dashboard](#the-dashboard)
 - [Security model](#security-model)
+- [Upgrading from 0.7.0](#upgrading-from-070)
 - [Upgrading from 0.6](#upgrading-from-06)
 - [Development](#development)
 - [Version history](#version-history)
@@ -360,9 +361,9 @@ warning. [`surgicalfs.toml.example`](surgicalfs.toml.example) explains every key
 | `[security] max_pptx_file_size` | follows `max_file_size` | Limit for the PowerPoint tools. 1 MiB–1 GiB. |
 | `[security] allow_legacy_spreadsheets` | `false` | Allow old Excel (`.xls`) and OpenDocument (`.ods`) files. Only for files you trust. |
 | `[search] ripgrep_path` | `"auto"` | `auto` = `PATH`, then next to the binary, then built-in search; or a full path. |
-| `[search] max_results` | `100` | Default number of search matches. |
-| `[search] default_context_lines` | `2` | Context lines around `file_search` matches. |
-| `[search] respect_gitignore` | `true` | Skip `.gitignore`d paths in searches and listings. |
+| `[search] max_results` | `100` | Default number of search matches. A call can ask for up to 1,000. |
+| `[search] default_context_lines` | `2` | Context lines around `file_search` matches (at most 20). |
+| `[search] respect_gitignore` | `true` | Skip `.gitignore`d paths in searches and listings. Only `.gitignore` and `.ignore` files in the folders are read, not `.git/info/exclude` or your global ignore file. |
 | `[defaults] head_lines`, `tail_lines` | `50` | Default lines for `file_head` / `file_tail`. |
 | `[defaults] max_read_lines` | `500` | Largest `file_read_lines` range. |
 | `[defaults] encoding` | `"auto"` | `auto` (UTF-8, falling back to Windows-1252), `utf-8`, `utf-8-bom`, `latin-1` / `windows-1252`. |
@@ -794,10 +795,24 @@ from the internet. This is what it defends against and what it assumes.
 **Files**
 
 - Every path is checked against `allowed_directories` before any disk access, after
-  resolving `..` and links; links leading outside are refused.
+  resolving `..` and links; links leading outside are refused. A file or folder that
+  does not exist yet must be one plain name inside a folder that passed the check.
+- A path that names another computer, a pipe or a device is refused before anything
+  is opened, unless one of your allowed folders is on that same network share.
+- Search text, file filters and paths are passed to ripgrep as values only. Nothing a
+  caller sends can switch on a ripgrep option.
+- Searches and listings read ignore rules only from `.gitignore` and `.ignore` files.
+  They do not follow a `.git` pointer file or git's global settings, which could name
+  a path anywhere. A listing never walks through a link.
 - `--read-only` removes every tool that changes files; nothing can switch them back on.
 - Every change is written to a temporary file and then renamed into place, so a crash
-  never leaves a half-written file.
+  never leaves a half-written file. The temporary file gets a random name and is
+  always a new file, so a link left in the folder cannot redirect the write. Copy and
+  move refuse a link as their destination.
+- Text tools leave binary files alone. A deck, PDF, picture or archive is never
+  returned as text: the reply is a `BINARY_FILE` error that names the tool to use
+  instead. A tool that writes text will not replace or add to a binary file; write to
+  a new path, or delete the file first.
 - The spreadsheet, PowerPoint, Word and PDF tools open a file once: the size limit is
   checked on the open file and everything is read from that same handle, so a file
   swapped or grown in the middle of a call cannot get past its limit.
@@ -854,7 +869,7 @@ The live feed never shows file contents, search patterns or replacement text.
 - **Email entries are not tied to one account.** If the provider later gives that
   address to another account, that account gets in. Invites pin the exact account.
 - **Microsoft and GitHub sign-in** have only been tested against simulated providers.
-- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.0 builds
+- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.1 builds
   without warnings and its test suite passes. It has not yet been run as a
   long-running server there. **macOS** has not been built or tested at all.
 - **No hard memory cap for the PDF helper on Linux and macOS** yet — only the
@@ -873,6 +888,49 @@ The live feed never shows file contents, search patterns or replacement text.
   no `auth_token` is open to anyone who can reach it.
 
 ---
+
+## Upgrading from 0.7.0
+
+**0.7.1 is a security release. Please upgrade.** Replace the program and restart it;
+no setting or saved file changes.
+
+What 0.7.0 allowed, and 0.7.1 stops:
+
+- **Windows: a file or folder created outside your allowed folders.** A path written
+  in a particular way got past the check for new files, and past `create_directory`
+  (the second also on Linux and macOS). Any tool that creates a file could be used.
+- **A link redirecting a write.** A link left in a folder under the name of a
+  temporary file sent the new content to wherever the link pointed. Copying onto a
+  link that pointed nowhere created its target.
+- **Search text read as a ripgrep option.** With ripgrep installed, search text that
+  looked like an option could make ripgrep run a program.
+- **Other computers contacted before the answer was "no".** A network path was opened,
+  under the server's own account, before it was refused. A `.git` file written into a
+  folder could make a search or a listing open any path it named.
+- **Binary files treated as text.** A PDF made of plain text could be read and edited
+  as text, and text tools could overwrite a deck or a document with text.
+
+Each of these needs someone who can already call the tools: for example an AI app
+that follows instructions hidden in a file it was asked to read.
+
+What you may notice after upgrading:
+
+1. **Binary files.** Text tools refuse them with a `BINARY_FILE` error that names the
+   tool to use. A text tool will not replace or add to a binary file: write to a new
+   path, or delete the file first.
+2. **Names of new files and folders (Windows).** A new name cannot contain `:`, end in
+   a dot or a space, or be a device name such as `NUL` or `COM1`.
+3. **Network paths.** A path on another computer is refused unless one of your allowed
+   folders is on that same share, written with the same server name.
+4. **Ignore files.** Searches and listings follow `.gitignore` and `.ignore` files
+   only. They no longer follow `.git/info/exclude` or your global git ignore file.
+5. **Search limits.** One call returns at most 1,000 matches with at most 20 lines of
+   context each, and paging reaches the first 5,000 matches.
+6. **Copy and move.** `file_copy`, `file_move` and `file_write_stream` refuse a link as
+   the destination and refuse to copy a file onto itself.
+7. **Large files.** `file_append` and `csv_write` report the line or row count as
+   `null` for a file larger than `max_file_size` (the text is still written).
+8. **Linux and macOS.** A file rewritten by a tool keeps its permissions.
 
 ## Upgrading from 0.6
 
@@ -944,7 +1002,7 @@ Most changes take effect on their own. Check these:
 ```bash
 cargo build              # debug build
 cargo build --release    # optimised, stripped release build
-cargo test               # the test suite (913 tests on Windows, 903 on Linux)
+cargo test               # the test suite (1013 tests on Windows, 989 on Linux)
 cargo clippy --all-targets   # lint; zero warnings expected
 cargo fmt                # format
 ```
@@ -990,7 +1048,8 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 | Version | Changes |
 |---------|---------|
-| **0.7.0** | **Images, slide decks, any sign-in provider, any AI app.** `read_media_file` returns real images with size and crop control (1024 px default). New `pptx_info`, `pptx_extract`, `pptx_image` with ranges, phrase filter and self-paging output. Per-type size limits for images and decks (live on the dashboard). Bounded time and memory for every file parser; PDFs parsed only in a contained helper process; a zip guard for Office files; a shared work-memory budget in two lanes; `.xls`/`.ods` off by default; spreadsheets read in one streaming pass with real Excel coordinates; the spreadsheet, PowerPoint, Word and PDF tools open each file once. Sign-in rebuilt: generic OpenID Connect and GitHub providers (presets for Google, Microsoft, GitHub), no built-in list of AI apps — apps are approved on the dashboard, people are added by invite link or email, live access lists, stateless app registration, tokens bound to the approved app. Dashboard rebuilt with six tabs and an Access area; own-address and origin checks, no framing, strict response headers, only opens from a navigation you made, ignores presses made in the first second after it appears; `control_bind` must be loopback; secret files private to the server's account. Also ships the work done after 0.6.0: a separate PDF size limit, live size limits, more robust PDF extraction, the data-plane access log and the first sign-in modes. Several rounds of independent security review. 50 tools. |
+| **0.7.1** | **Security release: please upgrade from 0.7.0.** Closes ways to create files or folders outside the allowed folders (a path spelling on Windows, `create_directory`, a link at a temporary file's name), search text reaching ripgrep as an option, and network paths or `.git` pointers being opened before they were refused. Text tools no longer read or overwrite binary files and name the right tool instead. Search limits. A rewritten file keeps its permissions on Linux and macOS. See [Upgrading from 0.7.0](#upgrading-from-070). |
+| 0.7.0 | **Images, slide decks, any sign-in provider, any AI app.** `read_media_file` returns real images with size and crop control (1024 px default). New `pptx_info`, `pptx_extract`, `pptx_image` with ranges, phrase filter and self-paging output. Per-type size limits for images and decks (live on the dashboard). Bounded time and memory for every file parser; PDFs parsed only in a contained helper process; a zip guard for Office files; a shared work-memory budget in two lanes; `.xls`/`.ods` off by default; spreadsheets read in one streaming pass with real Excel coordinates; the spreadsheet, PowerPoint, Word and PDF tools open each file once. Sign-in rebuilt: generic OpenID Connect and GitHub providers (presets for Google, Microsoft, GitHub), no built-in list of AI apps — apps are approved on the dashboard, people are added by invite link or email, live access lists, stateless app registration, tokens bound to the approved app. Dashboard rebuilt with six tabs and an Access area; own-address and origin checks, no framing, strict response headers, only opens from a navigation you made, ignores presses made in the first second after it appears; `control_bind` must be loopback; secret files private to the server's account. Also ships the work done after 0.6.0: a separate PDF size limit, live size limits, more robust PDF extraction, the data-plane access log and the first sign-in modes. Several rounds of independent security review. 50 tools. |
 | 0.6.0 | Dashboard and usage analytics: per-tool and per-folder token tracking, usage history, response-time chart, trend lines, log viewer, access-token management, logging toggle, restart and stop. 47 tools. |
 | 0.5.0 | Native HTTP transport (one process, no bridge), dashboard with live metrics and tool switching, structured logs, atomic writes, Windows service support. |
 | 0.4.2 | Idle self-exit for stdio processes behind gateways that never stop them. |

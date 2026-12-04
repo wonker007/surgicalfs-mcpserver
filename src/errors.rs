@@ -127,11 +127,25 @@ impl SurgicalError {
         )
     }
 
+    /// A text tool was asked to read a binary file. The suggestion names the tool
+    /// that does read this kind of file (chosen from the extension).
     pub fn binary_file(path: &str) -> Self {
         Self::new(
             ErrorCode::BinaryFile,
             format!("File '{}' appears to be binary.", path),
-            "Use file_info for metadata, or pdf_extract/docx_extract/xlsx_read for document formats.",
+            binary_suggestion(path),
+        )
+    }
+
+    /// A text tool was asked to replace or extend a binary file.
+    pub fn binary_destination(path: &str) -> Self {
+        Self::new(
+            ErrorCode::BinaryFile,
+            format!(
+                "File '{}' is binary; writing text into it would destroy it.",
+                path
+            ),
+            "Write to a new path, or remove the file first with file_delete.",
         )
     }
 
@@ -161,6 +175,25 @@ impl SurgicalError {
             format!("{}: {}", context, err),
             "Check file permissions and path.",
         )
+    }
+}
+
+/// Which tool to use instead of a text tool, from the file extension. One short
+/// line: it is sent to the model with every refusal.
+fn binary_suggestion(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "Use pdf_info or pdf_extract.",
+        "docx" => "Use docx_extract.",
+        "pptx" | "pptm" | "ppsx" => "Use pptx_info or pptx_extract.",
+        "xlsx" | "xlsm" | "xlsb" => "Use xlsx_info, xlsx_read or xlsx_query.",
+        "xls" | "ods" => "Use xlsx_info or xlsx_read; the server must allow old spreadsheet formats.",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => "Use read_media_file to view it.",
+        _ => "Text tools cannot read it. Use file_info for metadata, or file_copy / file_move to place it.",
     }
 }
 

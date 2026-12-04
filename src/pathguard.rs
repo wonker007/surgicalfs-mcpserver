@@ -279,6 +279,27 @@ impl PathGuard {
         self
     }
 
+    /// Does this path, judged by its text alone, name a file on this computer
+    /// (or on a share an allowed folder lives on)?
+    ///
+    /// The path check works by opening the path and asking where it really is.
+    /// For a path that names another computer (`\\host\share\...`), a pipe
+    /// or a device, the opening itself is the harm: the server connects to that
+    /// computer, as its own account, before the answer comes back "not allowed".
+    /// Such paths are refused before anything is opened. Windows only: elsewhere
+    /// every path is a local name.
+    pub fn stays_on_this_computer(&self, path: &str) -> bool {
+        #[cfg(windows)]
+        {
+            windows_path_stays_local(path, &self.allowed_dirs)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            true
+        }
+    }
+
     /// Validate a path against the allowlist. Returns the canonicalized path.
     pub fn validate(&self, path: &str) -> SurgicalResult<PathBuf> {
         // Reject null bytes
@@ -288,6 +309,9 @@ impl PathGuard {
                 "Path contains null bytes.",
                 "Remove null bytes from the path.",
             ));
+        }
+        if !self.stays_on_this_computer(path) {
+            return Err(SurgicalError::path_denied(path));
         }
 
         let input_path = Path::new(path);
@@ -323,6 +347,9 @@ impl PathGuard {
                 "Path contains null bytes.",
                 "Remove null bytes from the path.",
             ));
+        }
+        if !self.stays_on_this_computer(path) {
+            return Err(SurgicalError::path_denied(path));
         }
 
         let input_path = Path::new(path);
@@ -366,7 +393,19 @@ impl PathGuard {
             )
         })?;
 
-        Ok(canonical_parent.join(file_name))
+        // Only the parent folder was checked, so what is added to it must be one
+        // plain name and nothing more (see `is_plain_file_name`).
+        if !is_plain_file_name(file_name) {
+            return Err(SurgicalError::path_denied(path));
+        }
+        let candidate = canonical_parent.join(file_name);
+        // Whatever the name was, the result must sit directly in that folder.
+        if candidate.parent() != Some(canonical_parent.as_path())
+            || candidate.file_name() != Some(file_name)
+        {
+            return Err(SurgicalError::path_denied(path));
+        }
+        Ok(candidate)
     }
 
     /// Check file size against the configured maximum.
@@ -526,6 +565,146 @@ impl PathGuard {
     }
 }
 
+/// Is this ONE plain file or folder name, safe to add to a folder that has been
+/// checked?
+///
+/// A caller's "name" can be more than a name, and joining it to a checked folder
+/// would then leave that folder:
+/// - `..`, or anything with a separator in it;
+/// - on Windows, `D:x`: a path on a drive, which replaces the folder it is joined
+///   to;
+/// - on Windows, inside a `\\?\` path a `/` is an ordinary character, so
+///   `x/../../y` arrives as a single name. Once the prefix is gone, Windows reads
+///   it as a path that climbs out.
+///
+/// On Windows three more kinds of name are refused, because Windows does not
+/// take them as written:
+/// - `name:stream` writes a hidden second stream of a file;
+/// - a name that ends in a dot or a space is opened without it, so `a.txt.` is
+///   really `a.txt` (and a name of only dots or spaces is the folder itself);
+/// - `NUL`, `CON`, `COM1`, `LPT1` and their kin, with or without an extension,
+///   are devices, not files.
+pub fn is_plain_file_name(name: &std::ffi::OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    let one_normal_part = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(only)), None) if only == name
+    );
+    one_normal_part && !(cfg!(windows) && windows_reads_it_differently(&name.to_string_lossy()))
+}
+
+/// See [`is_plain_file_name`]: the Windows-only reasons to refuse a name.
+fn windows_reads_it_differently(name: &str) -> bool {
+    if name.contains([':', '/', '\\']) || name.ends_with(['.', ' ']) {
+        return true;
+    }
+    is_windows_device_name(name)
+}
+
+/// Is this name a Windows device (`NUL`, `CON`, `COM1`, `LPT1` and their kin)
+/// rather than a file? It counts with any extension, with a colon after it and
+/// with spaces before either: `nul.txt`, `COM1:` and `CON .log` are the devices
+/// too. (Newer Windows versions take some of these as ordinary names inside a
+/// folder. For a NEW name the cautious answer costs nothing.)
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let stem: Vec<char> = stem.to_uppercase().chars().collect();
+    let text: String = stem.iter().collect();
+    if matches!(
+        text.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    // COM0-COM9 and LPT0-LPT9, also written with a superscript 1, 2 or 3.
+    stem.len() == 4
+        && (text.starts_with("COM") || text.starts_with("LPT"))
+        && (stem[3].is_ascii_digit() || matches!(stem[3], '\u{b9}' | '\u{b2}' | '\u{b3}'))
+}
+
+/// Would Windows open a device for this path, or for any leading part of it?
+///
+/// The path check and `create_directory` look at leading parts of a path one by
+/// one, so each of them counts. Windows itself is asked how it reads the text
+/// (`std::path::absolute` converts the text and opens nothing): a device comes
+/// back as `\\.\<device>`. Which names are devices depends on the Windows
+/// version and on the spelling (`NUL`, `nul:`, `COM1 .txt`), so no list of ours
+/// is used here.
+#[cfg(windows)]
+fn windows_reads_a_device(text: &str) -> bool {
+    let mut so_far = PathBuf::new();
+    for part in Path::new(text).components() {
+        so_far.push(part);
+        if !matches!(part, std::path::Component::Normal(_)) {
+            continue;
+        }
+        if let Ok(full) = std::path::absolute(&so_far) {
+            if full.to_string_lossy().starts_with(r"\\.\") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// See [`PathGuard::stays_on_this_computer`]. True for a path on a drive and for
+/// a relative path; for a share only when an allowed folder is on that same
+/// share; false for pipes, devices (also a device name such as `NUL` or `COM1:`
+/// where Windows would open the device) and every other special form.
+#[cfg(windows)]
+fn windows_path_stays_local(path: &str, allowed_dirs: &[PathBuf]) -> bool {
+    use std::path::{Component, Prefix};
+    // Windows takes `/` for `\` in these forms, so judge the text with one kind
+    // of separator.
+    let text: String = path
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+    // `\??\...` is a raw system path. Rust reads it as an ordinary path that
+    // starts at the drive's root; Windows does not.
+    if text.starts_with(r"\??\") {
+        return false;
+    }
+    let share_of = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some((server.to_ascii_lowercase(), share.to_ascii_lowercase()))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if windows_reads_a_device(&text) {
+        return false;
+    }
+    let mut parts = Path::new(&text).components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => true,
+            // `\\?\C:` with nothing after it is the volume itself, not a folder
+            // on it.
+            Prefix::VerbatimDisk(_) => matches!(parts.next(), Some(Component::RootDir)),
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+                let wanted = share_of(Path::new(&text));
+                wanted.is_some() && allowed_dirs.iter().any(|dir| share_of(dir) == wanted)
+            }
+            // `\\.\...` (pipes, devices) and the other `\\?\...` forms.
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => false,
+        },
+        // Two separators at the start always mean a network or device path to
+        // Windows, also when a name part is empty and Rust therefore finds no
+        // full `\\server\share` (`\\host\\share`, `\\\host\share`, a bare
+        // `\\host`).
+        _ if text.starts_with(r"\\") => false,
+        // No prefix: a relative path, or one that starts at the current drive.
+        _ => true,
+    }
+}
+
 /// Case-insensitive path prefix check on Windows, case-sensitive elsewhere.
 fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     if cfg!(windows) {
@@ -545,6 +724,268 @@ fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_plain_file_name_is_one_name_and_nothing_more() {
+        use std::ffi::OsStr;
+        for name in [
+            "notes.txt",
+            ".hidden",
+            "name with spaces.md",
+            "a.b.c",
+            "\u{d55c}\u{ae00}.txt",
+        ] {
+            assert!(is_plain_file_name(OsStr::new(name)), "{name}");
+        }
+        for name in ["..", ".", "", "a/b", "/abs", "a/../b"] {
+            assert!(!is_plain_file_name(OsStr::new(name)), "{name}");
+        }
+        // Windows gives these a meaning of their own; elsewhere they are
+        // ordinary characters in a name.
+        let windows_only = [
+            "C:evil.txt",
+            "D:evil.txt",
+            "file.txt:stream",
+            "a\\b",
+            "x\\..\\y",
+            // Opened without the trailing dot or space; only dots or spaces is
+            // the folder itself.
+            "a.txt.",
+            "a.txt ",
+            "...",
+            ". .",
+            "   ",
+            // Devices, with or without an extension.
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "lpt9.md",
+            "CON .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM\u{b9}",
+            "COM1:",
+            "nul :",
+        ];
+        for name in windows_only {
+            assert_eq!(
+                is_plain_file_name(OsStr::new(name)),
+                !cfg!(windows),
+                "{name:?}"
+            );
+        }
+        // Names that only look like those.
+        for name in ["CONSOLE.txt", "nul_report.md", "COM10", "a.b", "LPT", "com"] {
+            assert!(is_plain_file_name(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn validate_new_returns_a_path_directly_inside_the_checked_folder() {
+        let base = std::env::temp_dir().join(format!("sfs-pg-new-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let real = dunce::canonicalize(&base).unwrap();
+        let guard =
+            PathGuard::new(&[base.to_string_lossy().to_string()], false, 5_000_000).unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+
+        let ok = guard
+            .validate_new(&format!("{}{sep}new.txt", base.display()))
+            .unwrap();
+        assert_eq!(ok, real.join("new.txt"));
+        // A trailing separator still names that one file.
+        let ok = guard
+            .validate_new(&format!("{}{sep}new.txt{sep}", base.display()))
+            .unwrap();
+        assert_eq!(ok, real.join("new.txt"));
+
+        for bad in [
+            format!("{}{sep}..", base.display()),
+            format!("{}{sep}sub{sep}..{sep}..{sep}out.txt", base.display()),
+        ] {
+            assert!(guard.validate_new(&bad).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(&base).ok();
+    }
+
+    /// A root Windows can only reach in its `\\?\` form (here: a folder whose
+    /// name ends in a dot) keeps that form. Inside it a `/` or `..` in a name
+    /// is literal text to Windows, but joining it onto the folder would let
+    /// Rust resolve it. The name check must stop that as well.
+    #[cfg(windows)]
+    #[test]
+    fn validate_new_under_a_root_that_keeps_its_verbatim_prefix() {
+        let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let root = format!(r"\\?\{}\sfs-vroot-{}.", temp.display(), std::process::id());
+        fs::create_dir(&root).unwrap();
+        let guard = PathGuard::new(std::slice::from_ref(&root), false, 5_000_000).unwrap();
+        let ok = guard.validate_new(&format!(r"{root}\new.txt"));
+        let bad: Vec<bool> = [
+            r"\x/../../evil.txt",
+            r"\..\evil.txt",
+            r"\C:evil.txt",
+            r"\n.txt:s",
+        ]
+        .iter()
+        .map(|s| guard.validate_new(&format!("{root}{s}")).is_ok())
+        .collect();
+        let _ = fs::remove_dir(&root);
+        let ok = ok.unwrap();
+        assert!(
+            ok.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            ok.display()
+        );
+        assert_eq!(ok.file_name().unwrap(), "new.txt");
+        assert_eq!(bad, [false; 4]);
+    }
+
+    /// A path that names another computer, a pipe or a device is refused from
+    /// its text alone. Opening it first, as the check once did, makes the server
+    /// connect to that computer before saying no.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_or_device_path_is_refused_before_anything_is_opened() {
+        let temp = std::env::temp_dir();
+        let guard =
+            PathGuard::new(&[temp.to_string_lossy().to_string()], false, 5_000_000).unwrap();
+        for p in [
+            r"\\127.0.0.1\sfs-no-share\x.txt",
+            "//127.0.0.1/sfs-no-share/x.txt",
+            r"\\?\UNC\127.0.0.1\sfs-no-share\x.txt",
+            r"\\.\pipe\sfs-no-pipe",
+            r"\\.\UNC\127.0.0.1\sfs-no-share\x.txt",
+            r"\??\UNC\127.0.0.1\sfs-no-share\x.txt",
+            r"\\?\GLOBALROOT\Device\Null",
+        ] {
+            assert!(!guard.stays_on_this_computer(p), "{p}");
+            assert_eq!(
+                guard.validate(p).unwrap_err().0.code,
+                ErrorCode::PathDenied,
+                "{p}"
+            );
+            assert_eq!(
+                guard.validate_new(p).unwrap_err().0.code,
+                ErrorCode::PathDenied,
+                "{p}"
+            );
+        }
+        // Ordinary spellings of local paths are not affected.
+        for p in [
+            r"C:\Users\x.txt",
+            "C:/Users/x.txt",
+            r"\\?\C:\Users\x.txt",
+            r"relative\x.txt",
+            "x.txt",
+            r"\rooted\x.txt",
+        ] {
+            assert!(guard.stays_on_this_computer(p), "{p}");
+        }
+    }
+
+    /// Windows reads any text that starts with two separators as a network or
+    /// device path, also when a name part is empty (`\\host\\share`) and Rust
+    /// therefore sees no `\\server\share` prefix at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_path_with_an_empty_name_part_is_still_refused() {
+        let temp = std::env::temp_dir();
+        let guard =
+            PathGuard::new(&[temp.to_string_lossy().to_string()], false, 5_000_000).unwrap();
+        for p in [
+            r"\\127.0.0.1\\sfs-no-share\x.txt",
+            r"\\127.0.0.1\/sfs-no-share\x.txt",
+            "//127.0.0.1//sfs-no-share/x.txt",
+            r"\\\127.0.0.1\sfs-no-share\x.txt",
+            r"\\127.0.0.1",
+            r"\\127.0.0.1\",
+            r"\\127.0.0.1@80",
+            r"\\127.0.0.1@SSL\\x",
+            r"\\.",
+            r"\\?",
+        ] {
+            assert!(!guard.stays_on_this_computer(p), "{p}");
+            assert_eq!(
+                guard.validate(p).unwrap_err().0.code,
+                ErrorCode::PathDenied,
+                "{p}"
+            );
+            assert_eq!(
+                guard.validate_new(p).unwrap_err().0.code,
+                ErrorCode::PathDenied,
+                "{p}"
+            );
+        }
+    }
+
+    /// Opening a device is not opening a file. Which spellings are devices is
+    /// Windows' own call and differs between versions, so only spellings that
+    /// are devices on every version are asserted here, and names that never
+    /// are.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_windows_reads_as_a_device_is_refused_before_anything_is_opened() {
+        let temp = std::env::temp_dir();
+        let guard =
+            PathGuard::new(&[temp.to_string_lossy().to_string()], false, 5_000_000).unwrap();
+        for p in [
+            "COM1",
+            "nul",
+            "CONIN$",
+            "nul:",
+            "NUL::",
+            "COM1:",
+            "con:",
+            "aux:",
+            "prn:",
+            "lpt1:",
+            "C:nul:",
+            r".\nul:",
+            r"C:\allowed\nul",
+            r"C:\allowed\nul:",
+            r"C:\allowed\nul :",
+            r"C:\allowed\nul: ",
+            r"C:\allowed\nul:\..\x.txt",
+            r"\\?\C:",
+        ] {
+            assert!(!guard.stays_on_this_computer(p), "{p}");
+            assert_eq!(
+                guard.validate(p).unwrap_err().0.code,
+                ErrorCode::PathDenied,
+                "{p}"
+            );
+        }
+        for p in [
+            r"C:\allowed\a.txt",
+            r"C:\allowed\null.txt",
+            r"C:\allowed\console\a.txt",
+            "COM10",
+            r"\\?\C:\allowed\a.txt",
+        ] {
+            assert!(guard.stays_on_this_computer(p), "{p}");
+        }
+    }
+
+    /// A share is reachable only when an allowed folder itself lives on it.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_is_local_enough_only_when_an_allowed_folder_is_on_it() {
+        let on_share =
+            |allowed: &str, path: &str| windows_path_stays_local(path, &[PathBuf::from(allowed)]);
+        let allowed = r"\\?\UNC\files\team\docs";
+        assert!(on_share(allowed, r"\\files\team\docs\a.txt"));
+        assert!(
+            on_share(allowed, r"\\FILES\Team\other\a.txt"),
+            "same share, any case"
+        );
+        assert!(on_share(allowed, r"\\?\UNC\files\team\a.txt"));
+        assert!(!on_share(allowed, r"\\files\other\a.txt"), "another share");
+        assert!(
+            !on_share(allowed, r"\\elsewhere\team\a.txt"),
+            "another computer"
+        );
+        assert!(!on_share(r"C:\allowed", r"\\files\team\a.txt"));
+    }
 
     #[test]
     fn test_null_bytes_rejected() {

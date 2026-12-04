@@ -58,8 +58,11 @@ pub fn directory_list(
             .max_depth(Some(depth + 1)) // +1 because ignore walker counts root as depth 0
             .hidden(!show_hidden)
             .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
+            // Not git's own exclude list or the global ignore file: both are
+            // found through pointers a caller may have written (see
+            // `compat::search_files`).
+            .git_global(false)
+            .git_exclude(false)
             .build();
         walker
             .filter_map(|e| e.ok())

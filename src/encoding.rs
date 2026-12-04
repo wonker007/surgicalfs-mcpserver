@@ -72,10 +72,29 @@ fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Check if bytes appear to be a binary file by looking for null bytes in the first 8KB.
+/// How a file starts when it is one of the common binary formats. Some of these
+/// (PDF above all) can run for kilobytes without a zero byte, so the zero-byte
+/// test alone would call them text.
+const BINARY_SIGNATURES: &[&[u8]] = &[
+    b"%PDF-",                            // PDF
+    b"PK\x03\x04",                       // zip: Office files, archives
+    b"PK\x05\x06",                       // empty zip
+    b"\x89PNG\r\n\x1a\n",                // PNG
+    b"\xFF\xD8\xFF",                     // JPEG
+    b"GIF87a",                           // GIF
+    b"GIF89a",                           // GIF
+    b"\x1F\x8B\x08",                     // gzip
+    b"7z\xBC\xAF\x27\x1C",               // 7-Zip
+    b"Rar!\x1A\x07",                     // RAR
+    b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", // old Office files (OLE2)
+];
+
+/// Do these bytes (a whole file, or its start) belong to a binary file? True
+/// when the first 8 KB hold a zero byte, or the file starts with the signature of
+/// a known binary format.
 pub fn is_binary(bytes: &[u8]) -> bool {
     let check_len = bytes.len().min(8192);
-    bytes[..check_len].contains(&0)
+    bytes[..check_len].contains(&0) || BINARY_SIGNATURES.iter().any(|sig| bytes.starts_with(sig))
 }
 
 #[cfg(test)]
@@ -111,5 +130,56 @@ mod tests {
     fn test_binary_detection() {
         assert!(is_binary(&[0x00, 0x01, 0x02]));
         assert!(!is_binary(b"hello world"));
+    }
+
+    #[test]
+    fn binary_formats_are_known_by_their_first_bytes_even_without_a_zero_byte() {
+        let cases: [&[u8]; 11] = [
+            b"%PDF-1.7\n1 0 obj",
+            b"PK\x03\x04\x14\x01",
+            b"PK\x05\x06",
+            b"\x89PNG\r\n\x1a\n....",
+            b"\xFF\xD8\xFF\xE0",
+            b"GIF87a\x01\x01",
+            b"GIF89a\x01\x01",
+            b"\x1F\x8B\x08\x08abcd",
+            b"7z\xBC\xAF\x27\x1C\x01\x04",
+            b"Rar!\x1A\x07\x01",
+            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
+        ];
+        for bytes in cases {
+            assert!(!bytes.contains(&0), "the case must not rely on a zero byte");
+            assert!(is_binary(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn text_that_only_resembles_a_signature_stays_text() {
+        let cases: [&[u8]; 9] = [
+            b"",
+            b"%PDF is how a PDF file starts",
+            b"% PDF-1.7",
+            b"PK is short for primary key",
+            b"GIF images are small",
+            b"GIF89 a",
+            b"Rar! said the lion",
+            b"\xEF\xBB\xBF%PDF- after a byte-order mark is still a text file",
+            b"caf\xE9 au lait (Windows-1252)",
+        ];
+        for bytes in cases {
+            assert!(!is_binary(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn a_signature_counts_only_at_the_very_start() {
+        assert!(!is_binary(b"see %PDF-1.7 and PK\x03\x04 below"));
+        // Only the first 8 KB are searched for a zero byte.
+        let mut late_zero = vec![b'a'; 8192];
+        late_zero.push(0);
+        assert!(!is_binary(&late_zero));
+        let mut early_zero = vec![b'a'; 8191];
+        early_zero.push(0);
+        assert!(is_binary(&early_zero));
     }
 }
