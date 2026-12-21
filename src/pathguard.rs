@@ -289,15 +289,7 @@ impl PathGuard {
     /// Such paths are refused before anything is opened. Windows only: elsewhere
     /// every path is a local name.
     pub fn stays_on_this_computer(&self, path: &str) -> bool {
-        #[cfg(windows)]
-        {
-            windows_path_stays_local(path, &self.allowed_dirs)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = path;
-            true
-        }
+        text_stays_on_this_computer(path, &self.allowed_dirs)
     }
 
     /// Validate a path against the allowlist. Returns the canonicalized path.
@@ -593,6 +585,23 @@ pub fn is_plain_file_name(name: &std::ffi::OsStr) -> bool {
     one_normal_part && !(cfg!(windows) && windows_reads_it_differently(&name.to_string_lossy()))
 }
 
+/// The rule of [`PathGuard::stays_on_this_computer`] on its own, for the callers
+/// that have no guard (the dashboard's list of allowed folders, 0.7.3): does this
+/// path, judged by its text alone, name something on this computer, or on a share
+/// that one of `allowed_dirs` is on? Nothing is opened. Windows only: elsewhere
+/// every path is a local name. The one place the rule is written.
+pub fn text_stays_on_this_computer(path: &str, allowed_dirs: &[PathBuf]) -> bool {
+    #[cfg(windows)]
+    {
+        windows_path_stays_local(path, allowed_dirs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, allowed_dirs);
+        true
+    }
+}
+
 /// See [`is_plain_file_name`]: the Windows-only reasons to refuse a name.
 fn windows_reads_it_differently(name: &str) -> bool {
     if name.contains([':', '/', '\\']) || name.ends_with(['.', ' ']) {
@@ -705,8 +714,9 @@ fn windows_path_stays_local(path: &str, allowed_dirs: &[PathBuf]) -> bool {
     }
 }
 
-/// Case-insensitive path prefix check on Windows, case-sensitive elsewhere.
-fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+/// Case-insensitive path prefix check on Windows, case-sensitive elsewhere. (Also
+/// the dashboard's list of allowed folders judges "inside" and "the same" by it.)
+pub fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     if cfg!(windows) {
         // On Windows, do case-insensitive component comparison
         let path_str = path.to_string_lossy().to_lowercase();

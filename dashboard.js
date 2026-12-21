@@ -94,10 +94,30 @@ for (const type of ['click', 'dblclick', 'auxclick', 'contextmenu']) {
   guard(type, () => inPause() || pointerHeld());
 }
 
-// The per-boot control token, injected by the server into a <meta> tag.
-const tokenMeta = document.querySelector('meta[name="sfs-ctl-token"]');
-const CTL_TOKEN = tokenMeta ? tokenMeta.getAttribute('content') || '' : '';
-const HEADERS = { 'Authorization': 'Bearer ' + CTL_TOKEN, 'X-SurgicalFS-Ctl': '1' };
+// Linking (0.7.3). The page holds no secret, and the dashboard key never leaves
+// this browser: it is not sent, not put in an address and not kept as text. The
+// pasted key is imported at once as a signing key that cannot be exported (the
+// browser's own cryptography), kept in the browser's database (IndexedDB) for
+// this address, and the text is dropped. (No page's script can read the key out of
+// there, and a false page cannot either. The browser writes it into its profile
+// folder, though: a program that runs as the operator and can read that folder can
+// read it.) To get the control token of a server
+// start the page asks the server for a nonce (POST /session {begin}) and answers
+// it with a proof — HMAC-SHA256 over a fixed line and the nonce — that only the
+// holder of the key can make. The control token is kept in memory only, never
+// stored. A program that answers in the server's place gets a proof over ITS nonce
+// and nothing else.
+let CTL_TOKEN = '';     // the control token of this server start (memory only)
+let OWN = '';           // the server's own address, as the server put it in the page ('' if none)
+let AT_OWN = false;     // this page was opened at that address
+let TAB_KEY = null;     // a key kept for this tab only, where the browser cannot keep it: { key|raw, mark }
+let appStarted = false;
+let linkLost = false;   // the server did not accept the key this browser keeps (or there is none)
+let keptRefused = false; // the key this browser keeps was refused (the card offers to forget it)
+let refusedMark = '';   // the mark of the key whose proof the server refused (what "Forget it" may delete)
+let linkedMark = '';    // the mark of the key this page linked with last (what "Unlink all" may delete)
+let lastRenewal = '';   // '' | 'refused' | 'unreachable' | 'nokey' | 'unlinked': why the page is not let in
+function authHeaders() { return { 'Authorization': 'Bearer ' + CTL_TOKEN, 'X-SurgicalFS-Ctl': '1' }; }
 const TABS = ['overview', 'access', 'tools', 'usage', 'logs', 'settings'];
 const LAT_BUCKETS = [
   ['lt_1ms', '<1 ms'], ['lt_10ms', '<10 ms'], ['lt_50ms', '<50 ms'], ['lt_100ms', '<100 ms'],
@@ -213,20 +233,269 @@ async function copyText(text, btn) {
   }
 }
 
+// ── The dashboard key and the control token ──
+const PROOF_PREFIX = 'surgicalfs dashboard session v1\n';
+const KEY_DB = 'surgicalfs-dashboard', KEY_STORE = 'link', KEY_RECORD = 'key';
+const text8 = new TextEncoder();
+const HAS_SUBTLE = !!(window.crypto && window.crypto.subtle && typeof window.crypto.subtle.importKey === 'function');
+function toHex(bytes) { return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''); }
+
+// A small SHA-256 and HMAC-SHA256, used only where the browser offers no
+// cryptography on this address (the key then lives in this tab's memory only).
+const K256 = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+function sha256(bytes) {
+  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const n = bytes.length;
+  const total = ((n + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(total);
+  buf.set(bytes);
+  buf[n] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(total - 8, Math.floor(n / 0x20000000), false);
+  view.setUint32(total - 4, (n << 3) >>> 0, false);
+  const w = new Uint32Array(64);
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15], b = w[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + K256[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, h[i], false);
+  return out;
+}
+function hmacSha256(key, msg) {
+  const k = new Uint8Array(64);
+  k.set(key.length > 64 ? sha256(key) : key);
+  const inner = new Uint8Array(64 + msg.length), outer = new Uint8Array(96);
+  for (let i = 0; i < 64; i++) { inner[i] = k[i] ^ 0x36; outer[i] = k[i] ^ 0x5c; }
+  inner.set(msg, 64);
+  outer.set(sha256(inner), 64);
+  return sha256(outer);
+}
+async function sha256Of(bytes) {
+  if (HAS_SUBTLE) { try { return new Uint8Array(await window.crypto.subtle.digest('SHA-256', bytes)); } catch (_) { /* use ours */ } }
+  return sha256(bytes);
+}
+
+// The browser's database (IndexedDB): one database, one store, one record — the
+// signing key (a CryptoKey that cannot be exported) and its mark. Every call opens
+// the database anew, so a key that another tab has just stored is the key used.
+function keyDb(mode, work) {
+  return new Promise((resolve, reject) => {
+    const open = window.indexedDB.open(KEY_DB, 1);
+    open.onupgradeneeded = () => { try { open.result.createObjectStore(KEY_STORE); } catch (_) { /* it is there */ } };
+    open.onerror = () => reject(open.error || new Error('The browser keeps no data here.'));
+    open.onblocked = () => reject(new Error('The browser database is busy.'));
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction(KEY_STORE, mode);
+        const req = work(tx.objectStore(KEY_STORE));
+        tx.oncomplete = () => { db.close(); resolve(req ? req.result : undefined); };
+        tx.onerror = tx.onabort = () => { db.close(); reject(tx.error || new Error('The browser database failed.')); };
+      } catch (e) { try { db.close(); } catch (_) { /* closed */ } reject(e); }
+    };
+  });
+}
+// The key this browser keeps now, or null: a key kept for this tab only, else the
+// one in the database, read anew.
+async function readKey() {
+  if (TAB_KEY) return TAB_KEY;
+  try {
+    const rec = await keyDb('readonly', s => s.get(KEY_RECORD));
+    return rec && (rec.key || rec.raw) && typeof rec.mark === 'string' ? rec : null;
+  } catch (_) { return null; }
+}
+// A key as this browser holds it: imported once as a signing key that cannot be
+// exported (the text is dropped by the caller), with its mark — the first 8 hex
+// digits of the text's SHA-256, which says which key it is and opens nothing.
+// Without cryptography here the bytes are held in a variable instead.
+async function makeKeyRec(text) {
+  const bytes = text8.encode(text);
+  const mark = toHex(await sha256Of(bytes)).slice(0, 8);
+  if (HAS_SUBTLE) {
+    try {
+      const key = await window.crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      return { key, mark };
+    } catch (_) { /* hold the bytes instead */ }
+  }
+  return { raw: bytes, mark };
+}
+// Every tab of this browser tells the others when it stores or deletes the key
+// (where the browser has BroadcastChannel; the page works without it). The message
+// holds nothing: the others look at what is kept.
+let keyChannel = null;
+try { if (typeof BroadcastChannel === 'function') keyChannel = new BroadcastChannel('surgicalfs-dashboard-key'); } catch (_) { keyChannel = null; }
+function announceKeyChange() { try { if (keyChannel) keyChannel.postMessage('changed'); } catch (_) { /* nobody to tell */ } }
+// Keep the key for the next visit if the browser lets us; otherwise for this tab.
+async function keepKey(rec) {
+  if (rec.key) {
+    try { await keyDb('readwrite', s => s.put(rec, KEY_RECORD)); TAB_KEY = null; announceKeyChange(); return; } catch (_) { /* this tab only */ }
+  }
+  TAB_KEY = rec;
+}
+// Delete the key this browser keeps, whichever it is (the person asked).
+async function dropKey() {
+  TAB_KEY = null;
+  try { await keyDb('readwrite', s => s.delete(KEY_RECORD)); } catch (_) { /* nothing was kept */ }
+  announceKeyChange();
+}
+// Delete the kept key only when it is the one with this mark, looked at and deleted
+// in ONE transaction: a key that another tab stored a moment ago is never deleted.
+// Resolves whether it deleted.
+async function dropKeyIf(mark) {
+  if (TAB_KEY) { if (TAB_KEY.mark !== mark) return false; TAB_KEY = null; return true; }
+  if (!mark) return false;
+  let found = null;
+  try {
+    found = await keyDb('readwrite', s => {
+      const g = s.get(KEY_RECORD);
+      g.onsuccess = () => { if (g.result && g.result.mark === mark) s.delete(KEY_RECORD); };
+      return g;
+    });
+  } catch (_) { return false; }
+  const deleted = !!found && found.mark === mark;
+  if (deleted) announceKeyChange();
+  return deleted;
+}
+// The proof for a nonce: HMAC-SHA256 over the fixed line and the nonce, as 64
+// lower-case hex digits.
+async function proofOf(rec, nonce) {
+  const msg = text8.encode(PROOF_PREFIX + nonce);
+  if (rec.key) return toHex(new Uint8Array(await window.crypto.subtle.sign('HMAC', rec.key, msg)));
+  return toHex(hmacSha256(rec.raw, msg));
+}
+
+const NONCE_FORM = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+async function postSession(body) {
+  let r;
+  try {
+    r = await fetch('/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store', redirect: 'error', credentials: 'omit' });
+  } catch (_) { return { status: 0 }; }
+  let data = null;
+  if (r.ok) { try { data = await r.json(); } catch (_) { /* not the answer we expect */ } }
+  return { status: r.status, data };
+}
+// One exchange with a key in hand: ask for a nonce, answer it with the proof.
+// Resolves 'ok' (CTL_TOKEN is set), 'refused' (the server does not accept this
+// key), 'unreachable' (no usable answer), 'nokey' (the key cannot sign) or
+// 'foreign' (this page is not at the server's own address: nothing is sent).
+async function exchangeWith(rec) {
+  if (!AT_OWN) return 'foreign';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const asked = await postSession({ begin: true });
+    const nonce = asked.data && typeof asked.data.nonce === 'string' ? asked.data.nonce : '';
+    // Only a nonce of the form the server makes (URL-safe text, one dot, at most 128
+    // characters) is answered: what else a program in its place sends gets no proof.
+    if (asked.status !== 200 || nonce.length > 128 || !NONCE_FORM.test(nonce)) return 'unreachable';
+    let proof;
+    try { proof = await proofOf(rec, nonce); } catch (_) { return 'nokey'; }
+    const got = await postSession({ nonce, proof });
+    if (got.status === 400 && attempt === 0) continue; // out of date: begin again, once
+    if (got.status === 401) return 'refused';
+    if (got.status === 200 && got.data && typeof got.data.token === 'string' && got.data.token) { CTL_TOKEN = got.data.token; linkedMark = rec.mark; return 'ok'; }
+    return 'unreachable';
+  }
+  return 'unreachable';
+}
+// The same, with the key this browser keeps (read anew).
+async function exchange() {
+  const rec = await readKey();
+  if (!rec) return 'nokey';
+  const res = await exchangeWith(rec);
+  if (res === 'refused') refusedMark = rec.mark;
+  return res;
+}
+// The key in a pasted text: the key alone, or everything the command printed.
+function keyFrom(text) {
+  for (const word of String(text || '').split(/\s+/)) {
+    const t = word.replace(/^[^A-Za-z0-9_-]+|[^A-Za-z0-9_-]+$/g, '');
+    if (/^[A-Za-z0-9_-]{43}$/.test(t)) return t;
+  }
+  return '';
+}
+// After a 401: ask again by the same exchange, once for every request that waits
+// on it. A key that is refused (or gone) ends the asking until this browser is
+// linked again; nothing is deleted.
+let renewing = null;
+function renewToken() {
+  if (!renewing) {
+    renewing = (async () => {
+      const res = await exchange();
+      lastRenewal = res === 'ok' ? '' : res;
+      if (res === 'refused' || res === 'nokey') { linkLost = true; keptRefused = res === 'refused'; }
+      if (res === 'ok' && shuttingDown === 'restart') restartDone();
+      return res === 'ok';
+    })().finally(() => { renewing = null; });
+  }
+  return renewing;
+}
+// Can a request that was sent with `sentWith` and refused be sent once more? Yes
+// when the token has changed meanwhile (another request was renewed first) or a new
+// exchange gives one. Never when this page is not let in any more (it was unlinked,
+// or the key it keeps was refused): nothing is asked for it.
+async function tokenMoved(sentWith) {
+  if (linkLost) return false;
+  if (CTL_TOKEN !== sentWith) return true;
+  return renewToken();
+}
+// One request with the control token. After a 401 (the server restarted and has
+// a new token, or "Unlink all browsers" was pressed) a new exchange is made and
+// the request sent once more; a refused request was never carried out, so sending
+// it again is safe. Resolves the response, or null when this page is no longer
+// let in. Throws when the server does not answer.
+async function fetchAuthed(path, init) {
+  if (linkLost) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sentWith = CTL_TOKEN;
+    const r = await fetch(path, { ...(init || {}), headers: { ...((init && init.headers) || {}), ...authHeaders() }, redirect: 'error' });
+    if (r.status !== 401) return r;
+    if (attempt === 0 && await tokenMoved(sentWith)) continue;
+    break;
+  }
+  onUnauthorized();
+  return null;
+}
+
 // ── API ──
 class ApiError extends Error {
   constructor(msg, status) { super(msg); this.status = status; }
 }
 async function api(path, body) {
-  const init = { headers: { ...HEADERS } };
+  const init = {};
   if (body !== undefined) {
     init.method = 'POST';
-    init.headers['Content-Type'] = 'application/json';
+    init.headers = { 'Content-Type': 'application/json' };
     init.body = JSON.stringify(body);
   }
   let r;
-  try { r = await fetch(path, init); } catch (_) { throw new ApiError('The server did not answer.', 0); }
-  if (r.status === 401) { onUnauthorized(); throw new ApiError('This page needs to be reloaded to reconnect.', 401); }
+  try { r = await fetchAuthed(path, init); } catch (_) { throw new ApiError('The server did not answer.', 0); }
+  if (!r) throw new ApiError('This page needs to be reloaded to reconnect.', 401);
   if (!r.ok) {
     let t = '';
     try { t = (await r.text()).trim(); } catch (_) { /* no body */ }
@@ -313,18 +582,23 @@ document.querySelectorAll('.tab').forEach(btn => {
     if (j !== null) { e.preventDefault(); showTab(TABS[j], true); }
   });
 });
-window.addEventListener('hashchange', () => { const t = tabFromHash(); if (t) showTab(t); });
+window.addEventListener('hashchange', () => {
+  const t = tabFromHash();
+  if (t && appStarted) showTab(t);
+});
 document.addEventListener('click', e => {
   const g = e.target.closest('[data-goto]');
   if (g) { e.preventDefault(); showTab(g.dataset.goto); window.scrollTo(0, 0); }
 });
 function onTabShown(name) {
+  // A client secret shown once is emptied as soon as the Access tab is left.
+  if (name !== 'access') clearAppHandReveal();
   if (name === 'overview') renderOverview();
   else if (name === 'access') { if (OAUTH) renderAccess(true); loadOAuth(); loadAuth(); }
   else if (name === 'tools') loadTools();
   else if (name === 'usage') loadAnalytics();
   else if (name === 'logs') loadLogs();
-  else if (name === 'settings') { loadLimits(); renderServerFacts(); }
+  else if (name === 'settings') { loadLimits(); loadFolders(); renderServerFacts(); }
 }
 
 // ── Connection status, stale token, recovery ──
@@ -335,13 +609,20 @@ function setStatus(ok) {
   $('statusText').textContent = ok ? 'Running' : 'Not responding';
 }
 function onUnauthorized() {
-  // A 401 means the server restarted and minted a new control token. After a
-  // restart started from this page, reload straight away; otherwise ask.
-  if (shuttingDown === 'restart') { location.reload(); return; }
+  // A 401 that a new exchange did not mend. When the key this browser keeps was
+  // refused (or is gone) the link card takes over and says what to do. Otherwise
+  // the server could not be reached, or refused this page: say so; the polling goes
+  // on, so the page tries again by itself. Nothing reloads the page.
+  if (linkLost) { showLinkView(lastRenewal === 'nokey' || lastRenewal === 'unlinked' ? lastRenewal : 'refused'); return; }
+  // After a restart started from this page the new process is simply not up yet.
+  if (shuttingDown === 'restart' && lastRenewal === 'unreachable') return;
   setStatus(false);
+  setKids($('staleText'), lastRenewal === 'unreachable'
+    ? [el('b', { text: 'The server restarted.' }), ' This page could not reconnect by itself yet. It tries again every few seconds.']
+    : [el('b', { text: 'The server refused this page.' }), ' It tries again every few seconds.']);
   $('staleToken').hidden = false;
 }
-$('btnReload').addEventListener('click', () => location.reload());
+$('btnReload').addEventListener('click', () => { poll(); });
 
 // ── Polling ──
 let POLL_MS = parseInt(store('poll'), 10) || 5000;
@@ -376,6 +657,10 @@ function setPollInterval(ms) {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(poll, POLL_MS);
 }
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
 function showRecovery(summary) {
   if (summary) $('recoverySummary').textContent = summary;
   $('recoveryPanel').hidden = false;
@@ -406,9 +691,20 @@ async function serverAction(action) {
     $('statusDot').className = 'dot bad';
     showRecovery('The server is stopped');
   } else {
-    // Wait for the new process: polls fail, then answer 401 (new token) → reload.
+    // Wait for the new process: polls fail, then answer 401 (a new token); the page
+    // then asks for a new token by itself (no reload) and restartDone ends the wait.
     setTimeout(() => { if (shuttingDown === 'restart') showRecovery('The server has not come back yet'); }, 45000);
   }
+}
+// The restarted server answered a new exchange: this page is connected again.
+function restartDone() {
+  if (shuttingDown !== 'restart') return;
+  shuttingDown = null;
+  $('btnRestart').disabled = false; $('btnStop').disabled = false; $('btnRestartNow').disabled = false;
+  $('recoveryPanel').hidden = true;
+  setStatus(true);
+  restartEvents();
+  loadFolders(); // what the new start runs with: the restart bar's "allowed folders" ends
 }
 $('btnRestart').addEventListener('click', () => serverAction('restart'));
 $('btnStop').addEventListener('click', () => serverAction('stop'));
@@ -423,6 +719,7 @@ function renderRestartBar() {
   if (OAUTH && OAUTH.restart_required) what.push('sign-in settings');
   if (LOGGING && LOGGING.restart_required) what.push('file logging');
   if (authPending()) what.push('access token');
+  if (FOLDERS && FOLDERS.restart_required) what.push('allowed folders');
   $('restartBar').hidden = what.length === 0 || shuttingDown === 'stop';
   $('restartWhat').textContent = what.length ? '· ' + what.join(', ') : '';
 }
@@ -573,8 +870,10 @@ function addActivity(ev) {
 }
 // The live feed is read with fetch + a stream reader, so it carries the same
 // two headers as every other call (no token in a URL). Reconnects with
-// back-off; stops on 401 (the server restarted — the Reload banner takes over).
-let evBackoff = 1000, evStopped = false;
+// back-off; on 401 (the server restarted, or "Unlink all browsers" ended the
+// stream) a new exchange is made and the feed starts again; only a key that is
+// refused (or gone) stops it, until this browser is linked again.
+let evBackoff = 1000, evRefusals = 0, evGen = 0, evAbort = null;
 function onServerEvent(type, data) {
   try {
     if (type === 'tool_call') addActivity(JSON.parse(data));
@@ -600,19 +899,56 @@ function onSseBlock(block) {
   }
   if (data.length) onServerEvent(type, data.join('\n'));
 }
-async function startEvents() {
-  if (evStopped) return;
+// Start the feed anew (and end the one that runs): at the start, after a new key
+// and token, after this browser was linked again.
+function restartEvents() {
+  evGen++;
+  if (evAbort) { try { evAbort.abort(); } catch (_) { /* ended */ } }
+  evBackoff = 1000;
+  evRefusals = 0;
+  startEvents(evGen);
+}
+function stopEvents() {
+  evGen++;
+  if (evAbort) { try { evAbort.abort(); } catch (_) { /* ended */ } }
+}
+async function startEvents(gen) {
+  if (gen !== evGen || linkLost) return;
+  const ctl = new AbortController();
+  evAbort = ctl;
+  const again = () => {
+    if (gen !== evGen || shuttingDown === 'stop') return;
+    setTimeout(() => startEvents(gen), evBackoff);
+    evBackoff = Math.min(evBackoff * 2, 30000);
+  };
   try {
-    const r = await fetch('/events', { headers: HEADERS, cache: 'no-store' });
-    if (r.status === 401) { evStopped = true; onUnauthorized(); return; }
+    const sentWith = CTL_TOKEN;
+    const r = await fetch('/events', { headers: authHeaders(), cache: 'no-store', redirect: 'error', signal: ctl.signal });
+    if (gen !== evGen) return;
+    if (r.status === 401) {
+      const moved = await tokenMoved(sentWith);
+      if (gen !== evGen) return;
+      if (moved) {
+        // A new token: connect again at once, the first time; a server that goes on
+        // refusing is asked less and less often.
+        evRefusals++;
+        setTimeout(() => startEvents(gen), evRefusals === 1 ? 100 : evBackoff);
+        evBackoff = Math.min(evBackoff * 2, 30000);
+        return;
+      }
+      if (linkLost) { onUnauthorized(); return; }
+      again();
+      return;
+    }
     if (!r.ok || !r.body) throw new Error('events ' + r.status);
     evBackoff = 1000;
+    evRefusals = 0;
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || gen !== evGen) break;
       buf += dec.decode(value, { stream: true });
       let m;
       while ((m = /\r?\n\r?\n/.exec(buf))) {
@@ -621,9 +957,7 @@ async function startEvents() {
       }
     }
   } catch (_) { /* network drop — retry below */ }
-  if (evStopped || shuttingDown === 'stop') return;
-  setTimeout(startEvents, evBackoff);
-  evBackoff = Math.min(evBackoff * 2, 30000);
+  again();
 }
 
 function renderConnTrace() {
@@ -1184,7 +1518,8 @@ function renderApps(d, guide) {
   const access = d.access || { allowed_redirect_uris: [] };
   const uris = access.allowed_redirect_uris || [];
   const clients = d.clients || [];
-  $('appsCard').hidden = guide && uris.length === 0 && clients.length === 0 && $('appAddForm').hidden && !$('appResult').textContent;
+  $('appsCard').hidden = guide && uris.length === 0 && clients.length === 0 && $('appAddForm').hidden
+    && $('appHandForm').hidden && $('appHandReveal').hidden && !$('appResult').textContent;
   const rows = uris.map(u => {
     const r = el('li', { class: 'row' + (flashKey === 'app:' + u ? ' flash' : '') },
       el('div', { class: 'row-main' },
@@ -1202,10 +1537,11 @@ function renderApps(d, guide) {
     el('div', { class: 'row-main' },
       el('div', { class: 'row-title', text: c.name || 'Unnamed app' }),
       el('div', { class: 'row-meta' },
+        c.manual ? el('span', { class: 'tag', title: 'Has a client ID and secret made on this page', text: 'added by hand' }) : null,
         (c.redirect_targets || []).length ? el('span', { text: 'returns to ' + c.redirect_targets.join(', ') }) : null,
-        el('span', { text: 'registered ' + fmtDate(c.created_at) }),
+        el('span', { text: (c.manual ? 'added ' : 'registered ') + fmtDate(c.created_at) }),
         el('span', { text: plural(c.active_sessions || 0, 'active session') }))),
-    el('div', { class: 'row-actions' }, el('button', { type: 'button', class: 'btn sm danger', text: 'Disconnect', onclick: () => removeClient(c) }))))
+    el('div', { class: 'row-actions' }, el('button', { type: 'button', class: 'btn sm danger', text: c.manual ? 'Remove' : 'Disconnect', onclick: () => removeClient(c) }))))
     : [el('li', { class: 'row' }, el('p', { class: 'empty', text: d.running && d.running.mode === 'full' ? 'No app has connected yet.' : 'Apps register here once “Sign-in required” is running.' }))]);
   if (flashKey && flashKey.startsWith('app:')) flashKey = null;
 }
@@ -1216,10 +1552,14 @@ async function removeApp(u) {
   catch (e) { say('appResult', 'err', errText(e)); }
 }
 async function removeClient(c) {
-  const ok = await confirmDialog({ title: `Disconnect ${c.name || 'this app'}?`, body: 'This connection ends now. The app can connect again later — to block it for good, remove it from the AI apps list above.', confirm: 'Disconnect', danger: true });
+  const ok = c.manual
+    ? await confirmDialog({ title: `Remove ${c.name || 'this app'}?`, body: 'Its client ID and secret stop working now, and its sessions end. To connect it again, add it again and type the new client ID and secret into the AI service. Its redirect address stays on the allowed list; remove it under AI apps if nothing else uses it.', confirm: 'Remove', danger: true })
+    : await confirmDialog({ title: `Disconnect ${c.name || 'this app'}?`, body: 'This connection ends now. The app can connect again later — to block it for good, remove it from the AI apps list above.', confirm: 'Disconnect', danger: true });
   if (!ok) return;
-  try { const d = await oauthAction({ action: 'remove_client', client_id: c.client_id }); liveResult('appResult', d, 'Disconnected — applied. The app can connect again; remove it from AI apps to block it.'); }
-  catch (e) { say('appResult', 'err', errText(e)); }
+  try {
+    const d = await oauthAction({ action: 'remove_client', client_id: c.client_id });
+    liveResult('appResult', d, c.manual ? 'Removed — applied. Its client ID and secret no longer work.' : 'Disconnected — applied. The app can connect again; remove it from AI apps to block it.');
+  } catch (e) { say('appResult', 'err', errText(e)); }
 }
 $('loopbackSwitch').addEventListener('change', async () => {
   const sw = $('loopbackSwitch');
@@ -1244,6 +1584,68 @@ $('appAddForm').addEventListener('submit', async e => {
     renderAccess(true);
   } catch (err) { say('appAddResult', 'err', errText(err)); }
 });
+
+// An app with a client ID and secret (for an AI service that asks for them in
+// its own settings). The secret comes in ONE answer and is shown once, in
+// #appHandReveal only: it is kept out of OAUTH, never stored in the browser,
+// and the box (clearAppHandReveal) is emptied when another tab of the
+// dashboard is shown (onTabShown) and on `pagehide` (leaving or reloading
+// the page).
+function closeAppHandForm() {
+  $('appHandForm').hidden = true; $('appHandToggle').hidden = false;
+  $('appHandName').value = ''; $('appHandUri').value = ''; clearSay('appHandResult');
+}
+function clearAppHandReveal() { setKids($('appHandReveal'), []); $('appHandReveal').hidden = true; }
+function showAppHandReveal(a) {
+  const field = (label, value) => el('div', { class: 'reveal-field' },
+    el('span', { class: 'field-label', text: label }),
+    el('div', { class: 'copy-row' }, el('code', { class: 'mono', text: value }), copyBtn(value)));
+  setKids($('appHandReveal'), [
+    el('div', { class: 'row-title', text: 'Type these into the AI service' + (a.name ? ' — ' + a.name : '') }),
+    field('Client ID', a.client_id),
+    el('div', { class: 'reveal-field' },
+      el('span', { class: 'field-label', text: 'Client secret' }),
+      el('div', { class: 'token-box' }, el('code', { class: 'mono', text: a.client_secret }), copyBtn(a.client_secret)),
+      el('p', { class: 'help warn-text', text: 'Shown once: copy it now. It cannot be shown again — if it is lost, remove the app under Connected apps and add it again.' })),
+    field('Authorization URL', a.authorization_url),
+    field('Token URL', a.token_url),
+    el('ul', { class: 'help hints' },
+      el('li', { text: 'If the AI service offers PKCE (often a checkbox), tick it.' }),
+      el('li', { text: 'The service may send the secret either way (in the header or in the form): both work.' })),
+    el('div', { class: 'actions' }, el('button', { type: 'button', class: 'btn', text: 'Done — hide the secret', onclick: clearAppHandReveal })),
+  ]);
+  $('appHandReveal').hidden = false;
+}
+$('appHandToggle').addEventListener('click', () => {
+  clearAppHandReveal();
+  $('appHandForm').hidden = false; $('appHandToggle').hidden = true; clearSay('appHandResult'); $('appHandName').focus();
+});
+$('appHandCancel').addEventListener('click', closeAppHandForm);
+$('appHandForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const name = $('appHandName').value.trim();
+  const u = $('appHandUri').value.trim();
+  if (!name) { say('appHandResult', 'err', 'Enter a name for the app.'); $('appHandName').focus(); return; }
+  if (!/^https:\/\//.test(u)) { say('appHandResult', 'err', 'Enter the redirect address the AI service shows; it starts with https://.'); $('appHandUri').focus(); return; }
+  if (!await confirmAllow(u)) return;
+  try {
+    const d = await api('/admin/oauth', { action: 'add_app_by_hand', name, redirect_uri: u });
+    const added = d.added_app;
+    delete d.added_app; // the secret stays out of the page's copy of the settings
+    applyOAuth(d);
+    flashKey = 'app:' + u;
+    closeAppHandForm();
+    renderAccess(true);
+    if (added) showAppHandReveal(added);
+    liveResult('appResult', d, 'App added — applied. Copy its client ID and secret below now.');
+  } catch (err) {
+    say('appHandResult', 'err', errText(err));
+    // The server may have changed something before it failed (it allows the
+    // redirect address first): show the list as it is now.
+    loadOAuth();
+  }
+});
+window.addEventListener('pagehide', clearAppHandReveal);
 
 // People
 function renderPeople(d, guide) {
@@ -1682,8 +2084,8 @@ function renderRepoTable(repos) {
 async function exportAnalytics(range) {
   if (!range) return;
   try {
-    const r = await fetch('/analytics/export?range=' + encodeURIComponent(range), { headers: HEADERS });
-    if (r.status === 401) { onUnauthorized(); return; }
+    const r = await fetchAuthed('/analytics/export?range=' + encodeURIComponent(range));
+    if (!r) return;
     if (!r.ok) throw new Error('The server answered ' + r.status + '.');
     const text = await r.text();
     if (!text) { $('anStatus').textContent = 'Nothing to download for that range (is file logging on?).'; return; }
@@ -1759,8 +2161,8 @@ function renderLogLine(line) {
 }
 async function downloadLog(f) {
   try {
-    const r = await fetch('/logs/download?file=' + encodeURIComponent(f.name), { headers: HEADERS });
-    if (r.status === 401) { onUnauthorized(); return; }
+    const r = await fetchAuthed('/logs/download?file=' + encodeURIComponent(f.name));
+    if (!r) return;
     if (!r.ok) throw new Error('The server answered ' + r.status + '.');
     downloadBlob(await r.text(), 'text/plain', f.name);
   } catch (e) { say('logResult', 'err', 'Download failed: ' + errText(e)); }
@@ -1853,7 +2255,6 @@ $('feedLimit').addEventListener('change', () => {
 
 function renderServerFacts() {
   const r = READY || {}, h = lastHealth || {};
-  const dirs = r.allowed_directories || [];
   const facts = [
     ['Version', h.version ? 'v' + h.version : '—'],
     ['Address for AI apps', r.mcp_bind ? el('span', { class: 'mono', text: r.mcp_bind + '/mcp' }) : '—'],
@@ -1863,19 +2264,700 @@ function renderServerFacts() {
     ['Log folder', r.log_dir ? el('span', { class: 'mono', text: r.log_dir }) : 'File logging is off'],
     ['Read-only', r.read_only ? 'Yes — tools that change files are off' : 'No'],
     ['Access token', r.auth_enabled ? 'Set' : 'Not set'],
-    ['Folders the tools can reach', dirs.length ? el('div', null, dirs.map(d => el('div', null, el('span', { class: 'mono', text: d.path }), d.reachable ? null : el('span', { class: 'tag bad', text: 'not found' })))) : '—'],
   ];
   setKids($('serverFacts'), facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', null, v)]));
 }
 
+// ══════════════ Folders the tools can reach ══════════════
+// The card in Settings (0.7.3). The server keeps and judges the list (/admin/folders);
+// this page only shows it, lets the operator edit a copy, and asks the server to check
+// and save it. A change applies at the next restart. Every name and path from the server
+// reaches the page through textContent. A path is shown through showPath (below); the
+// path that is SENT is always the real one.
+//
+// The rules of the view are plain functions between the two marker lines below. They
+// touch no page, no network and no storage, and scripts/e2e/dashboard-sim/folders-rules.js
+// cuts them out of this file and runs them on their own.
+// <folders-rules>
+// Format characters (Unicode category Cf: direction overrides and marks, zero-width
+// characters, the byte order mark, tag characters) are taken out of a path before it
+// is shown, and control characters (and the line and paragraph separators) are shown as
+// "?": the two rules the server applies to a name it shows (`sanitize`).
+const FORMAT_CHARS = /[\u00AD\u0600-\u0605\u061C\u06DD\u070F\u0890\u0891\u08E2\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0001}\u{E0020}-\u{E007F}]/gu;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu;
+function showPath(s) {
+  const was = String(s);
+  const text = was.replace(FORMAT_CHARS, '').replace(CONTROL_CHARS, '?');
+  return { text, changed: text !== was };
+}
+// A path as its parts, compared one by one (never by a bare prefix: `C:\ab` is not
+// inside `C:\a`). `rules` comes from the server: its separator (on Windows both `\`
+// and `/` separate, and a path may end with one) and whether case is ignored.
+function pathParts(p, rules) {
+  const text = String(p);
+  const windows = rules.separator === '\\';
+  const parts = text.split(windows ? /[\\/]+/ : /\/+/).filter(x => x !== '');
+  if (windows && /^[\\/]{2}/.test(text)) parts.unshift('\\\\'); // a folder on another computer
+  return rules.ignoreCase ? parts.map(x => x.toLowerCase()) : parts;
+}
+// Is `a` the folder `b`, or inside it?
+function isInside(a, b, rules) {
+  const x = pathParts(a, rules), y = pathParts(b, rules);
+  return y.length <= x.length && y.every((part, i) => part === x[i]);
+}
+function sameFolder(a, b, rules) {
+  const x = pathParts(a, rules), y = pathParts(b, rules);
+  return x.length === y.length && x.every((part, i) => part === y[i]);
+}
+// Is `a` inside `b` and not `b` itself?
+function isBelow(a, b, rules) { return isInside(a, b, rules) && !sameFolder(a, b, rules); }
+// How a folder of the tree stands to the list being edited and to the places that
+// cannot be allowed (`protectedPlaces`: the server's program, config file and settings
+// folder, in that order). `listed`: it is in the list. `heldBy`: it lies inside a folder
+// of the list. `below`: the folders of the list that lie inside it. `blocked`: the first
+// protected place that it is or holds, so it cannot be allowed.
+function folderState(path, edit, protectedPlaces, rules) {
+  const heldBy = edit.find(e => isBelow(path, e, rules));
+  const blocked = (protectedPlaces || []).find(x => isInside(x.path, path, rules));
+  return {
+    listed: edit.some(e => sameFolder(e, path, rules)),
+    heldBy: heldBy === undefined ? null : heldBy,
+    below: edit.filter(e => isBelow(e, path, rules)),
+    blocked: blocked === undefined ? null : blocked,
+  };
+}
+// What a list adds to, and takes away from, the folders running now.
+function folderDiff(running, list, rules) {
+  return {
+    added: list.filter(e => !running.some(r => sameFolder(r, e, rules))),
+    removed: running.filter(r => !list.some(e => sameFolder(r, e, rules))),
+  };
+}
+// The last part of a path, as the server names a folder in a listing. A drive or `/` has no
+// last part: it is its own name.
+function lastPart(path, rules) {
+  const text = String(path);
+  const parts = text.split(rules.separator === '\\' ? /[\\/]+/ : /\/+/).filter(x => x !== '');
+  return parts.length ? parts[parts.length - 1] : text;
+}
+// The server cleans a name before it shows it (format characters out, control characters as "?"), while
+// the path it sends back stays as it is. A name that is not the last part of its path was cleaned.
+function nameWasCleaned(name, path, rules) {
+  const text = String(path), shown = String(name);
+  return shown !== text && shown !== lastPart(text, rules);
+}
+// A link in the tree, in words: where it leads (the server read it, never opened it), and whether the
+// folder it leads to can be added from here. "Add the folder this leads to" is offered only for a link the
+// server follows on this computer (`can_add`). A link that leads to another computer is added by its path,
+// as a typed path is; a link the server does not follow (written in a form it does not read, or one that
+// cannot be read) is not followed, and the folder is added by its own path.
+function linkRow(f) {
+  const target = f.target === null || f.target === undefined ? null : showPath(f.target).text;
+  const where = target === null ? 'link' : 'link to ' + target;
+  if (f.can_add === true) return { text: where, canAdd: true };
+  if (f.leaves) return { text: where + ': that folder is on another computer; add it by its path', canAdd: false };
+  return { text: where + ': the server does not follow this link; add the folder it leads to by its own path', canAdd: false };
+}
+// Why "Back to the config file" is refused now, in words, or null when the way back is open.
+// `configNow` is the server's look at the config file as a restart would read it.
+function configWayBack(configNow) {
+  if (!configNow || typeof configNow !== 'object') return null;
+  const todo = ' A server started from the config file would not start. Correct the config file, or keep the dashboard’s list.';
+  if (!configNow.readable) return 'The config file cannot be read now (' + (configNow.problem || 'it cannot be used') + ').' + todo;
+  const list = Array.isArray(configNow.folders) ? configNow.folders : [];
+  if (!list.length) return 'The config file lists no folder.' + todo;
+  const gone = list.find(f => !f.found);
+  if (gone) return 'The config file’s folder ' + showPath(gone.path).text + ' cannot be found now.' + todo;
+  return null;
+}
+// What the "Now" list says of a running folder that is, or holds, one of the server's own places
+// (`holds` of GET /admin/folders: program, config or settings): a tool could then reach it.
+function holdsWords(holds) {
+  const what = { program: 'the server’s own program', config: 'the server’s config file', settings: 'the server’s settings files' }[holds] || 'one of the server’s own places';
+  return 'this folder holds ' + what + ': take it out of the list';
+}
+// A warning of the server's check, in plain words. `shown` turns a path into the text to show.
+function warningText(w, shown) {
+  const at = shown(w.path);
+  switch (w.kind) {
+    case 'drive': return at + ' is the top of a drive: the tools will reach the whole drive.';
+    case 'share': return at + ' is a folder on another computer. The server connected there as its own account to look at it, and the tools will connect there whenever they use it.';
+    case 'link': return shown(w.from === undefined || w.from === null ? '' : w.from) + ' leads to ' + at + '. That is the folder that is allowed.';
+    case 'system': return at + ': programs of this computer are kept here; a tool that can write here can change what the computer runs.';
+    case 'profile': return at + ': this is, or holds, a person’s whole profile folder: programs’ settings, saved sign-ins and keys are kept there.';
+    default: return at + ': ' + w.kind + '.';
+  }
+}
+// </folders-rules>
+
+let FOLDERS = null;         // the last answer of GET /admin/folders
+let FOLDERS_ERR = '';       // why there is none
+let F_EDIT = null;          // the list being edited (real paths); null while it follows the server
+const F_LISTS = new Map();  // a folder's path ('' for the drives) -> { loading } | { error } | { listing }
+const F_OPEN = new Set();   // the paths of the folders opened in the tree
+let F_GEN = 0;              // raised by "Refresh the tree": answers that were asked for before it are dropped
+let F_BUSY = false;         // a check, a save or a change back is under way
+const HIDDEN_NOTE = ' (holds characters that are not shown)';
+const BLOCK_WORDS = {
+  program: 'it holds the server’s own program',
+  config: 'it holds the server’s config file',
+  settings: 'it holds the server’s settings files',
+};
+const LEFT_OUT_WORDS = {
+  'not found': 'not found',
+  'not a folder': 'it is not a folder',
+  'not a full path': 'it is not a full path',
+  'leads somewhere else now': 'it leads somewhere else now (a link was put in its place)',
+  'cannot be looked at': 'a part of its path cannot be looked at by the server',
+};
+function folderRules() { return { separator: (FOLDERS && FOLDERS.separator) || '\\', ignoreCase: !!(FOLDERS && FOLDERS.ignore_case) }; }
+// A path as text for a sentence, and as a node for a list.
+function pathText(p) { const s = showPath(p); return s.text + (s.changed ? HIDDEN_NOTE : ''); }
+function pathsText(list) { return list.map(pathText).join('; '); }
+function pathNode(p, extra) {
+  const s = showPath(p);
+  return el('span', { class: 'path-text' }, el('span', { class: 'mono', text: s.text }), s.changed ? el('span', { class: 'muted', text: HIDDEN_NOTE }) : null, extra);
+}
+// What a restart would run: the dashboard's list when there is one (none when it cannot
+// be read), else the config file's.
+function folderBase() {
+  const d = FOLDERS;
+  if (!d) return [];
+  if (!d.can_change) return d.running.map(r => r.path);
+  if (d.saved_unreadable) return [];
+  return (d.saved != null ? d.saved : d.config).slice();
+}
+function folderList() { return F_EDIT || folderBase(); }
+function folderDirty() {
+  if (!F_EDIT || !FOLDERS) return false;
+  const base = folderBase(), rules = folderRules();
+  return F_EDIT.length !== base.length || F_EDIT.some(e => !base.some(b => sameFolder(b, e, rules)));
+}
+
+async function loadFolders() {
+  try { applyFolders(await api('/admin/folders'), false); }
+  catch (e) {
+    FOLDERS_ERR = 'The folders could not be loaded: ' + errText(e);
+    renderFolders();
+  }
+}
+function applyFolders(d, resetEdit) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.running) || !Array.isArray(d.config) || !Array.isArray(d.left_out) || !Array.isArray(d.protected)) {
+    throw new Error('The server did not answer as expected.');
+  }
+  FOLDERS = d;
+  FOLDERS_ERR = '';
+  if (resetEdit || !folderDirty()) F_EDIT = null;
+  // "Saved. The new list applies when the server restarts." is no longer true once it has restarted.
+  if (!d.restart_required && /\bstaged\b/.test($('foldersResult').className)) clearSay('foldersResult');
+  renderRestartBar();
+  renderFolders();
+  if (currentTab === 'settings') ensureDrives();
+}
+function ensureDrives() {
+  if (FOLDERS && FOLDERS.can_change && !F_LISTS.has('')) loadLevel(null);
+}
+// The folders directly inside a folder (the drives for null), asked for when it is opened.
+async function loadLevel(path) {
+  const key = path === null ? '' : path;
+  const gen = F_GEN;
+  F_LISTS.set(key, { loading: true });
+  renderFolderTree();
+  let entry;
+  try {
+    const listing = await api('/admin/folders/list' + (path === null ? '' : '?path=' + encodeURIComponent(path)));
+    if (!listing || !Array.isArray(listing.folders)) throw new Error('The server did not answer as expected.');
+    entry = { listing };
+  } catch (e) { entry = { error: errText(e) }; }
+  if (gen !== F_GEN) return;
+  F_LISTS.set(key, entry);
+  renderFolderTree();
+}
+
+// Rendering ------------------------------------------------------------------------
+function renderFolders() {
+  const d = FOLDERS;
+  $('foldersBody').hidden = !d;
+  if (!d) {
+    setKids($('foldersBanners'), [FOLDERS_ERR ? el('div', { class: 'notice notice-bad', text: FOLDERS_ERR }) : el('p', { class: 'help', text: 'Loading…' })]);
+    return;
+  }
+  const editable = d.can_change;
+  const banners = [];
+  if (d.started_unreadable) banners.push(el('div', { class: 'notice notice-bad', text: 'The saved list of folders could not be read when the server started, so no folder is allowed. The tools refuse every path until you save the list again or go back to the config file, and restart.' }));
+  else if (d.running.length === 0) banners.push(el('div', { class: 'notice notice-warn', text: 'No folder is allowed now, so the tools refuse every path.' }));
+  if (d.saved_unreadable) banners.push(el('div', { class: 'notice notice-warn', text: 'The saved list of folders cannot be read now. If the server restarts before it is saved again, no folder is allowed. Save the list again or go back to the config file.' }));
+  if (!editable) banners.push(el('div', { class: 'notice notice-warn', text: d.why_not || 'The folders cannot be changed here.' }));
+  setKids($('foldersBanners'), banners);
+
+  const source = {
+    config: 'These come from the config file.',
+    dashboard: 'These come from the list saved in this dashboard, which takes the place of the config file’s list.',
+    'command line': 'These were given on the command line.',
+  }[d.source] || '';
+  $('foldersNowSource').textContent = source;
+  const now = d.running.map(r => el('li', null, pathNode(r.path), r.found ? null : el('span', { class: 'tag bad', text: 'not found' }),
+    r.holds ? el('span', { class: 'tag bad', text: holdsWords(r.holds) }) : null));
+  for (const l of d.left_out) now.push(el('li', null, pathNode(l.path), el('span', { class: 'tag warn', text: 'left out at the start: ' + (LEFT_OUT_WORDS[l.reason] || l.reason) })));
+  setKids($('foldersNow'), now.length ? now : [el('li', { class: 'muted', text: 'None. The tools refuse every path.' })]);
+
+  $('foldersAfterBox').hidden = !editable;
+  $('foldersEditor').hidden = !editable;
+  if (!editable) return;
+  renderFolderAfter();
+  renderFolderTree();
+  const dirty = folderDirty();
+  $('foldersSave').disabled = F_BUSY || !(dirty || d.saved_unreadable);
+  $('foldersDiscard').disabled = F_BUSY || !dirty;
+  // The way back is open only while the server would start from the config file as it is now.
+  const offered = d.saved != null || d.saved_unreadable;
+  const why = configWayBack(d.config_now);
+  $('foldersConfig').hidden = !offered;
+  $('foldersConfig').disabled = F_BUSY || why !== null;
+  $('foldersConfigWhy').textContent = offered && why !== null ? why : '';
+  $('foldersConfigWhy').hidden = !(offered && why !== null);
+  $('foldersAdd').disabled = F_BUSY;
+}
+// "After the restart": the list being edited, what it adds and what it takes away.
+function renderFolderAfter() {
+  const d = FOLDERS, rules = folderRules();
+  const list = folderList();
+  const diff = folderDiff(d.running.map(r => r.path), list, rules);
+  const dirty = folderDirty();
+  $('foldersAfterNote').textContent = dirty ? 'You have changes that are not saved yet.'
+    : d.restart_required ? 'Saved. This applies when the server restarts.'
+      : 'The same as now.';
+  const rows = list.map(e => {
+    const holder = list.find(o => isBelow(e, o, rules));
+    const place = (d.protected || []).find(x => isInside(x.path, e, rules));
+    return el('li', null,
+      pathNode(e),
+      diff.added.includes(e) ? el('span', { class: 'tag new', text: 'added' }) : null,
+      holder !== undefined ? el('span', { class: 'tag warn', text: 'inside ' + pathText(holder) + ': left out when saved' }) : null,
+      place ? el('span', { class: 'tag bad', text: 'cannot be saved: ' + BLOCK_WORDS[place.what] }) : null,
+      el('button', { type: 'button', class: 'link-btn', text: 'Remove', 'aria-label': 'Remove ' + pathText(e) + ' from the list', disabled: F_BUSY, onclick: () => untickFolder(e) }));
+  });
+  for (const r of diff.removed) rows.push(el('li', null, el('span', { class: 'struck' }, pathNode(r)), el('span', { class: 'tag warn', text: 'removed' })));
+  if (!list.length) rows.unshift(el('li', { class: 'muted', text: 'None. The tools will refuse every path.' }));
+  setKids($('foldersAfter'), rows);
+}
+function renderFolderTree() {
+  if (!FOLDERS || !FOLDERS.can_change) return;
+  keepFolderFocus(() => setKids($('foldersTree'), levelRows(null)));
+}
+// Redrawing builds the rows again; the control that had the focus gets it back.
+function keepFolderFocus(draw) {
+  const a = document.activeElement;
+  const want = a && a.dataset && a.dataset.role ? [a.dataset.role, a.dataset.path] : null;
+  draw();
+  if (!want) return;
+  for (const n of document.querySelectorAll('#foldersTree [data-role]')) {
+    if (n.dataset.role === want[0] && n.dataset.path === want[1]) { n.focus(); break; }
+  }
+}
+function treeNote(text, bad) { return el('li', { class: 'tree-note' + (bad ? ' bad' : ''), text }); }
+// The rows inside one folder (the drives for null).
+function levelRows(path) {
+  const entry = F_LISTS.get(path === null ? '' : path);
+  if (!entry) return [];
+  if (entry.loading) return [treeNote('Loading…')];
+  if (entry.error) return [treeNote(entry.error, true)];
+  const l = entry.listing, rows = [];
+  if (l.unreadable) rows.push(treeNote(l.unreadable, true));
+  for (const f of l.folders) rows.push(folderRow(f));
+  if (!l.folders.length && !l.unreadable) rows.push(treeNote(path === null ? 'No drives were found. Add a folder by its path.' : 'No folders inside.'));
+  if (l.truncated) rows.push(treeNote(`Only the first ${l.folders.length.toLocaleString('en-US')} folders are shown. A folder that is not shown can be added by its path.`));
+  if (l.skipped) rows.push(treeNote(`${plural(l.skipped, 'name')} could not be shown.`));
+  return rows;
+}
+function folderRow(f) {
+  const rules = folderRules(), edit = folderList();
+  const st = folderState(f.path, edit, FOLDERS.protected, rules);
+  const shown = showPath(f.path);
+  const cleaned = nameWasCleaned(f.name, f.path, rules) ? el('span', { class: 'muted', text: HIDDEN_NOTE }) : null;
+  if (f.link) {
+    const words = linkRow(f);
+    return el('li', { class: 'tree-item', 'data-path': f.path },
+      el('div', { class: 'tree-row' },
+        el('span', { class: 'tree-spacer' }),
+        el('span', { class: 'tree-spacer box' }),
+        el('span', { class: 'tree-name', text: f.name }), cleaned,
+        el('span', { class: 'tag' + (words.canAdd ? '' : ' warn'), text: words.text }),
+        words.canAdd ? el('button', { type: 'button', class: 'link-btn', text: 'Add the folder this leads to', 'data-role': 'link', 'data-path': f.path, 'aria-label': 'Add the folder that the link ' + shown.text + ' leads to', disabled: F_BUSY, onclick: () => addFolder(f.path) }) : null));
+  }
+  const open = F_OPEN.has(f.path);
+  const held = st.heldBy !== null;
+  const checked = held || st.listed;
+  const off = F_BUSY || held || (!st.listed && st.blocked !== null);
+  const notes = [];
+  if (held) notes.push(el('span', { class: 'tree-note', text: 'allowed through ' + pathText(st.heldBy) + '; untick that folder to change this' }));
+  else if (st.listed && st.blocked) notes.push(el('span', { class: 'tree-note bad', text: 'cannot be saved: ' + BLOCK_WORDS[st.blocked.what] }));
+  else if (st.blocked) notes.push(el('span', { class: 'tree-note bad', text: 'cannot be allowed: ' + BLOCK_WORDS[st.blocked.what] }));
+  if (st.below.length) notes.push(el('span', { class: 'tag new', text: st.below.length === 1 ? '1 allowed folder inside' : st.below.length + ' allowed folders inside' }));
+  const opener = el('button', { type: 'button', class: 'tree-opener', 'aria-expanded': open ? 'true' : 'false', 'aria-label': 'Folders inside ' + f.name, 'data-role': 'opener', 'data-path': f.path, onclick: () => toggleOpenFolder(f) },
+    el('span', { class: 'chev', 'aria-hidden': 'true', text: '▶' }));
+  const box = el('input', { type: 'checkbox', checked, disabled: off, 'aria-label': 'Allow ' + shown.text + (shown.changed ? HIDDEN_NOTE : ''), 'data-role': 'check', 'data-path': f.path });
+  box.addEventListener('change', () => { if (box.checked) tickFolder(f.path); else untickFolder(f.path); });
+  return el('li', { class: 'tree-item', 'data-path': f.path },
+    el('div', { class: 'tree-row' }, opener, el('label', { class: 'tree-check' }, box, el('span', { class: 'tree-name', text: f.name })), cleaned, notes),
+    open ? el('ul', { class: 'tree-children' }, levelRows(f.path)) : null);
+}
+
+// Actions --------------------------------------------------------------------------
+function toggleOpenFolder(f) {
+  if (F_OPEN.has(f.path)) F_OPEN.delete(f.path);
+  else {
+    F_OPEN.add(f.path);
+    if (!F_LISTS.has(f.path)) loadLevel(f.path);
+  }
+  renderFolderTree();
+}
+function tickFolder(path) {
+  const rules = folderRules(), list = folderList();
+  F_EDIT = list.some(e => sameFolder(e, path, rules)) ? list.slice() : [...list, path];
+  afterFolderEdit();
+}
+function untickFolder(path) {
+  const rules = folderRules();
+  F_EDIT = folderList().filter(e => !sameFolder(e, path, rules));
+  afterFolderEdit();
+}
+function afterFolderEdit() {
+  clearSay('foldersResult');
+  clearSay('foldersAddResult');
+  renderFolders();
+}
+// "Refresh the tree": the drives and every folder that is open are asked for again.
+$('foldersRefresh').addEventListener('click', () => {
+  F_GEN++;
+  const open = [...F_OPEN];
+  F_LISTS.clear();
+  loadLevel(null);
+  for (const p of open) loadLevel(p);
+});
+// "Add a folder by its path" (and "Add the folder this leads to" of a link): the path and
+// the edited list are checked by the server, and the list BECOMES what it answers, so
+// that the real path is what is kept.
+async function addFolder(path) {
+  const typed = path.trim().replace(/^"(.*)"$/, '$1').trim(); // "Copy as path" puts the path in quotes
+  if (!typed) { say('foldersAddResult', 'err', 'Type the full path of a folder.'); return; }
+  const before = folderList();
+  F_BUSY = true;
+  renderFolders();
+  let c;
+  try { c = await api('/admin/folders', { action: 'check', folders: [...before, typed] }); }
+  catch (e) { say('foldersAddResult', 'err', errText(e)); return; }
+  finally { F_BUSY = false; renderFolders(); }
+  if (!c || !Array.isArray(c.folders)) { say('foldersAddResult', 'err', 'The server did not answer as expected.'); return; }
+  const rules = folderRules();
+  const added = c.folders.filter(e => !before.some(b => sameFolder(b, e, rules)));
+  F_EDIT = c.folders;
+  if (!folderDirty()) F_EDIT = null;
+  const said = [];
+  if (added.length) said.push(`Added ${pathsText(added)}.`);
+  const dropped = Array.isArray(c.dropped) ? c.dropped : [];
+  if (!added.length && dropped.length) said.push(`${pathText(dropped[0].path)} is already inside ${pathText(dropped[0].inside)}, which is in the list.`);
+  else if (dropped.length) said.push(`Left out, because it lies inside another folder of the list: ${dropped.map(x => pathText(x.path) + ' (inside ' + pathText(x.inside) + ')').join('; ')}.`);
+  if (!added.length && !dropped.length) said.push('That folder was already in the list.');
+  const warnings = Array.isArray(c.warnings) ? c.warnings : [];
+  for (const w of warnings) said.push(folderWarning(w));
+  renderFolders();
+  say('foldersAddResult', warnings.length ? 'warn' : 'ok', said.join(' '), warnings.length ? 0 : undefined);
+  if (typed === $('foldersAddInput').value.trim().replace(/^"(.*)"$/, '$1').trim()) $('foldersAddInput').value = '';
+}
+// A warning of the server's check, in plain words (the words are in the rules block).
+function folderWarning(w) { return warningText(w, pathText); }
+function pathItems(paths, tagFor) {
+  return el('ul', { class: 'dlg-list' }, paths.map(p => el('li', null, pathNode(p), tagFor && tagFor(p) ? el('span', { class: 'tag new', text: tagFor(p) }) : null)));
+}
+// The confirm step of "Save": the server's own answer, so what is confirmed is what is written.
+function folderConfirmNodes(c, changed) {
+  const rules = folderRules();
+  const diff = folderDiff(FOLDERS.running.map(r => r.path), c.folders, rules);
+  const nodes = [];
+  if (changed) nodes.push(el('p', { class: 'warn-text', text: 'A folder changed after you looked at the list (for example, a link was put in its place), so nothing was saved. This is the list as it is now. Look at it again before you save.' }));
+  nodes.push(el('p', { text: c.folders.length ? `After the restart the tools can reach ${plural(c.folders.length, 'folder')}, and everything inside them:` : 'After the restart the tools can reach no folder.' }));
+  if (c.folders.length) nodes.push(pathItems(c.folders, p => (diff.added.includes(p) ? 'added' : null)));
+  if (diff.removed.length) {
+    nodes.push(el('p', { text: 'Taken away from what the tools reach now:' }));
+    nodes.push(pathItems(diff.removed));
+  }
+  if (c.dropped.length) {
+    nodes.push(el('p', { text: 'Left out, because each lies inside another folder of the list:' }));
+    nodes.push(el('ul', { class: 'dlg-list' }, c.dropped.map(x => el('li', null, pathNode(x.path), el('span', { class: 'muted', text: ' inside ' + pathText(x.inside) })))));
+  }
+  for (const w of c.warnings) nodes.push(el('p', { class: 'warn-text', text: folderWarning(w) }));
+  if (c.empty) nodes.push(el('p', { class: 'warn-text', text: 'The list is empty: the tools will reach nothing.' }));
+  nodes.push(el('p', { text: 'The list is saved now and applies when the server restarts. The config file is not changed.' }));
+  return nodes;
+}
+async function saveFolders() {
+  if (F_BUSY || !FOLDERS) return;
+  clearSay('foldersResult');
+  F_BUSY = true;
+  renderFolders();
+  try {
+    // The server saves only what its check answered. When a folder changed between the confirm step
+    // and the save, it says so (409) and writes nothing: the list is checked again and shown again.
+    let changed = false;
+    for (let round = 0; round < 3; round++) {
+      let c;
+      try { c = await api('/admin/folders', { action: 'check', folders: folderList() }); }
+      catch (e) { say('foldersResult', 'err', errText(e)); return; }
+      if (!c || !Array.isArray(c.folders) || !Array.isArray(c.dropped) || !Array.isArray(c.warnings)) { say('foldersResult', 'err', 'The server did not answer as expected.'); return; }
+      const ok = await confirmDialog({ title: 'Save the allowed folders?', confirm: 'Save', nodes: folderConfirmNodes(c, changed) });
+      if (!ok) return;
+      let d;
+      try { d = await api('/admin/folders', { action: 'save', folders: c.folders }); }
+      catch (e) {
+        if (e && e.status === 409 && /^The folders are not as they were checked/.test(e.message || '')) { changed = true; continue; }
+        say('foldersResult', 'err', errText(e));
+        return;
+      }
+      applyFolders(d, true);
+      clearSay('foldersAddResult');
+      say('foldersResult', d.restart_required ? 'staged' : 'ok', d.restart_required ? 'Saved. The new list applies when the server restarts.' : 'Saved. This is what is running now.', 0);
+      return;
+    }
+    say('foldersResult', 'err', 'The folders keep changing, so nothing was saved. Try again in a moment.');
+  } catch (e) {
+    say('foldersResult', 'err', errText(e));
+  } finally {
+    F_BUSY = false;
+    renderFolders();
+  }
+}
+$('foldersSave').addEventListener('click', saveFolders);
+$('foldersDiscard').addEventListener('click', () => {
+  F_EDIT = null;
+  clearSay('foldersAddResult');
+  say('foldersResult', 'info', 'Your changes were dropped.', 6000);
+  renderFolders();
+});
+$('foldersConfig').addEventListener('click', async () => {
+  if (F_BUSY || !FOLDERS) return;
+  // The config file as the server reads it now (not as it was read at the start).
+  const now = FOLDERS.config_now;
+  const cfg = now && Array.isArray(now.folders) ? now.folders : FOLDERS.config.map(path => ({ path, found: true }));
+  const ok = await confirmDialog({
+    title: 'Go back to the config file?', confirm: 'Go back',
+    nodes: [
+      el('p', { text: 'The list saved in this dashboard is removed. After the restart the tools reach the folders of the config file:' }),
+      cfg.length ? el('ul', { class: 'dlg-list' }, cfg.map(f => el('li', null, pathNode(f.path), f.found ? null : el('span', { class: 'tag bad', text: 'not found: the server would not start' })))) : el('p', { class: 'warn-text', text: 'The config file lists no folder.' }),
+      el('p', { text: 'The config file itself is not changed.' + (folderDirty() ? ' Changes you have not saved are dropped.' : '') }),
+    ],
+  });
+  if (!ok) return;
+  F_BUSY = true;
+  renderFolders();
+  try {
+    const d = await api('/admin/folders', { action: 'config' });
+    applyFolders(d, true);
+    clearSay('foldersAddResult');
+    say('foldersResult', d.restart_required ? 'staged' : 'ok', d.restart_required ? 'Done. The config file’s list applies when the server restarts.' : 'Done. The config file’s list is what is running now.', 0);
+  } catch (e) {
+    say('foldersResult', 'err', errText(e));
+    if (e && e.status === 409) loadFolders(); // the config file changed since the page looked: look again
+  }
+  finally { F_BUSY = false; renderFolders(); }
+});
+$('foldersAdd').addEventListener('click', () => addFolder($('foldersAddInput').value));
+$('foldersAddInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addFolder($('foldersAddInput').value); } });
+
+// ══════════════ This browser and the dashboard key ══════════════
+// The card in Settings: which key this browser keeps, "Forget this browser" and
+// "Unlink all browsers".
+async function renderKeyCard() {
+  const rec = await readKey();
+  const mark = rec ? rec.mark : '';
+  let text;
+  if (!rec) text = 'This browser keeps no key now (it was forgotten, perhaps in another tab). This page stays linked until the server restarts; then this browser must be linked again.';
+  else if (TAB_KEY) text = `This browser is linked while this tab is open, with key ${mark}. It cannot keep the key (the browser offers no cryptography or no storage for this address), so this browser must be linked again each time you open the dashboard.`;
+  else text = `This browser keeps key ${mark} in its own storage for this address. A page cannot read the key out of that storage, and neither can a false page at this address. But the browser writes it into its profile folder on this computer, so a program that runs as you and can read that folder can read it. It proves it holds the key at each start of the server, to get the control token. The key itself is never sent; the control token is never stored.`;
+  $('keyState').textContent = text;
+  $('keyCommand').textContent = $('linkCommand').textContent;
+}
+$('keyForget').addEventListener('click', async () => {
+  const ok = await confirmDialog({ title: 'Forget this browser?', body: 'The dashboard key is removed from this browser, and this page closes the dashboard. To use the dashboard here again, link this browser again with the key the command prints.', confirm: 'Forget this browser', danger: true });
+  if (!ok) return;
+  await dropKey();
+  CTL_TOKEN = '';
+  keptRefused = false;
+  linkLost = true;
+  lastRenewal = 'nokey';
+  stopEvents();
+  showLinkView('');
+});
+// "Unlink all browsers" unlinks this one too: the answer carries no key and no token,
+// so nothing can be kept from it. The request goes through api() like every other, so
+// a token that is out of date is renewed and the request sent once more.
+$('keyNew').addEventListener('click', async () => {
+  const ok = await confirmDialog({ title: 'Unlink all browsers?', body: 'A new dashboard key and a new control token are made. Every browser is unlinked, this one too, and every open page stops working at once. To link a browser again, run the command that this page then shows and paste the new key.', confirm: 'Unlink all browsers', danger: true });
+  if (!ok) return;
+  let d;
+  try { d = await api('/admin/dashboard-key', { action: 'new' }); } catch (e) { say('keyResult', 'err', errText(e)); return; }
+  if (!d || d.action !== 'new') { say('keyResult', 'err', 'The server did not answer as expected.'); return; }
+  // The key this page linked with is dead now: delete it, but only if it is still the
+  // one kept (a key another tab stored a moment ago is never deleted).
+  await dropKeyIf(linkedMark);
+  CTL_TOKEN = '';
+  linkLost = true;
+  keptRefused = false;
+  refusedMark = '';
+  lastRenewal = 'unlinked';
+  stopEvents();
+  stopPolling();
+  showLinkView('unlinked');
+});
+
+// ══════════════ Linking this browser ══════════════
+// Only the link card shows until a key has been accepted. A page opened at an
+// address that is not the server's own shows the address card and nothing else.
+const APP_PARTS = ['topStatus', 'topActions', 'tabs', 'banners', 'appMain'];
+const RESTART_HINT = 'If the key is the one the command just printed, restart the server: its key file was changed while it ran, or it could not save its key; its log says which.';
+function showLinkView(why) {
+  for (const id of APP_PARTS) $(id).hidden = true;
+  $('addressView').hidden = true;
+  $('linkView').hidden = false;
+  const text = {
+    refused: ['The key this browser keeps was not accepted.', ' The dashboard key was probably changed (“Unlink all browsers”), or this is another server. Paste the key the command prints now, or forget the key this browser keeps. ', RESTART_HINT],
+    pasteRefused: ['The server did not accept this key.', ' Run the command again and paste the key it prints now. ', RESTART_HINT],
+    nokey: ['This browser keeps no key.', ' It was forgotten, perhaps in another tab. Link it again.'],
+    unlinked: ['Every browser is unlinked, this one too.', ' Run the command below and paste the new key.'],
+    unreachable: ['The server did not answer.', ' This page tries again by itself.'],
+    pasteUnreachable: ['The server did not answer.', ' Nothing was kept of what you pasted. Paste the key again once the server runs.'],
+  }[why];
+  setKids($('linkWhy'), text ? [el('b', { text: text[0] }), ...text.slice(1)] : []);
+  $('linkWhy').hidden = !text;
+  $('linkForgetRow').hidden = !keptRefused;
+}
+function showAddressView() {
+  for (const id of APP_PARTS) $(id).hidden = true;
+  $('linkView').hidden = true;
+  $('addressView').hidden = false;
+  const a = $('ownLink');
+  if (OWN) { a.textContent = OWN + '/dashboard'; a.setAttribute('href', OWN + '/dashboard'); }
+  else { a.textContent = 'the address in the server’s log'; a.removeAttribute('href'); }
+  $('ownCopy').hidden = !OWN;
+}
+function showApp() {
+  $('linkView').hidden = true;
+  $('addressView').hidden = true;
+  for (const id of APP_PARTS) $(id).hidden = false;
+}
+function startApp() {
+  if (appStarted) { showApp(); return; }
+  appStarted = true;
+  showApp();
+  showTab(tabFromHash() || (TABS.includes(store('tab')) ? store('tab') : 'overview'));
+  loadReady();
+  loadOAuth();
+  poll();
+  loadLogging();
+  loadAuth();
+  loadFolders();
+  restartEvents();
+  setPollInterval(POLL_MS);
+  renderKeyCard();
+}
+// This browser was linked again (a key pasted and accepted): go on with the new
+// token — start the app, or show it again — without a reload.
+function linkedAgain() {
+  linkLost = false;
+  keptRefused = false;
+  lastRenewal = '';
+  $('staleToken').hidden = true;
+  if (appStarted) { showApp(); restartEvents(); poll(); if (!pollTimer) setPollInterval(POLL_MS); renderKeyCard(); } else startApp();
+}
+$('linkCommandCopy').addEventListener('click', e => copyText($('linkCommand').textContent, e.currentTarget));
+$('ownCopy').addEventListener('click', e => copyText(OWN + '/dashboard', e.currentTarget));
+// The paste box: the key, or everything the command printed. Its value is cleared
+// the moment it has been read, and the key is imported and the text dropped.
+async function linkFromPaste() {
+  const box = $('linkInput');
+  const pasted = box.value;
+  box.value = '';
+  const text = keyFrom(pasted);
+  if (!text) { say('linkResult', 'err', 'Paste the key the command printed (43 letters, digits, “-” and “_”), or everything it printed.'); return; }
+  say('linkResult', 'info', 'Checking…', 0);
+  const rec = await makeKeyRec(text);
+  const res = await exchangeWith(rec);
+  if (res !== 'ok') {
+    clearSay('linkResult');
+    showLinkView(res === 'refused' ? 'pasteRefused' : 'pasteUnreachable');
+    return;
+  }
+  await keepKey(rec);
+  clearSay('linkResult');
+  linkedAgain();
+}
+$('linkSubmit').addEventListener('click', linkFromPaste);
+$('linkInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); linkFromPaste(); } });
+// "Forget it": the key whose proof was refused is removed — only now, and only
+// because the person asked, and only if it is still the key that was refused (looked
+// at and deleted in one step). If a second tab linked this browser meanwhile, nothing
+// is deleted and the key that is kept now is used.
+$('linkForget').addEventListener('click', async () => {
+  if (await dropKeyIf(refusedMark)) {
+    keptRefused = false;
+    lastRenewal = 'nokey';
+    showLinkView('');
+    return;
+  }
+  lookAgain();
+});
+// The key this browser keeps may have changed under this page (another tab linked
+// it or forgot it). When the link card shows, look at what is kept now: a key that is
+// not the one that was refused is tried; a key that is gone says so. Nothing is
+// deleted. Done when the tab is looked at again, and when another tab says it stored
+// or deleted a key.
+async function lookAgain() {
+  if (!AT_OWN || !linkLost || $('linkView').hidden) return;
+  const rec = await readKey();
+  if (!rec) {
+    if (keptRefused) { keptRefused = false; lastRenewal = 'nokey'; showLinkView('nokey'); }
+    return;
+  }
+  if (rec.mark === refusedMark) return;
+  linkWithKeptKey();
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') lookAgain(); });
+window.addEventListener('focus', lookAgain);
+if (keyChannel) keyChannel.addEventListener('message', lookAgain);
+
 // ══════════════ Start ══════════════
 unstore('authPending'); // F5.1: an older version kept the control token here
-showTab(tabFromHash() || (TABS.includes(store('tab')) ? store('tab') : 'overview'));
-loadReady();
-loadOAuth();
-poll();
-loadLogging();
-loadAuth();
-startEvents();
-setPollInterval(POLL_MS);
+unstore('dashKey');     // 0.7.3: an earlier build kept the key as text here
+// The server's own address is in the page, put there by the server as text. The
+// key is linked, kept and used only there.
+function readOwnAddress() {
+  const text = ($('ownAddress').textContent || '').trim();
+  return /^http:\/\/(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+\])(:\d{1,5})?$/.test(text) ? text : '';
+}
+// Link with the key this browser keeps, if any. A server that does not answer yet
+// (it is starting) is asked again in a moment; everything else is shown.
+let looking = false, lookTimer = 0;
+async function linkWithKeptKey() {
+  if (looking) return;
+  looking = true;
+  clearTimeout(lookTimer);
+  let res;
+  try { res = await exchange(); } finally { looking = false; }
+  if (res === 'ok') { linkedAgain(); return; }
+  if (res === 'unreachable') {
+    showLinkView('unreachable');
+    lookTimer = setTimeout(linkWithKeptKey, 3000);
+    return;
+  }
+  linkLost = true;
+  keptRefused = res === 'refused';
+  lastRenewal = res;
+  showLinkView(res === 'refused' ? 'refused' : '');
+}
+OWN = readOwnAddress();
+// The server writes its address as a browser does (no `:80` for port 80), so it is
+// what `location.origin` says.
+AT_OWN = !!OWN && location.origin === OWN;
+if (AT_OWN) linkWithKeptKey();
+else showAddressView();
 }

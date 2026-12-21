@@ -10,6 +10,7 @@ mod config;
 mod control;
 mod encoding;
 mod errors;
+mod folders;
 mod handler;
 mod lifecycle;
 mod metrics;
@@ -70,6 +71,228 @@ struct Cli {
     /// reply on stdout). Started by the server itself; see `tools::pdfworker`.
     #[arg(long, hide = true)]
     pdf_worker: bool,
+
+    /// Print the dashboard's address and the key that links a browser to it, then
+    /// end. Reads the config (for the dashboard's address and the settings folder)
+    /// and the dashboard key file; starts no server.
+    #[arg(long, conflicts_with = "pdf_worker")]
+    dashboard_link: bool,
+}
+
+/// The flag as given, also after the folders: clap reads everything after the
+/// first folder as folders (`trailing_var_arg`), so `<folder> --dashboard-link`
+/// would otherwise start a server with a folder named `--dashboard-link`.
+const DASHBOARD_LINK_FLAG: &str = "--dashboard-link";
+
+/// Was `--dashboard-link` asked for, before or after the folders?
+fn wants_dashboard_link(cli: &Cli) -> bool {
+    cli.dashboard_link || cli.directories.iter().any(|d| d == DASHBOARD_LINK_FLAG)
+}
+
+/// The folder arguments without the flag.
+fn folders_without_the_flag(cli: &Cli) -> Vec<String> {
+    cli.directories
+        .iter()
+        .filter(|d| *d != DASHBOARD_LINK_FLAG)
+        .cloned()
+        .collect()
+}
+
+/// What `--dashboard-link` prints: where the dashboard is and the key that links a
+/// browser to it. The key is never part of an address.
+#[derive(Debug, PartialEq)]
+struct DashboardLink {
+    /// `http://127.0.0.1:9787/dashboard`: the address the server really listens on,
+    /// as numbers.
+    address: String,
+    /// The key to paste into the box the page shows.
+    key: String,
+}
+
+/// `--dashboard-link`: the address and the key, each on a line of its own and
+/// labelled, on stdout, and one line of explanation on stderr, status 0; or what is
+/// wrong on stderr, status 1. Writes nothing, starts nothing.
+fn dashboard_link_main(cli: &Cli) -> i32 {
+    match dashboard_link(cli.config.as_deref(), &folders_without_the_flag(cli)) {
+        Ok(link) => {
+            println!("Dashboard address: {}", link.address);
+            println!("Key to paste: {}", link.key);
+            eprintln!(
+                "Open the dashboard address in the browser you want to link, and paste the key \
+                 into the box the page shows. The key is not part of the address on purpose. \
+                 Keep it as private as a password."
+            );
+            0
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
+/// The address the dashboard listens on, as numbers: `control_bind` as written when
+/// it is a number, else the FIRST address the name gives, so `localhost:9787`
+/// becomes `127.0.0.1:9787` or `[::1]:9787`. The ONE function for it: the server
+/// binds exactly this address (never the name, which would move on to the name's
+/// next address when the first is taken) and `--dashboard-link` prints it, so what
+/// is printed is what is listened on. Err: what is wrong, in words.
+fn control_address(control_bind: &str) -> Result<std::net::SocketAddr, String> {
+    use std::net::ToSocketAddrs as _;
+    let bind = control_bind.trim();
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        return Ok(addr);
+    }
+    bind.to_socket_addrs()
+        .ok()
+        .and_then(|mut found| found.next())
+        .ok_or_else(|| {
+            format!(
+                "Could not work out the dashboard's address: [server] control_bind \
+                 ({bind}) names no address on this computer."
+            )
+        })
+}
+
+/// Bind the dashboard's listener at exactly [`control_address`]. When that address is
+/// taken the error names it (and says that a name is bound at its first address
+/// only): the server stops, it does not listen somewhere else.
+async fn bind_control(control_bind: &str) -> Result<tokio::net::TcpListener> {
+    let addr = control_address(control_bind).map_err(|e| anyhow::anyhow!(e))?;
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to bind the control plane on {addr} (from [server] control_bind \
+             \"{control_bind}\"): {e}. A name is bound at the first address it gives, and at no \
+             other; write the address you want as numbers if that one is taken"
+        )
+    })
+}
+
+/// The address and the key for the server that `config` (or, without one, the
+/// folder arguments) describes, as the server itself would find its config:
+/// `--config`, then the folder arguments (no config file), then the default places;
+/// with none of these, the defaults of a server started with folders. Err: what is
+/// wrong, in words.
+fn dashboard_link(
+    config: Option<&std::path::Path>,
+    folders: &[String],
+) -> Result<DashboardLink, String> {
+    let found;
+    let config = match config {
+        Some(c) => Some(c),
+        None if !folders.is_empty() => None,
+        None => {
+            found = config::Config::find_default();
+            found.as_deref()
+        }
+    };
+    let control_bind = match config {
+        Some(path) => {
+            config::Config::load(path)
+                .map_err(|e| {
+                    format!(
+                        "Could not read the config {}: {e:#}. The dashboard's address comes \
+                         from it.",
+                        path.display()
+                    )
+                })?
+                .server
+                .control_bind
+        }
+        None => config::ServerConfig::default().control_bind,
+    };
+    let address = control_address(&control_bind)?;
+    let Some(key_path) = state::dashboard_key_path_to_read(config) else {
+        return Err(format!(
+            "There is no dashboard key to read: without a config file the server keeps it in a \
+             per-user folder, and none is known on this computer ({}).",
+            state::NO_STATE_DIR
+        ));
+    };
+    // The key file's absence has two causes; both are named.
+    let start_once = "Start the server once over HTTP (--transport http): it makes the key at its \
+                      first start. If the server is running already, it could not save its key: \
+                      its log says why.";
+    // The full path in every message, also when the config was named relatively.
+    let shown = std::path::absolute(&key_path).unwrap_or_else(|_| key_path.clone());
+    let shown = shown.display();
+    match state::read_dashboard_key(&key_path) {
+        Ok(Some(key)) => Ok(DashboardLink {
+            address: format!("http://{address}/dashboard"),
+            key,
+        }),
+        Ok(None) => Err(format!(
+            "There is no dashboard key at {shown} yet. {start_once}"
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "Could not read the dashboard key at {shown}: access is denied. On Windows, run this \
+             command as the account that owns the folder of the config file, as the account the \
+             server runs as, or as an administrator; elsewhere, as the account the server runs \
+             as."
+        )),
+        Err(e) if state::is_no_key_error(&e) => Err(format!(
+            "The file {shown} holds no dashboard key. Start the server: at its start it replaces \
+             a damaged key file with a new key (every browser is then linked again)."
+        )),
+        Err(e) => Err(format!(
+            "Could not read the dashboard key at {shown}: {e}. {start_once}"
+        )),
+    }
+}
+
+/// The command that prints the address and the key, as the operator types it
+/// (PowerShell on Windows, a POSIX shell elsewhere). Shown on the dashboard to a
+/// browser that is not linked. A server started with folders and no config file
+/// carries them in the command (`folders`): without them the command would look for
+/// a config of its own and could name another server's key.
+fn link_command(
+    exe: Option<&std::path::Path>,
+    config: Option<&std::path::Path>,
+    folders: &[String],
+) -> String {
+    // One argument in single quotes: literal in both shells. PowerShell writes a
+    // quote inside as two, and reads the typographic single quotes (U+2018, U+2019,
+    // U+201A, U+201B) as quotes too, so each of them is written twice as well; a
+    // POSIX shell closes, escapes and reopens.
+    let quoted = |s: &str| {
+        if cfg!(windows) {
+            let mut out = String::from("'");
+            for c in s.chars() {
+                out.push(c);
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    out.push(c);
+                }
+            }
+            out.push('\'');
+            out
+        } else {
+            format!("'{}'", s.replace('\'', r"'\''"))
+        }
+    };
+    let quoted_path = |p: &std::path::Path| quoted(&p.to_string_lossy());
+    let program = match exe {
+        // PowerShell runs a quoted path only after `&`.
+        Some(p) if cfg!(windows) => format!("& {}", quoted_path(p)),
+        Some(p) => quoted_path(p),
+        None => "surgicalfs-mcp".to_string(),
+    };
+    match (config, folders) {
+        (Some(c), _) => format!(
+            "{program} {DASHBOARD_LINK_FLAG} --config {}",
+            quoted_path(c)
+        ),
+        (None, []) => format!("{program} {DASHBOARD_LINK_FLAG}"),
+        (None, folders) => {
+            let folders: Vec<String> = folders
+                .iter()
+                .map(|f| {
+                    let full = std::path::absolute(f).unwrap_or_else(|_| f.into());
+                    quoted_path(&full)
+                })
+                .collect();
+            format!("{program} {DASHBOARD_LINK_FLAG} {}", folders.join(" "))
+        }
+    }
 }
 
 /// The allocator: the system's, except that in PDF-helper mode a refused
@@ -84,6 +307,11 @@ fn main() -> Result<()> {
         // Helper mode does nothing else: no config, logging, runtime or server.
         std::process::exit(tools::pdfworker::worker_main());
     }
+    if wants_dashboard_link(&cli) {
+        // Prints the link and ends: no logging, no runtime, no server, no
+        // other program; only the config and the key file are read.
+        std::process::exit(dashboard_link_main(&cli));
+    }
     // The PDF helper is this same executable, captured once at start.
     tools::pdfworker::set_worker_exe(std::env::current_exe().ok());
     // Helpers inherit only the pipes they are given (see `seal_std_handles`).
@@ -92,6 +320,13 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(run_server(cli))
+}
+
+/// Were the allowed folders given on the command line, with no config file? Then
+/// the dashboard shows them and cannot change them, and no folders file is read
+/// (`--config` wins over the folders, as it does where the config is found).
+fn folders_given_on_the_command_line(cli: &Cli) -> bool {
+    cli.config.is_none() && !cli.directories.is_empty()
 }
 
 async fn run_server(cli: Cli) -> Result<()> {
@@ -131,6 +366,24 @@ async fn run_server(cli: Cli) -> Result<()> {
     if let Some(secs) = cli.idle_timeout_secs {
         cfg.runtime.idle_timeout_secs = secs;
     }
+
+    // The allowed folders (0.7.3): while the dashboard's list (`<config file
+    // name>.folders.json` next to the config file) exists, it takes the place of that
+    // config file's list, in both transports; a list that cannot be read means NO
+    // folder, never the config's list; folders given on the command line are used as
+    // they are and the file is not read at all. Settled here, before anything uses the
+    // folders, so that the path guard, analytics and `/ready` all see the running list.
+    // What it did is logged below, once logging is up, and kept for the control port.
+    // See `folders.rs`.
+    let folders_file = loaded_path
+        .as_deref()
+        .map(|config| state::folders_file_path(Some(config)));
+    let folder_facts = folders::settle(
+        folders_given_on_the_command_line(&cli),
+        &cfg.security.allowed_directories,
+        folders_file.as_deref(),
+    );
+    cfg.security.allowed_directories = folder_facts.running.clone();
 
     // Logging sidecar (Phase 4): `surgicalfs-logging.json` next to the config
     // overrides `[logging] log_dir`/`retention_days`, letting the dashboard
@@ -184,17 +437,23 @@ async fn run_server(cli: Cli) -> Result<()> {
             format!("JSONL → {}", cfg.analytics.log_dir)
         }
     );
+    // Determine the transport (CLI `--transport` overrides `[server] transport`).
+    // Over stdio there is no dashboard: the log of a damaged list says how to get out.
+    let transport = cli
+        .transport
+        .clone()
+        .unwrap_or_else(|| cfg.server.transport.clone());
+    folder_facts.log(
+        folders_file.as_deref(),
+        loaded_path.as_deref(),
+        transport == "stdio",
+    );
     tracing::info!(
         "Allowed directories: {:?}",
         cfg.security.allowed_directories
     );
 
-    // Determine the transport (CLI `--transport` overrides `[server] transport`)
-    // and the HTTP bind address (CLI `--bind` overrides `[server] bind`).
-    let transport = cli
-        .transport
-        .clone()
-        .unwrap_or_else(|| cfg.server.transport.clone());
+    // The HTTP bind address (CLI `--bind` overrides `[server] bind`).
     let bind = cli.bind.clone().unwrap_or_else(|| cfg.server.bind.clone());
 
     // Create path guard
@@ -230,7 +489,7 @@ async fn run_server(cli: Cli) -> Result<()> {
             // restarts; 0 otherwise). Drop the logging WorkerGuard FIRST — it
             // flushes the rolling-file writer — because `std::process::exit` runs
             // no destructors. With stderr-only logging the guard is `None` (no-op).
-            let exit_code = run_http(cfg, path_guard, bind, loaded_path).await?;
+            let exit_code = run_http(cfg, path_guard, bind, loaded_path, folder_facts).await?;
             drop(_log_guard);
             std::process::exit(exit_code);
         }
@@ -346,6 +605,7 @@ async fn run_http(
     path_guard: pathguard::PathGuard,
     bind: String,
     config_path: Option<PathBuf>,
+    folder_facts: folders::StartFacts,
 ) -> Result<i32> {
     use axum::extract::DefaultBodyLimit;
     use axum::routing::{get, post};
@@ -357,10 +617,40 @@ async fn run_http(
     config::validate_control_bind(&control_bind).map_err(|e| anyhow::anyhow!(e))?;
 
     // Control-plane token (DEC-DRAFT-M): minted per boot, written to disk with a
-    // restricted ACL on Windows, injected into `/dashboard`, and NEVER logged.
+    // restricted ACL on Windows (for scripts that run as the server's own
+    // account), given at `POST /session` to whoever proves the dashboard key, and
+    // NEVER logged. "Unlink all browsers" makes a new one and writes it again.
     let ctl_token_path = state::ctl_token_path(config_path.as_deref());
     let ctl_token = state::generate_ctl_token();
     write_ctl_token_nonfatal(&ctl_token_path, &ctl_token);
+    let ctl_token = control::ControlToken::new(ctl_token, ctl_token_path);
+
+    // The dashboard key (0.7.3): read from its file, or made and saved at the
+    // first start that finds none. Nothing about it stops the start. The page of
+    // a browser that is not linked shows the command that prints the key.
+    let dashboard_key_path = state::dashboard_key_path(config_path.as_deref());
+    let (dashboard_key, key_file_unreadable) = load_dashboard_key(&dashboard_key_path);
+    let shown_config = config_path
+        .as_deref()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    // A server started with folders and no config file names them in the command:
+    // without them the command would look for a config of its own.
+    let shown_folders: &[String] = if config_path.is_none() {
+        &cfg.security.allowed_directories
+    } else {
+        &[]
+    };
+    let key_command = link_command(
+        std::env::current_exe().ok().as_deref(),
+        shown_config.as_deref(),
+        shown_folders,
+    );
+    // A start that could not read the key file reads it again when a proof is refused.
+    let dashboard_key = if key_file_unreadable {
+        control::DashboardKey::unreadable_at_start(dashboard_key, dashboard_key_path, key_command)
+    } else {
+        control::DashboardKey::new(dashboard_key, dashboard_key_path, key_command)
+    };
 
     // Dual-shutdown watch channel, created up-front (before `SharedState`) so the
     // Sender can be handed to `SharedState`: the control plane's `POST /admin/server`
@@ -378,6 +668,8 @@ async fn run_http(
         config_path,
         Some(shutdown_tx.clone()),
     ));
+    // What this start made of the allowed folders, for `GET /admin/folders`.
+    let _ = shared.folders.set(folder_facts);
 
     // Share the live size limits (TOML + limits sidecar) with the PathGuard, so
     // `POST /admin/limits` changes apply to the next tool call without a restart.
@@ -558,6 +850,9 @@ async fn run_http(
         (false, false) => tracing::info!("Access token: required (from {auth_src})"),
     }
     let oauth_issuer = oauth_settings.issuer.clone();
+    // Which web pages may reach `/mcp` when it asks for no credential. Worked out
+    // once, here.
+    let allowed_origins = allowed_origins_for(&oauth_issuer, &cfg.server.allowed_origins);
     let _ = shared.oauth.set(oauth::Runtime {
         settings: oauth_settings,
         source: oauth_src,
@@ -601,6 +896,7 @@ async fn run_http(
         peer,
         auth_token,
         oauth_guard: oauth_full.clone(),
+        allowed_origins,
     };
 
     // MCP data-plane router (unchanged): `/mcp` POST → stateless handler (auth
@@ -622,10 +918,6 @@ async fn run_http(
     // discovery probes) — `Router::layer` also applies to the fallback.
     let mcp_app = mcp_app.layer(axum::middleware::from_fn(handler::access_log));
 
-    // Control-plane router (Stage 3): localhost-only operator surface on a
-    // separate listener (DEC-DRAFT-A). Never routed through the Cloudflare Tunnel.
-    let ctl_app = control::control_router(shared, ctl_token, &control_bind, mcp_auth);
-
     // Bind both listeners up front so a bind failure aborts startup cleanly.
     let mcp_listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -638,9 +930,7 @@ async fn run_http(
             _ => "",
         }
     );
-    let ctl_listener = tokio::net::TcpListener::bind(&control_bind)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to bind control plane on {control_bind}: {e}"))?;
+    let ctl_listener = bind_control(&control_bind).await?;
     // R4: the address actually bound must be loopback, whatever the name
     // resolved to; otherwise close the listener and stop.
     let bound = ctl_listener.local_addr()?;
@@ -648,7 +938,23 @@ async fn run_http(
         drop(ctl_listener);
         anyhow::bail!(e);
     }
-    tracing::info!("Control plane ready on http://{control_bind}/dashboard");
+    // The control plane's own address, as numbers: where it really listens, written
+    // as a browser writes it (no port for port 80). The page links and uses a key
+    // only there, and `POST /session` answers only a request addressed to it, so the
+    // router is built now that it is known.
+    let own_address = control::own_address_text(bound);
+    tracing::info!("Control plane ready on {own_address}/dashboard");
+
+    // Control-plane router (Stage 3): localhost-only operator surface on a
+    // separate listener (DEC-DRAFT-A). Never routed through the Cloudflare Tunnel.
+    let ctl_app = control::control_router(
+        shared,
+        ctl_token,
+        &control_bind,
+        mcp_auth,
+        dashboard_key,
+        &own_address,
+    );
 
     // Dual graceful shutdown: a single Ctrl+C fans out to both servers via the
     // watch channel created up-front above, so both drain together (STOP condition
@@ -737,9 +1043,63 @@ async fn health_handler() -> axum::Json<serde_json::Value> {
     }))
 }
 
+/// Which web pages may reach `/mcp` when it asks for no credential (no access token,
+/// no sign-in): this computer, the public address the server started with (the origin
+/// of `issuer`, which can come from the dashboard's settings and not only from
+/// `[oauth] issuer`; none when it is empty or no address), and the origins listed in
+/// `[server] allowed_origins`. `issuer` is the one the server started with, after the
+/// dashboard's settings were laid over the config.
+fn allowed_origins_for(issuer: &str, listed: &[String]) -> std::sync::Arc<handler::AllowedOrigins> {
+    std::sync::Arc::new(handler::AllowedOrigins::new(
+        oauth::validate_issuer(issuer).ok().as_deref(),
+        listed,
+    ))
+}
+
+/// The dashboard key of this start (see `state::load_or_make_dashboard_key`),
+/// with one log line about it, and whether the key file could not be read (the key
+/// is then one held in memory that nobody knows). Never the key itself, and never a
+/// stop.
+fn load_dashboard_key(path: &std::path::Path) -> (String, bool) {
+    let (key, outcome) = state::load_or_make_dashboard_key(path);
+    let unreadable = matches!(outcome, state::KeyAtStart::Unreadable(_));
+    match outcome {
+        state::KeyAtStart::Read => tracing::info!(
+            "Dashboard key read from {} (value not logged)",
+            path.display()
+        ),
+        state::KeyAtStart::Made(access) => {
+            tracing::info!("{}", state::describe_key_access(path, &access))
+        }
+        state::KeyAtStart::Replaced(why, access) => tracing::warn!(
+            "The dashboard key file {} could not be used ({why}); a new key was made, and every \
+             browser must be linked again. {}",
+            path.display(),
+            state::describe_key_access(path, &access)
+        ),
+        state::KeyAtStart::NotSaved(why) => tracing::error!(
+            "Could not save the dashboard key to {} ({why}). No browser can be linked to the \
+             dashboard until it can be saved; the server runs on, and scripts that read \
+             surgicalfs-ctl.token still work.",
+            path.display()
+        ),
+        state::KeyAtStart::Unreadable(why) => tracing::error!(
+            "The dashboard key file {} could not be read, also after several tries ({why}). \
+             This start uses a key held in memory only and leaves the file as it is. When a \
+             browser's proof is refused, the server reads the file again (at most every 5 \
+             seconds) and takes the key it holds as soon as it can be read; until then no \
+             browser can be linked (--dashboard-link prints the file's key, which this start \
+             does not use yet); the server runs on, and scripts that read surgicalfs-ctl.token \
+             still work.",
+            path.display()
+        ),
+    }
+    (key, unreadable)
+}
+
 /// Write the control-token file; a failure is logged and NOT fatal (F6.4): the
-/// dashboard carries the token, only scripts that read the file are affected.
-/// Returns whether the file was written.
+/// dashboard gets the token at `POST /session`, only scripts that read the file
+/// are affected. Returns whether the file was written.
 fn write_ctl_token_nonfatal(path: &std::path::Path, token: &str) -> bool {
     match state::write_ctl_token(path, token) {
         Ok(()) => {
@@ -757,6 +1117,342 @@ fn write_ctl_token_nonfatal(path: &std::path::Path, token: &str) -> bool {
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod allowed_origins_tests {
+    /// The origins that reach the running server are the ones of the config's list
+    /// and of the issuer the server started with: a page from either is let through,
+    /// a stranger is not, and neither is a page from an address that is not the
+    /// issuer's.
+    #[test]
+    fn the_config_list_and_the_issuer_both_reach_the_server() {
+        let listed = vec![
+            "https://app.example.com".to_string(),
+            "https://other.example.org:8443".to_string(),
+        ];
+        let allowed = super::allowed_origins_for("https://mcp.example.com", &listed);
+        // The issuer, and both entries of the list.
+        assert!(allowed.allows("https://mcp.example.com"));
+        assert!(allowed.allows("https://app.example.com"));
+        assert!(allowed.allows("https://other.example.org:8443"));
+        // This computer, with nothing to name it.
+        assert!(allowed.allows("http://localhost:3000"));
+        // A stranger, and the issuer's name with another scheme or port.
+        assert!(!allowed.allows("https://evil.example"));
+        assert!(!allowed.allows("http://mcp.example.com"));
+        assert!(!allowed.allows("https://mcp.example.com:8443"));
+        assert!(!allowed.allows("https://other.example.org"));
+
+        // An issuer written with a trailing slash or its default port is the same
+        // address (the settings may be written either way; a browser sends neither).
+        for issuer in ["https://mcp.example.com/", "https://mcp.example.com:443"] {
+            let allowed = super::allowed_origins_for(issuer, &[]);
+            assert!(allowed.allows("https://mcp.example.com"), "{issuer}");
+            assert!(!allowed.allows("https://app.example.com"), "{issuer}");
+        }
+
+        // No issuer: only the list (and this computer). An issuer that is no
+        // address is left out; it never makes anything allowed.
+        for issuer in ["", "not an address", "https://mcp.example.com/path"] {
+            let allowed = super::allowed_origins_for(issuer, &listed);
+            assert!(!allowed.allows("https://mcp.example.com"), "{issuer:?}");
+            assert!(allowed.allows("https://app.example.com"), "{issuer:?}");
+            assert!(allowed.allows("http://127.0.0.1:8787"), "{issuer:?}");
+        }
+        // Nothing at all: this computer only.
+        let none = super::allowed_origins_for("", &[]);
+        assert!(none.allows("http://[::1]:8787"));
+        assert!(!none.allows("https://app.example.com"));
+    }
+}
+
+#[cfg(test)]
+mod dashboard_link_tests {
+    use super::Cli;
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("surgicalfs-mcp").chain(args.iter().copied())).unwrap()
+    }
+
+    /// A folder of its own, with a config whose dashboard listens on `port`.
+    fn config_in(tag: &str, port: u16) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sfs-link-{tag}-{}-{}",
+            std::process::id(),
+            crate::state::generate_ctl_token().get(..8).unwrap_or("x")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("surgicalfs.toml");
+        let allowed = dir.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\ncontrol_bind = \"127.0.0.1:{port}\"\n[security]\nallowed_directories = ['{allowed}']\n"
+            ),
+        )
+        .unwrap();
+        (dir, cfg)
+    }
+
+    /// clap reads everything after the first folder as folders: the flag still
+    /// counts there, and is never taken for a folder.
+    #[test]
+    fn the_flag_is_read_before_and_after_the_folders() {
+        let folder = if cfg!(windows) { "C:\\data" } else { "/data" };
+        for args in [
+            vec!["--dashboard-link"],
+            vec!["--dashboard-link", folder],
+            vec![folder, "--dashboard-link"],
+            vec!["--config", "x.toml", "--dashboard-link"],
+        ] {
+            let cli = parse(&args);
+            assert!(super::wants_dashboard_link(&cli), "{args:?}");
+            let folders = super::folders_without_the_flag(&cli);
+            assert!(!folders.iter().any(|f| f.starts_with("--")), "{args:?}");
+            assert_eq!(
+                folders.len(),
+                usize::from(args.contains(&folder)),
+                "{args:?}"
+            );
+        }
+        for args in [vec![folder], vec!["--config", "x.toml"], vec![]] {
+            assert!(!super::wants_dashboard_link(&parse(&args)), "{args:?}");
+        }
+        // It cannot be combined with the PDF helper's flag.
+        assert!(
+            Cli::try_parse_from(["surgicalfs-mcp", "--pdf-worker", "--dashboard-link"]).is_err()
+        );
+    }
+
+    /// It names the config's dashboard address and the key in its file, as two
+    /// things: the key is never part of the address.
+    #[test]
+    fn it_names_the_configs_address_and_the_key_apart() {
+        let (dir, cfg) = config_in("ok", 19_876);
+        let key = crate::state::generate_ctl_token();
+        std::fs::write(
+            dir.join(crate::state::DASHBOARD_KEY_FILE),
+            format!("{key}\r\n"),
+        )
+        .unwrap();
+        let before = listing(&dir);
+        let link = super::dashboard_link(Some(&cfg), &[]).unwrap();
+        assert_eq!(
+            link,
+            super::DashboardLink {
+                address: "http://127.0.0.1:19876/dashboard".to_string(),
+                key: key.clone(),
+            }
+        );
+        assert!(!link.address.contains(&key));
+        assert_eq!(listing(&dir), before, "it writes nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The address is the one the server listens on, as numbers: a name is
+    /// resolved the way the server resolves it, and a number stays as it is.
+    #[test]
+    fn the_address_is_in_numbers() {
+        use std::net::ToSocketAddrs as _;
+        for (bind, want) in [
+            ("127.0.0.1:9787", "127.0.0.1:9787"),
+            (" 127.0.0.2:19876 ", "127.0.0.2:19876"),
+            ("[::1]:9787", "[::1]:9787"),
+        ] {
+            assert_eq!(super::control_address(bind).unwrap().to_string(), want);
+        }
+        // `localhost` becomes the first address the system gives it, in numbers.
+        let first = ("localhost", 19_879)
+            .to_socket_addrs()
+            .unwrap()
+            .next()
+            .unwrap();
+        let got = super::control_address("localhost:19879").unwrap();
+        assert_eq!(got, first);
+        assert!(got.ip().is_loopback(), "{got}");
+        assert!(!got.to_string().contains("localhost"));
+        // Through the whole function, with a config that says `localhost`.
+        let (dir, cfg) = config_in("name", 19_879);
+        let text = std::fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("127.0.0.1:19879", "localhost:19879");
+        std::fs::write(&cfg, text).unwrap();
+        std::fs::write(
+            dir.join(crate::state::DASHBOARD_KEY_FILE),
+            crate::state::generate_ctl_token(),
+        )
+        .unwrap();
+        let link = super::dashboard_link(Some(&cfg), &[]).unwrap();
+        assert_eq!(link.address, format!("http://{got}/dashboard"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Not an address at all (no port: nothing is looked up).
+        assert!(super::control_address("not-an-address").is_err());
+    }
+
+    /// A name that does not resolve is told, with the setting's name; a number that
+    /// is taken stops the server with the address in the message, and a name is
+    /// bound at its FIRST address only: with that taken, nothing is bound at the
+    /// name's other addresses (bound on whatever port the system gives, no fixed
+    /// port).
+    #[tokio::test]
+    async fn the_control_plane_is_bound_at_one_address_and_nowhere_else() {
+        use std::net::{SocketAddr, ToSocketAddrs as _};
+        let e = super::control_address("no-such-name.invalid:9787").unwrap_err();
+        assert!(
+            e.contains("control_bind") && e.contains("no-such-name.invalid"),
+            "{e}"
+        );
+        // A number that is taken: the error names it.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let e = super::bind_control(&format!("127.0.0.1:{port}"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("127.0.0.1:{port}")), "{e}");
+        // A number that is free is bound, at that address.
+        let free = super::bind_control("127.0.0.1:0").await.unwrap();
+        assert!(free.local_addr().unwrap().ip().is_loopback());
+        // A name: the first address it gives is taken.
+        let all: Vec<SocketAddr> = ("localhost", 0u16).to_socket_addrs().unwrap().collect();
+        let first = all[0];
+        let Ok(held) = std::net::TcpListener::bind(first) else {
+            eprintln!(
+                "skipped: this computer cannot bind {first} (no loopback address of that kind)"
+            );
+            return;
+        };
+        let port = held.local_addr().unwrap().port();
+        let taken = SocketAddr::new(first.ip(), port);
+        let e = super::bind_control(&format!("localhost:{port}"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&taken.to_string()),
+            "the message names the address: {e}"
+        );
+        // Nothing was bound at the name's other addresses: they are free at that port.
+        for other in all.iter().filter(|a| a.ip() != first.ip()) {
+            let at = SocketAddr::new(other.ip(), port);
+            assert!(
+                std::net::TcpListener::bind(at).is_ok(),
+                "something was bound at {at}, the name's other address"
+            );
+        }
+    }
+
+    /// No key file yet, a key file that holds no key, a config that cannot be
+    /// read: each says which file and what to do, and nothing is made.
+    #[test]
+    fn what_is_wrong_is_said_and_nothing_is_made() {
+        let (dir, cfg) = config_in("nokey", 19_877);
+        let before = listing(&dir);
+        let e = super::dashboard_link(Some(&cfg), &[]).unwrap_err();
+        assert!(e.contains(crate::state::DASHBOARD_KEY_FILE), "{e}");
+        assert!(e.contains("Start the server"), "{e}");
+        // The other cause is named too: the server could not save its key.
+        assert!(e.contains("could not save its key"), "{e}");
+        assert!(e.contains("its log says why"), "{e}");
+        assert_eq!(listing(&dir), before, "nothing is made");
+        std::fs::write(dir.join(crate::state::DASHBOARD_KEY_FILE), "NOT-A-KEY-TEXT").unwrap();
+        let e = super::dashboard_link(Some(&cfg), &[]).unwrap_err();
+        assert!(e.contains(crate::state::DASHBOARD_KEY_FILE), "{e}");
+        assert!(
+            !e.contains("NOT-A-KEY-TEXT"),
+            "the file is never quoted: {e}"
+        );
+        let e = super::dashboard_link(Some(&dir.join("missing.toml")), &[]).unwrap_err();
+        assert!(e.contains("missing.toml"), "{e}");
+        std::fs::write(
+            &cfg,
+            "[server]\ncontrol_bind = \"0.0.0.0:9787\"\n[security]\nallowed_directories = ['x']\n",
+        )
+        .unwrap();
+        let e = super::dashboard_link(Some(&cfg), &[]).unwrap_err();
+        assert!(e.contains("control_bind"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command shown on the page, as an operator types it.
+    #[test]
+    fn the_link_command_quotes_paths_as_typed() {
+        if cfg!(windows) {
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("C:\\Program Files\\sfs\\surgicalfs-mcp.exe")),
+                    Some(Path::new("C:\\it's\\surgicalfs.toml")),
+                    &[],
+                ),
+                "& 'C:\\Program Files\\sfs\\surgicalfs-mcp.exe' --dashboard-link --config 'C:\\it''s\\surgicalfs.toml'"
+            );
+            assert_eq!(
+                super::link_command(Some(Path::new("C:\\sfs\\surgicalfs-mcp.exe")), None, &[]),
+                "& 'C:\\sfs\\surgicalfs-mcp.exe' --dashboard-link"
+            );
+            // PowerShell reads each typographic single quote as a quote: each is
+            // written twice, in the program's path, the config's and a folder's.
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("C:\\it\u{2019}s\\a\u{2018}b\\surgicalfs-mcp.exe")),
+                    Some(Path::new("C:\\x\u{201A}y\\x\u{201B}z\\surgicalfs.toml")),
+                    &[],
+                ),
+                "& 'C:\\it\u{2019}\u{2019}s\\a\u{2018}\u{2018}b\\surgicalfs-mcp.exe' --dashboard-link --config 'C:\\x\u{201A}\u{201A}y\\x\u{201B}\u{201B}z\\surgicalfs.toml'"
+            );
+            // A server started with folders and no config file carries them.
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("C:\\sfs\\surgicalfs-mcp.exe")),
+                    None,
+                    &["C:\\data".to_string(), "D:\\it's\\me\u{2019}".to_string()],
+                ),
+                "& 'C:\\sfs\\surgicalfs-mcp.exe' --dashboard-link 'C:\\data' 'D:\\it''s\\me\u{2019}\u{2019}'"
+            );
+            // With a config file the folders are not named (the config says them).
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("C:\\sfs\\surgicalfs-mcp.exe")),
+                    Some(Path::new("C:\\sfs\\surgicalfs.toml")),
+                    &["C:\\data".to_string()],
+                ),
+                "& 'C:\\sfs\\surgicalfs-mcp.exe' --dashboard-link --config 'C:\\sfs\\surgicalfs.toml'"
+            );
+        } else {
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("/opt/sfs/surgicalfs-mcp")),
+                    Some(Path::new("/etc/it's/surgicalfs.toml")),
+                    &[],
+                ),
+                "'/opt/sfs/surgicalfs-mcp' --dashboard-link --config '/etc/it'\\''s/surgicalfs.toml'"
+            );
+            assert_eq!(
+                super::link_command(
+                    Some(Path::new("/opt/sfs/surgicalfs-mcp")),
+                    None,
+                    &["/data".to_string(), "/it's".to_string()],
+                ),
+                "'/opt/sfs/surgicalfs-mcp' --dashboard-link '/data' '/it'\\''s'"
+            );
+        }
+        assert_eq!(
+            super::link_command(None, None, &[]),
+            "surgicalfs-mcp --dashboard-link"
+        );
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
     }
 }
 
@@ -785,5 +1481,37 @@ mod token_file_tests {
             "t"
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod folders_on_the_command_line_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        let mut all = vec!["surgicalfs-mcp"];
+        all.extend_from_slice(args);
+        Cli::try_parse_from(all).unwrap()
+    }
+
+    /// 0.7.3, part B: only folders on the command line with no config file are
+    /// "given on the command line"; a config file, named or found, is not.
+    #[test]
+    fn only_folders_without_a_config_file_are_given_on_the_command_line() {
+        for (args, want) in [
+            (vec![], false),
+            (vec!["--config", "c.toml"], false),
+            (vec!["--config", "c.toml", "C:\\a"], false),
+            (vec!["C:\\a"], true),
+            (vec!["C:\\a", "C:\\b"], true),
+            (vec!["--transport", "http", "C:\\a"], true),
+            (vec!["--read-only", "/srv/a"], true),
+        ] {
+            assert_eq!(
+                folders_given_on_the_command_line(&parse(&args)),
+                want,
+                "{args:?}"
+            );
+        }
     }
 }

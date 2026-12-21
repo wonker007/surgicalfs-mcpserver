@@ -44,12 +44,33 @@
 //!    the client with `code`, `state` and `iss` (RFC 9207).
 //! 8. `POST /token`: client authenticated (secret if confidential), code
 //!    single-use + bound to client and redirect_uri, PKCE verified, identity +
-//!    redirect URI re-checked → HMAC-signed access token (1h) + hashed,
-//!    rotating refresh token (30d), both bound to the redirect URI.
+//!    redirect URI re-checked → HMAC-signed access token (1h) + hashed
+//!    refresh token (30d; rotated on every use, except for an app added by
+//!    hand, below), both bound to the redirect URI.
 //! 9. `/mcp`: `Authorization: Bearer` must verify (signature, expiry, audience;
 //!    provider running and not blocked; client established and still listing
 //!    the grant's redirect URI, which the live policy still allows; identity
 //!    still on the live list); otherwise 401 + `WWW-Authenticate`.
+//!
+//! **An app added by hand** (dashboard; `store::Client::manual`, a fixed
+//! client ID and secret for an AI service that does not register itself)
+//! differs in two places, each decided from the STORED client, never from the
+//! request: at step 3 it may send no `code_challenge` (the code is then marked
+//! as having none, and only that app, authenticated with its secret and
+//! sending no `code_verifier`, can redeem it at step 8; a code issued WITH a
+//! challenge needs its verifier whoever asks); and its refresh token is not
+//! rotated (the same token comes back; every other check stays, and a
+//! refresh refused because the person or the redirect URI is no longer
+//! allowed ends the token, as it uses up one that rotates). "Added by hand"
+//! is `Client::is_by_hand`: the mark AND a stored secret. PKCE protects an
+//! app that has a secret too (against a code put into another person's
+//! session), so an app added by hand that sends a challenge is held to it
+//! like any app; for a flow without one the AI service's own `state` check
+//! is what protects it. The consent page says "added by the operator in this
+//! server's dashboard" for such an app. Everything else — provider sign-in,
+//! the list of people, consent, the redirect URI re-checked at every use — is
+//! the same for every app. The words `Basic` (at `/token`) and `Bearer` (for
+//! `/mcp`) are read in any letter case.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -80,6 +101,8 @@ use crate::state::{IdentityEntry, OAuthSettings};
 
 /// How long the user has to finish the sign-in.
 const TXN_TTL: Duration = Duration::from_secs(600);
+/// Listed in the authorization-server metadata beside `mcp` (refresh tokens).
+const OFFLINE_ACCESS: &str = "offline_access";
 /// Binder cookie on plain-http loopback issuers.
 const COOKIE_PLAIN: &str = "sfs_oauth_txn";
 /// Binder cookie on https issuers (`__Host-`: Secure, Path=/, no Domain).
@@ -173,7 +196,9 @@ struct Binding {
 struct Txn {
     client_id: String,
     redirect_uri: String,
-    code_challenge: String,
+    /// `None` only for an app added by hand that sent no challenge (decided
+    /// at `/authorize` from the STORED client).
+    code_challenge: Option<String>,
     state: Option<String>,
     /// SHA-256 hex of the browser's binder cookie.
     binder_hash: String,
@@ -184,7 +209,10 @@ struct Txn {
 struct IssuedCode {
     client_id: String,
     redirect_uri: String,
-    code_challenge: String,
+    /// `None`: issued without a PKCE challenge — redeemable only by an app
+    /// added by hand, with its secret and without a `code_verifier`. A code
+    /// with a challenge always needs its verifier, whoever asks.
+    code_challenge: Option<String>,
     identity: TokenIdentity,
     /// Revocation epoch when the code was issued (see `Store::issue_tokens`).
     epoch: u64,
@@ -197,7 +225,7 @@ struct IssuedCode {
 struct Consent {
     client_id: String,
     redirect_uri: String,
-    code_challenge: String,
+    code_challenge: Option<String>,
     state: Option<String>,
     identity: TokenIdentity,
     display: String,
@@ -223,6 +251,9 @@ struct Ticket {
     claimed: Option<String>,
     cid: String,
     ruri: String,
+    /// The PKCE challenge; "" = none (an app added by hand — a real S256
+    /// challenge is always 43 characters). Converted at `deny_with_ticket`
+    /// and `enrol` only.
     chal: String,
     state: Option<String>,
     /// SHA-256 of the browser's binder cookie.
@@ -459,7 +490,9 @@ impl FullState {
         if self.misconfigured.is_some() {
             return false;
         }
-        let Some(tok) = auth_header.and_then(|v| v.strip_prefix("Bearer ")) else {
+        // The word `Bearer` in any letter case, as `handler::bearer_value`
+        // reads it for the static access token.
+        let Some(tok) = auth_header.and_then(|v| after_scheme(v, "bearer")) else {
             return false;
         };
         let Some(c) = self.store.verify_access_token(tok.trim(), &self.resource()) else {
@@ -653,6 +686,8 @@ impl FullState {
                 .as_ref()
                 .map(|c| c.client_name.as_str())
                 .unwrap_or(""),
+            // Decided from the stored record, like every rule for such an app.
+            by_hand: client.as_ref().is_some_and(Client::is_by_hand),
             client_short: &client_short,
             registered: &registered,
             return_to: &policy::redirect_target(&c.redirect_uri),
@@ -715,7 +750,10 @@ async fn as_metadata(State(st): State<Arc<FullState>>) -> Response {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
-        "scopes_supported": [SCOPE],
+        // `offline_access`: some clients ask for a refresh token only when it
+        // is listed. Nothing else about scopes changes (the token says `mcp`,
+        // a refresh token is issued as always).
+        "scopes_supported": [SCOPE, OFFLINE_ACCESS],
         "authorization_response_iss_parameter_supported": true,
     }))
 }
@@ -928,15 +966,23 @@ async fn authorize(
             "only response_type=code is supported",
         );
     }
-    let Some(code_challenge) = param("code_challenge") else {
-        return redirect_error("invalid_request", "PKCE code_challenge is required");
+    // PKCE S256 is required — except for an app added by hand that sends no
+    // challenge: it proves itself with its secret at /token. Decided from the
+    // STORED client (`client`, resolved above), never from the request. A
+    // challenge that IS sent is held to the same rules for every app.
+    let code_challenge = match param("code_challenge") {
+        Some(c) => {
+            if !challenge_shape_ok(c) {
+                return redirect_error("invalid_request", "malformed code_challenge");
+            }
+            if param("code_challenge_method") != Some("S256") {
+                return redirect_error("invalid_request", "code_challenge_method must be S256");
+            }
+            Some(c)
+        }
+        None if client.is_by_hand() => None,
+        None => return redirect_error("invalid_request", "PKCE code_challenge is required"),
     };
-    if !challenge_shape_ok(code_challenge) {
-        return redirect_error("invalid_request", "malformed code_challenge");
-    }
-    if param("code_challenge_method") != Some("S256") {
-        return redirect_error("invalid_request", "code_challenge_method must be S256");
-    }
     if let Some(resource) = param("resource") {
         // RFC 8707: tokens are only ever minted for this server's /mcp.
         if resource.trim_end_matches('/') != st.resource()
@@ -990,7 +1036,7 @@ async fn authorize(
             Txn {
                 client_id: client_id.to_string(),
                 redirect_uri: redirect_uri.to_string(),
-                code_challenge: code_challenge.to_string(),
+                code_challenge: code_challenge.map(String::from),
                 state: state_param.map(String::from),
                 binder_hash: sha256_hex(&binder),
                 binding: None,
@@ -1455,7 +1501,7 @@ fn deny_with_ticket(
             claimed: identity.claimed_name.clone(),
             cid: txn.client_id.clone(),
             ruri: txn.redirect_uri.clone(),
-            chal: txn.code_challenge.clone(),
+            chal: txn.code_challenge.clone().unwrap_or_default(),
             state: txn.state.clone(),
             binder: txn.binder_hash.clone(),
             epoch: st.store.epoch(),
@@ -1671,7 +1717,7 @@ async fn enrol(
     let consent = Consent {
         client_id: t.cid.clone(),
         redirect_uri: t.ruri.clone(),
-        code_challenge: t.chal.clone(),
+        code_challenge: (!t.chal.is_empty()).then(|| t.chal.clone()),
         state: t.state.clone(),
         identity,
         display: t.display.clone(),
@@ -1689,8 +1735,18 @@ async fn enrol(
     }
 }
 
-/// Client authentication at `/token`: `client_id` from the form or HTTP Basic;
-/// confidential clients must present the matching secret.
+/// What follows the scheme word in an `Authorization` header value, or `None`
+/// when the value is not of that scheme. The word is not case-sensitive in
+/// HTTP (`Basic`, `basic` and `BASIC` are one scheme); exactly one space
+/// follows it, and the rest, as it is, is the credential.
+fn after_scheme<'a>(header_value: &'a str, scheme: &str) -> Option<&'a str> {
+    let (word, rest) = header_value.split_once(' ')?;
+    word.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// Client authentication at `/token`: `client_id` from the form or HTTP Basic
+/// (the word `Basic` in any letter case); confidential clients must present
+/// the matching secret.
 fn authenticate_client(
     st: &FullState,
     headers: &HeaderMap,
@@ -1699,7 +1755,7 @@ fn authenticate_client(
     let basic = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|v| after_scheme(v, "basic"))
         .and_then(|b| {
             base64::engine::general_purpose::STANDARD
                 .decode(b.trim())
@@ -1797,6 +1853,32 @@ fn tokens_response(
             "authorization revoked",
         );
     };
+    token_set_response(set)
+}
+
+/// A refresh by an app added by hand: a new access token and the SAME
+/// refresh token, unless a revocation happened since `epoch` was captured,
+/// the app is gone, or the token is gone (`Store::renew_kept_refresh`).
+fn kept_tokens_response(
+    st: &FullState,
+    client_id: &str,
+    refresh_token: &str,
+    epoch: u64,
+) -> Response {
+    let Some(set) = st
+        .store
+        .renew_kept_refresh(refresh_token, client_id, &st.resource(), epoch)
+    else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "authorization revoked",
+        );
+    };
+    token_set_response(set)
+}
+
+fn token_set_response(set: super::store::TokenSet) -> Response {
     (
         StatusCode::OK,
         [
@@ -1829,11 +1911,24 @@ async fn token(
     let param = |k: &str| f.get(k).map(String::as_str).filter(|s| !s.is_empty());
     let resp = match param("grant_type") {
         Some("authorization_code") => {
-            let (Some(code), Some(verifier)) = (param("code"), param("code_verifier")) else {
+            // An app added by hand (decided from the STORED client, which has
+            // just proved itself with its secret) may redeem a code that was
+            // issued without a PKCE challenge, without a verifier. Every other
+            // client must send `code_verifier`, as before.
+            let by_hand = st
+                .store
+                .established_client(&client_id)
+                .is_some_and(|c| c.is_by_hand());
+            let verifier = param("code_verifier");
+            let Some(code) = param("code").filter(|_| verifier.is_some() || by_hand) else {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
-                    "code and code_verifier are required",
+                    if by_hand {
+                        "code is required"
+                    } else {
+                        "code and code_verifier are required"
+                    },
                 );
             };
             let issued = st
@@ -1862,12 +1957,25 @@ async fn token(
                     "redirect_uri mismatch",
                 );
             }
-            if !pkce_s256_matches(verifier, &issued.code_challenge) {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "PKCE verification failed",
-                );
+            // A code issued WITH a challenge needs its verifier, whoever asks.
+            // A code issued WITHOUT one is redeemed only by an app added by
+            // hand, and only without a verifier (a verifier for a code that
+            // was never bound to one would be a PKCE downgrade).
+            let pkce_refusal = match (issued.code_challenge.as_deref(), verifier) {
+                (Some(challenge), Some(v)) => {
+                    (!pkce_s256_matches(v, challenge)).then_some("PKCE verification failed")
+                }
+                (Some(_), None) => {
+                    Some("code_verifier is required: this code was issued with a PKCE challenge")
+                }
+                (None, None) if by_hand => None,
+                (None, Some(_)) if by_hand => Some(
+                    "this code was issued without a PKCE challenge, so no code_verifier is expected",
+                ),
+                (None, _) => Some("PKCE verification failed"),
+            };
+            if let Some(why) = pkce_refusal {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", why);
             }
             if !st.identity_allowed(&issued.identity) {
                 return oauth_error(
@@ -1901,7 +2009,9 @@ async fn token(
                     "refresh_token is required",
                 );
             };
-            let (rec, epoch) = match st.store.redeem_refresh_token(rt, &client_id) {
+            // An app added by hand keeps its token (decided by the store from
+            // the STORED client); every other app's token rotates as before.
+            let redeemed = match st.store.redeem_refresh(rt, &client_id) {
                 Ok(x) => x,
                 Err(_) => {
                     // Writes only if persisted state changed (a known token
@@ -1914,8 +2024,17 @@ async fn token(
                     );
                 }
             };
+            let (rec, epoch) = (&redeemed.record, redeemed.epoch);
             let identity = rec.identity();
+            // A refusal for either of the two reasons below uses up a token
+            // that rotates (`redeem_refresh` has already rotated it away); a
+            // kept token of an app added by hand is ended here instead, so
+            // that the two kinds end alike: when the person or the address
+            // comes back, the person signs in again.
             if !st.identity_allowed(&identity) {
+                if redeemed.kept {
+                    st.store.end_kept_refresh(rt, &client_id);
+                }
                 st.store.persist_best_effort().await;
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
@@ -1924,6 +2043,9 @@ async fn token(
                 );
             }
             if !st.grant_target_ok(st.store.established_client(&client_id), &rec.redirect_uri) {
+                if redeemed.kept {
+                    st.store.end_kept_refresh(rt, &client_id);
+                }
                 st.store.persist_best_effort().await;
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
@@ -1931,15 +2053,19 @@ async fn token(
                     "app no longer allowed",
                 );
             }
-            tracing::info!(target: "oauth", "token refreshed (full)");
-            tokens_response(
-                &st,
-                &client_id,
-                &identity,
-                &rec.redirect_uri,
-                Some(&rec.family),
-                epoch,
-            )
+            tracing::info!(target: "oauth", kept = redeemed.kept, "token refreshed (full)");
+            if redeemed.kept {
+                kept_tokens_response(&st, &client_id, rt, epoch)
+            } else {
+                tokens_response(
+                    &st,
+                    &client_id,
+                    &identity,
+                    &rec.redirect_uri,
+                    Some(&rec.family),
+                    epoch,
+                )
+            }
         }
         _ => {
             return oauth_error(
@@ -5024,5 +5150,826 @@ pub(crate) mod tests {
             .to_str()
             .unwrap()
             .starts_with(&idp2.base));
+    }
+
+    // ───────── Apps added by hand (0.7.2) ─────────
+
+    /// An authorization request with no PKCE at all.
+    fn authorize_uri_no_pkce(client_id: &str) -> String {
+        format!(
+            "/authorize?response_type=code&client_id={client_id}&redirect_uri={}&state=app-state&resource={}",
+            pe(CB),
+            pe(&format!("{ISSUER}/mcp"))
+        )
+    }
+
+    /// The browser leg for any authorization request (an allowed person):
+    /// authorize → (mock) IdP → consent → Allow → our code.
+    async fn code_via(app: Router, idp: &MockIdp, authorize: &str) -> String {
+        let (s, h, body) = send(app.clone(), get_req(authorize, None)).await;
+        assert_eq!(s, StatusCode::FOUND, "{body}");
+        let loc = h[header::LOCATION].to_str().unwrap().to_string();
+        assert!(loc.starts_with(&format!("{}/auth?", idp.base)), "{loc}");
+        let (txn, nonce) = (qp(&loc, "state").unwrap(), qp(&loc, "nonce").unwrap());
+        let cookie = cookie_pair(&h);
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (consent_id, cookie) = consent_from_page(&body, &cookie);
+        let (s, h, body) = send(
+            app,
+            consent_post("idp", &consent_id, "allow", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FOUND, "{body}");
+        let loc = h[header::LOCATION].to_str().unwrap();
+        assert!(loc.starts_with(CB), "{loc}");
+        qp(loc, "code").expect("code")
+    }
+
+    fn basic_auth(client_id: &str, secret: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{secret}"))
+    }
+
+    async fn token_call(app: Router, form: &str, basic: Option<&str>) -> (StatusCode, Value) {
+        let (s, _, body) = send(app, post_form("/token", form, basic)).await;
+        (s, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    /// Sign in an app added by hand without PKCE; returns its refresh token.
+    async fn manual_refresh_token(app: Router, idp: &MockIdp, cid: &str, basic: &str) -> String {
+        let code = code_via(app.clone(), idp, &authorize_uri_no_pkce(cid)).await;
+        let (s, v) = token_call(
+            app,
+            &format!("grant_type=authorization_code&code={code}"),
+            Some(basic),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["refresh_token"].as_str().unwrap().to_string()
+    }
+
+    /// An app added by hand WITH PKCE, start to finish: the challenge is
+    /// checked as for every app; the secret goes in the form; the refresh
+    /// token comes back unchanged.
+    #[tokio::test]
+    async fn manual_app_with_pkce_start_to_finish() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let code = code_via(app.clone(), &idp, &authorize_uri(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!(
+                "grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={cid}&client_secret={secret}&redirect_uri={}",
+                pe(CB)
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["scope"], "mcp");
+        assert_eq!(v["token_type"], "Bearer");
+        let access = v["access_token"].as_str().unwrap().to_string();
+        let rt = v["refresh_token"].as_str().unwrap().to_string();
+        assert!(st.check_bearer(Some(&format!("Bearer {access}"))));
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}&client_id={cid}&client_secret={secret}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["refresh_token"], rt.as_str(), "kept, not rotated");
+        assert!(st.check_bearer(Some(&format!(
+            "Bearer {}",
+            v["access_token"].as_str().unwrap()
+        ))));
+        assert!(st.store.established_client(&cid).unwrap().manual);
+    }
+
+    /// An app added by hand WITHOUT PKCE, start to finish, with the secret
+    /// as Basic and in the form; its refresh token works five times in a row
+    /// and twice at the same moment, always the same token; neither the
+    /// secret, the code nor any token reaches the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manual_app_without_pkce_start_to_finish() {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let basic = basic_auth(&cid, &secret);
+        // Basic, no verifier.
+        let code1 = code_via(app.clone(), &idp, &authorize_uri_no_pkce(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!(
+                "grant_type=authorization_code&code={code1}&redirect_uri={}",
+                pe(CB)
+            ),
+            Some(&basic),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(st.check_bearer(Some(&format!(
+            "Bearer {}",
+            v["access_token"].as_str().unwrap()
+        ))));
+        // The secret in the form, no verifier.
+        let code2 = code_via(app.clone(), &idp, &authorize_uri_no_pkce(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!(
+                "grant_type=authorization_code&code={code2}&client_id={cid}&client_secret={secret}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let rt = v["refresh_token"].as_str().unwrap().to_string();
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let mut tokens = vec![v["access_token"].as_str().unwrap().to_string()];
+        for _ in 0..5 {
+            let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            assert_eq!(v["refresh_token"], rt.as_str());
+            tokens.push(v["access_token"].as_str().unwrap().to_string());
+        }
+        let (a, b) = tokio::join!(
+            token_call(app.clone(), &refresh, Some(&basic)),
+            token_call(app.clone(), &refresh, Some(&basic))
+        );
+        for (s, v) in [a, b] {
+            assert_eq!(s, StatusCode::OK, "{v}");
+            assert_eq!(v["refresh_token"], rt.as_str());
+            assert!(st.check_bearer(Some(&format!(
+                "Bearer {}",
+                v["access_token"].as_str().unwrap()
+            ))));
+        }
+        assert_eq!(st.store.stats().1, 2, "one refresh token per sign-in");
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("token refreshed"),
+            "the log was captured: {log}"
+        );
+        for secret_value in [&secret, &rt, &code1, &code2]
+            .into_iter()
+            .chain(tokens.iter())
+        {
+            assert!(!log.contains(secret_value.as_str()), "leaked into the log");
+        }
+    }
+
+    /// A self-registered app is refused without PKCE at `/authorize` (no
+    /// sign-in starts) and without `code_verifier` at `/token` (before the
+    /// code is touched), as before; a code that somehow carries no challenge
+    /// is never redeemed by a self-registered app.
+    #[tokio::test]
+    async fn self_registered_app_still_needs_pkce_at_both_places() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        for method in ["none", "client_secret_post"] {
+            let (cid, secret) = register_client(app.clone(), method).await;
+            let (s, h, _) = send(app.clone(), get_req(&authorize_uri_no_pkce(&cid), None)).await;
+            assert_eq!(s, StatusCode::FOUND);
+            let loc = h[header::LOCATION].to_str().unwrap();
+            assert!(loc.starts_with(CB), "{loc}");
+            assert_eq!(qp(loc, "error").as_deref(), Some("invalid_request"));
+            assert!(loc.contains("code_challenge%20is%20required"), "{loc}");
+            assert!(qp(loc, "code").is_none());
+            assert!(st.txns.lock().unwrap().is_empty(), "no sign-in started");
+            let code = obtain_code(app.clone(), &idp, &cid).await;
+            let auth = secret
+                .as_ref()
+                .map(|s| format!("&client_secret={s}"))
+                .unwrap_or_default();
+            let (s, v) = token_call(
+                app.clone(),
+                &format!("grant_type=authorization_code&code={code}&client_id={cid}{auth}"),
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+            assert_eq!(v["error"], "invalid_request");
+            assert_eq!(
+                v["error_description"],
+                "code and code_verifier are required"
+            );
+            let (s, v) = token_call(
+                app.clone(),
+                &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={cid}{auth}"),
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "the code was not touched: {v}");
+            // A code with no challenge (planted: no flow makes one for this
+            // app) is refused — with or without a verifier.
+            for verifier in [
+                "",
+                "&code_verifier=dBjftJeZ4CVP-mJ92ZhLGrfaKXy0UcYdcBGxUmS2w2PU",
+            ] {
+                st.codes.lock().unwrap().insert(
+                    "planted-code".into(),
+                    IssuedCode {
+                        client_id: cid.clone(),
+                        redirect_uri: CB.into(),
+                        code_challenge: None,
+                        identity: TokenIdentity {
+                            pid: "idp".into(),
+                            uiss: idp.base.clone(),
+                            sub: "user-1".into(),
+                            email: "me@example.com".into(),
+                        },
+                        epoch: st.store.epoch(),
+                        created: Instant::now(),
+                    },
+                );
+                let (s, v) = token_call(
+                    app.clone(),
+                    &format!("grant_type=authorization_code&code=planted-code&client_id={cid}{auth}{verifier}"),
+                    None,
+                )
+                .await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+                st.codes.lock().unwrap().clear();
+            }
+        }
+    }
+
+    /// A code issued WITH a challenge is never redeemed without its verifier,
+    /// also by an app added by hand; a code issued WITHOUT one is refused when
+    /// a verifier is sent anyway (no PKCE downgrade).
+    #[tokio::test]
+    async fn pkce_rules_for_an_app_added_by_hand() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let auth = format!("client_id={cid}&client_secret={secret}");
+        let code = code_via(app.clone(), &idp, &authorize_uri(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], "invalid_grant");
+        let (s, _) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "single use: the failed try used it up"
+        );
+        let code = code_via(app.clone(), &idp, &authorize_uri(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!(
+                "grant_type=authorization_code&code={code}&code_verifier={}&{auth}",
+                "a".repeat(43)
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error_description"], "PKCE verification failed");
+        let code = code_via(app.clone(), &idp, &authorize_uri_no_pkce(&cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], "invalid_grant");
+        // A malformed or `plain` challenge is refused for this app too.
+        for bad in [
+            authorize_uri(&cid).replace(CHALLENGE, "short"),
+            authorize_uri(&cid).replace("S256", "plain"),
+        ] {
+            let (s, h, _) = send(app.clone(), get_req(&bad, None)).await;
+            assert_eq!(s, StatusCode::FOUND);
+            assert_eq!(
+                qp(h[header::LOCATION].to_str().unwrap(), "error").as_deref(),
+                Some("invalid_request")
+            );
+        }
+        // An unlisted person, admitted by invite, then a code without PKCE:
+        // the sealed ticket carries "no challenge" through.
+        let inv = st.policy.create_invite("Hand user");
+        let (_, h, _) = open_invite(app.clone(), &inv.display_code(), None).await;
+        let inv_cookie = invite_cookie(&h);
+        let (s, h, _) = send(app.clone(), get_req(&authorize_uri_no_pkce(&cid), None)).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let loc = h[header::LOCATION].to_str().unwrap().to_string();
+        let binder = cookie_pair(&h);
+        let mut c = good_claims(&idp.base, &qp(&loc, "nonce").unwrap());
+        c["sub"] = json!("hand-user-123456");
+        c["email"] = json!("hand@example.com");
+        *idp.claims.lock().unwrap() = c;
+        let browser = format!("{binder}; {inv_cookie}");
+        let (s, _, body) = send(
+            app.clone(),
+            get_req(
+                &format!(
+                    "/oauth/idp/callback?state={}&code=g",
+                    qp(&loc, "state").unwrap()
+                ),
+                Some(&browser),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        let (s, _, body) = send(
+            app.clone(),
+            continue_post("idp", &ticket_from(&body), Some(&browser)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (id, ck) = consent_from_page(&body, &binder);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let code = qp(h[header::LOCATION].to_str().unwrap(), "code").unwrap();
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}"),
+            Some(&basic_auth(&cid, &secret)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    /// A wrong secret, or none, is refused before the code is touched.
+    #[tokio::test]
+    async fn manual_app_wrong_or_missing_secret() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let code = code_via(app.clone(), &idp, &authorize_uri_no_pkce(&cid)).await;
+        let base = format!("grant_type=authorization_code&code={code}");
+        for (form, basic) in [
+            (format!("{base}&client_id={cid}"), None),
+            (format!("{base}&client_id={cid}&client_secret=wrong"), None),
+            (base.clone(), Some(basic_auth(&cid, "wrong"))),
+            (base.clone(), Some(basic_auth(&cid, ""))),
+        ] {
+            let (s, v) = token_call(app.clone(), &form, basic.as_deref()).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{form}: {v}");
+            assert_eq!(v["error"], "invalid_client");
+        }
+        let (s, v) = token_call(app.clone(), &base, Some(&basic_auth(&cid, &secret))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // The refresh token is just as useless without the secret.
+        let rt = v["refresh_token"].as_str().unwrap();
+        let (s, _) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}&client_id={cid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The kept refresh token still passes every other check at each use:
+    /// the redirect address against the live policy, the person on the
+    /// list, "Sign out everyone", removal of the app. A refresh refused for
+    /// the address or the person ends the token, as it uses up a token that
+    /// rotates: when the address or the person comes back, the person signs
+    /// in again.
+    #[tokio::test]
+    async fn manual_refresh_keeps_every_other_check() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let basic = basic_auth(&cid, &secret);
+        let rt = manual_refresh_token(app.clone(), &idp, &cid, &basic).await;
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let saved = st.policy.snapshot();
+        let mut d = saved.clone();
+        d.allowed_redirect_uris.retain(|u| u != CB);
+        st.policy.replace(d);
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error_description"], "app no longer allowed");
+        // Changed after the review: the refusal ended the token. The address
+        // is allowed again, and the old token is still refused.
+        st.policy.replace(saved.clone());
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error_description"], "invalid or expired refresh token");
+        assert_eq!(st.store.stats().1, 0, "no refresh token is left");
+        // A new sign-in works, and its token is refused while the person is
+        // off the list and ended by that refusal.
+        let rt = manual_refresh_token(app.clone(), &idp, &cid, &basic).await;
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let mut d = saved.clone();
+        d.identities.clear();
+        st.policy.replace(d);
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error_description"], "account no longer allowed");
+        st.policy.replace(saved);
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "the person is back: {v}");
+        assert_eq!(v["error_description"], "invalid or expired refresh token");
+        // Changed after the review (was: this refresh worked, "allowed
+        // again"): the person signs in again, and from then on it works.
+        let rt = manual_refresh_token(app.clone(), &idp, &cid, &basic).await;
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::OK, "signed in again: {v}");
+        assert_eq!(v["refresh_token"], rt.as_str());
+        st.revoke_all();
+        let (s, _) = token_call(app.clone(), &refresh, Some(&basic)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "signed out everyone");
+        let rt = manual_refresh_token(app.clone(), &idp, &cid, &basic).await;
+        assert!(st.store.remove_client(&cid));
+        let (s, _) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}"),
+            Some(&basic),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "the app is gone");
+        let (s, _, _) = send(app.clone(), get_req(&authorize_uri_no_pkce(&cid), None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "unknown client_id");
+    }
+
+    /// The authorization-server metadata lists `offline_access`; the
+    /// protected-resource metadata keeps `mcp` only.
+    #[tokio::test]
+    async fn metadata_lists_offline_access() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (s, _, body) = send(
+            app.clone(),
+            get_req("/.well-known/oauth-authorization-server", None),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["scopes_supported"], json!(["mcp", "offline_access"]));
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ] {
+            let (s, _, body) = send(app.clone(), get_req(path, None)).await;
+            assert_eq!(s, StatusCode::OK);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["scopes_supported"], json!(["mcp"]), "{path}");
+        }
+    }
+
+    // ── Fix round after the review of part 2 ──
+
+    /// A POST to `/token` with the whole `Authorization` header value given.
+    fn post_form_authorization(uri: &str, form: &str, authorization: &str) -> Request<Body> {
+        Request::post(uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, authorization)
+            .body(Body::from(form.to_string()))
+            .unwrap()
+    }
+
+    /// The browser leg up to the consent page; returns that page's HTML.
+    async fn consent_page(app: Router, idp: &MockIdp, authorize: &str) -> String {
+        let (s, h, body) = send(app.clone(), get_req(authorize, None)).await;
+        assert_eq!(s, StatusCode::FOUND, "{body}");
+        let loc = h[header::LOCATION].to_str().unwrap().to_string();
+        let (txn, nonce) = (qp(&loc, "state").unwrap(), qp(&loc, "nonce").unwrap());
+        let cookie = cookie_pair(&h);
+        *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
+        let (s, _, body) = send(
+            app,
+            get_req(
+                &format!("/oauth/idp/callback?state={txn}&code=g"),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// A client record with the mark and no secret hash: no flow makes one.
+    fn marked_without_secret() -> Client {
+        Client {
+            redirect_uris: vec![CB.into()],
+            client_name: "Marked".into(),
+            auth_method: "none".into(),
+            secret_sha256: None,
+            created_at: now_secs(),
+            last_used: 0,
+            owner: String::new(),
+            manual: true,
+        }
+    }
+
+    /// The consent page says when the operator added the app in the
+    /// dashboard, so a person can tell it from another app that gave itself
+    /// the same name; a self-registered app's page keeps its old words.
+    #[tokio::test]
+    async fn consent_page_tells_an_app_added_by_hand_from_a_self_registered_one() {
+        const OLD: &str = "name supplied by the app";
+        const NEW: &str = "added by the operator in this server's dashboard";
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        // Same name ("Some App"), two kinds of app.
+        let (hand, _) = st.store.create_manual_client("Some App", CB).unwrap();
+        let (own, _) = register_client(app.clone(), "none").await;
+        let page = consent_page(app.clone(), &idp, &authorize_uri_no_pkce(&hand)).await;
+        assert!(page.contains(NEW), "{page}");
+        assert!(!page.contains(OLD), "{page}");
+        assert!(page.contains("Some App"));
+        let page = consent_page(app.clone(), &idp, &authorize_uri(&own)).await;
+        assert!(page.contains(OLD), "{page}");
+        assert!(!page.contains(NEW), "{page}");
+        // A record with the mark and no secret is an ordinary app here too.
+        st.store
+            .put_client_for_tests("sfsapp_marked", marked_without_secret());
+        let page = consent_page(app.clone(), &idp, &authorize_uri("sfsapp_marked")).await;
+        assert!(page.contains(OLD) && !page.contains(NEW), "{page}");
+    }
+
+    /// "Added by hand" is the mark AND a stored secret, at every place of the
+    /// sign-in: a record with the mark and no secret is an ordinary app at
+    /// `/authorize` (PKCE required), at `/token` for a code (verifier
+    /// required, a code without a challenge refused) and for a refresh
+    /// token (it rotates).
+    #[tokio::test]
+    async fn a_mark_without_a_secret_is_an_ordinary_app_at_every_place() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let cid = "sfsapp_marked";
+        st.store.put_client_for_tests(cid, marked_without_secret());
+        // /authorize: no challenge → refused, no sign-in starts.
+        let (s, h, _) = send(app.clone(), get_req(&authorize_uri_no_pkce(cid), None)).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let loc = h[header::LOCATION].to_str().unwrap();
+        assert!(loc.starts_with(CB), "{loc}");
+        assert_eq!(qp(loc, "error").as_deref(), Some("invalid_request"));
+        assert!(loc.contains("code_challenge%20is%20required"), "{loc}");
+        assert!(st.txns.lock().unwrap().is_empty(), "no sign-in started");
+        // /token, a code with a challenge: the verifier is required.
+        let code = code_via(app.clone(), &idp, &authorize_uri(cid)).await;
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}&client_id={cid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            v["error_description"],
+            "code and code_verifier are required"
+        );
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&client_id={cid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // /token, a refresh token: it rotates, and the old one is used up.
+        let rt = v["refresh_token"].as_str().unwrap().to_string();
+        let (s, v) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}&client_id={cid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_ne!(v["refresh_token"], rt.as_str(), "rotated, not kept");
+        let (s, _) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}&client_id={cid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "single use");
+        // /token, a code that carries no challenge: refused, with or without
+        // a verifier.
+        for verifier in [String::new(), format!("&code_verifier={VERIFIER}")] {
+            st.codes.lock().unwrap().insert(
+                "planted-code".into(),
+                IssuedCode {
+                    client_id: cid.into(),
+                    redirect_uri: CB.into(),
+                    code_challenge: None,
+                    identity: TokenIdentity {
+                        pid: "idp".into(),
+                        uiss: idp.base.clone(),
+                        sub: "user-1".into(),
+                        email: "me@example.com".into(),
+                    },
+                    epoch: st.store.epoch(),
+                    created: Instant::now(),
+                },
+            );
+            let (s, v) = token_call(
+                app.clone(),
+                &format!(
+                    "grant_type=authorization_code&code=planted-code&client_id={cid}{verifier}"
+                ),
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            st.codes.lock().unwrap().clear();
+        }
+    }
+
+    /// Another app added by hand, with its own secret, presents this app's
+    /// kept refresh token at `/token`: refused, no access token for it, and
+    /// the token is used up (as a token presented by another client is for
+    /// every app).
+    #[tokio::test]
+    async fn another_app_by_hand_cannot_refresh_with_a_kept_token() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (a, secret_a) = st.store.create_manual_client("App A", CB).unwrap();
+        let (b, secret_b) = st.store.create_manual_client("App B", CB).unwrap();
+        let rt = manual_refresh_token(app.clone(), &idp, &a, &basic_auth(&a, &secret_a)).await;
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic_auth(&b, &secret_b))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], "invalid_grant");
+        assert!(v.get("access_token").is_none(), "B gets nothing: {v}");
+        assert!(v.get("refresh_token").is_none());
+        // A's token was used up by that attempt.
+        let (s, v) = token_call(app.clone(), &refresh, Some(&basic_auth(&a, &secret_a))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(st.store.stats().1, 0);
+        // A signs in again.
+        let rt = manual_refresh_token(app.clone(), &idp, &a, &basic_auth(&a, &secret_a)).await;
+        let (s, _) = token_call(
+            app.clone(),
+            &format!("grant_type=refresh_token&refresh_token={rt}"),
+            Some(&basic_auth(&a, &secret_a)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    /// An empty `code_challenge=`, or a `code_challenge_method` with no
+    /// challenge, from an app added by hand counts as no PKCE: the code is
+    /// issued without one, redeemed without a verifier, and refused when a
+    /// verifier is sent anyway. A self-registered app is refused for the same
+    /// requests.
+    #[tokio::test]
+    async fn an_empty_or_half_pkce_request_counts_as_none_for_an_app_by_hand() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let basic = basic_auth(&cid, &secret);
+        let (own, _) = register_client(app.clone(), "none").await;
+        for extra in [
+            "&code_challenge=",
+            "&code_challenge_method=S256",
+            "&code_challenge=&code_challenge_method=S256",
+        ] {
+            let uri = format!("{}{extra}", authorize_uri_no_pkce(&cid));
+            // A verifier for a code that was never bound to one: no downgrade.
+            let code = code_via(app.clone(), &idp, &uri).await;
+            let (s, v) = token_call(
+                app.clone(),
+                &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}"),
+                Some(&basic),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{extra}: {v}");
+            assert_eq!(v["error"], "invalid_grant");
+            assert_eq!(
+                v["error_description"],
+                "this code was issued without a PKCE challenge, so no code_verifier is expected"
+            );
+            // Without a verifier it is redeemed.
+            let code = code_via(app.clone(), &idp, &uri).await;
+            let (s, v) = token_call(
+                app.clone(),
+                &format!("grant_type=authorization_code&code={code}"),
+                Some(&basic),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{extra}: {v}");
+            // A self-registered app is refused at /authorize.
+            let uri = format!("{}{extra}", authorize_uri_no_pkce(&own));
+            let (s, h, _) = send(app.clone(), get_req(&uri, None)).await;
+            assert_eq!(s, StatusCode::FOUND);
+            let loc = h[header::LOCATION].to_str().unwrap();
+            assert_eq!(
+                qp(loc, "error").as_deref(),
+                Some("invalid_request"),
+                "{loc}"
+            );
+            assert!(loc.contains("code_challenge%20is%20required"), "{loc}");
+        }
+    }
+
+    /// The word `Basic` at `/token` is read in any letter case (one space
+    /// follows it, as before); a right secret works and a wrong one is
+    /// refused in every spelling; the word `Bearer` for a signed-in token is
+    /// read the same way.
+    #[tokio::test]
+    async fn basic_and_bearer_are_read_in_any_letter_case() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (cid, secret) = st.store.create_manual_client("Hand App", CB).unwrap();
+        let rt = manual_refresh_token(app.clone(), &idp, &cid, &basic_auth(&cid, &secret)).await;
+        let refresh = format!("grant_type=refresh_token&refresh_token={rt}");
+        let (good, bad) = (basic_auth(&cid, &secret), basic_auth(&cid, "wrong"));
+        let mut access = Vec::new();
+        for word in ["Basic", "basic", "BASIC", "bAsIc"] {
+            let (s, _, body) = send(
+                app.clone(),
+                post_form_authorization("/token", &refresh, &format!("{word} {good}")),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{word}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            access.push(v["access_token"].as_str().unwrap().to_string());
+            let (s, _, body) = send(
+                app.clone(),
+                post_form_authorization("/token", &refresh, &format!("{word} {bad}")),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{word} with a wrong secret");
+            assert!(body.contains("client authentication failed"), "{body}");
+        }
+        // Not the scheme: another word, or no space after it.
+        for header_value in [
+            format!("Basicx {good}"),
+            format!("Basic{good}"),
+            good.clone(),
+        ] {
+            let (s, _, _) = send(
+                app.clone(),
+                post_form_authorization("/token", &refresh, &header_value),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{header_value}");
+        }
+        // A signed-in token, with the scheme word in any letter case.
+        let token = &access[0];
+        for word in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+            assert!(st.check_bearer(Some(&format!("{word} {token}"))), "{word}");
+            assert!(
+                !st.check_bearer(Some(&format!("{word} {token}x"))),
+                "{word} with a wrong token"
+            );
+        }
+        for not_the_scheme in [
+            format!("Bearer{token}"),
+            format!("Bearerx {token}"),
+            format!("Basic {token}"),
+            token.to_string(),
+        ] {
+            assert!(!st.check_bearer(Some(&not_the_scheme)), "{not_the_scheme}");
+        }
+        assert!(!st.check_bearer(None));
     }
 }

@@ -3,14 +3,15 @@ use rmcp::{
     handler::server::tool::ToolCallContext,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolRequestParams, CallToolResult, Content, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerInfo,
+        CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
     },
     service::RequestContext,
     tool, tool_router, RoleServer, ServerHandler,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 use crate::config::Config;
 use crate::errors::{SurgicalError, SurgicalResult};
@@ -182,7 +183,8 @@ struct FileInsertParams {
     #[schemars(description = "Text to insert")]
     content: String,
     #[schemars(
-        description = "Anchor: {\"line\": n}, {\"before\": \"pattern\"}, {\"after\": \"pattern\"}, or {\"position\": \"start\"|\"end\"}"
+        description = "Anchor: {\"line\": n}, {\"before\": \"pattern\"}, {\"after\": \"pattern\"}, or {\"position\": \"start\"|\"end\"}",
+        schema_with = "insert_anchor"
     )]
     anchor: serde_json::Value,
     #[schemars(description = "\"first\" (default) or \"all\"")]
@@ -224,7 +226,8 @@ struct FileBatchEditParams {
     #[schemars(description = "File path")]
     path: String,
     #[schemars(
-        description = "Array of edit operations: replace, insert, patch_lines, delete_lines"
+        description = "op: replace (find, replace, is_regex, occurrence), insert (anchor, content), patch_lines (start_line, end_line, content), delete_lines (start_line, end_line)",
+        schema_with = "batch_edits"
     )]
     edits: Vec<serde_json::Value>,
     #[schemars(description = "If true, preview without modifying (default: false)")]
@@ -243,7 +246,10 @@ struct JsonQueryParams {
 struct JsonMutateParams {
     #[schemars(description = "Path to JSON file")]
     path: String,
-    #[schemars(description = "Array of mutation operations: set, delete, insert, append")]
+    #[schemars(
+        description = "Operations: [{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"JSONPath\", \"index\": n (insert only), \"value\": any JSON (set, insert, append)}]",
+        schema_with = "json_operations"
+    )]
     operations: Vec<serde_json::Value>,
 }
 
@@ -429,6 +435,96 @@ fn opt_uint(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({ "type": ["integer", "null"] })
 }
 
+// The four free-form parameters (`anchor`, `edits` twice, `operations`). The derived
+// schema gives their items no type at all, and some clients refuse to list a tool
+// that has such a parameter; an object that lists no fields is a shape some
+// clients' schema formats refuse as well. So each one announces exactly the fields
+// its tool reads (the code of the tool is the reference: `mutate::file_insert` and
+// `mutate::file_batch_edit`, `compat::edit_file`, `json_ops::json_mutate`), each with
+// one plain type, and `required` only for what the tool cannot work without. What
+// the tools accept does not change: this is only what the tool list says. A field
+// that may hold any JSON value has no single type: it is left out of the fields and
+// named in the parameter's description. No `additionalProperties`: the tools ignore
+// a field they do not read, and the list must not say they refuse it.
+
+/// The places an anchor can name: read by `file_insert` (the anchor itself) and by
+/// the `insert` edit of `file_batch_edit` (its `anchor`). One of the four is used.
+fn anchor_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "line": { "type": "integer" },
+            "before": { "type": "string" },
+            "after": { "type": "string" },
+            "position": { "type": "string" }
+        }
+    })
+}
+
+/// `file_insert`'s `anchor`.
+fn insert_anchor(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    serde_json::from_value(anchor_schema()).expect("a valid schema")
+}
+
+/// `file_batch_edit`'s `edits`: each edit has an `op`, and the op reads some of
+/// the other fields (the description says which).
+fn batch_edits(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "op": { "type": "string" },
+                "find": { "type": "string" },
+                "replace": { "type": "string" },
+                "is_regex": { "type": "boolean" },
+                "occurrence": { "type": "string" },
+                "anchor": anchor_schema(),
+                "content": { "type": "string" },
+                "start_line": { "type": "integer" },
+                "end_line": { "type": "integer" }
+            },
+            "required": ["op"]
+        }
+    })
+}
+
+/// `edit_file`'s `edits`: the pairs of the reference server. A missing `newText`
+/// would be read as an empty text, which deletes, so both are announced as needed.
+fn text_edits(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "oldText": { "type": "string" },
+                "newText": { "type": "string" }
+            },
+            "required": ["oldText", "newText"]
+        }
+    })
+}
+
+/// `json_mutate`'s `operations`: `value` is any JSON value, so it is not listed
+/// here (see the parameter's description). `query` is announced as needed: the tool
+/// reads a missing one as `$`, and a `set` with no query would replace the whole
+/// document, which no caller means by leaving it out. (Only this list says so; what
+/// the tool accepts is the same.)
+fn json_operations(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "op": { "type": "string" },
+                "query": { "type": "string" },
+                "index": { "type": "integer" }
+            },
+            "required": ["op", "query"]
+        }
+    })
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct PptxInfoParams {
     #[schemars(description = "File path")]
@@ -570,7 +666,10 @@ struct WriteFileParams {
 struct EditFileParams {
     #[schemars(description = "File path")]
     path: String,
-    #[schemars(description = "Array of {oldText, newText} edit pairs")]
+    #[schemars(
+        description = "Array of {oldText, newText} edit pairs",
+        schema_with = "text_edits"
+    )]
     edits: Vec<serde_json::Value>,
     #[schemars(description = "If true, return diff without modifying file")]
     #[serde(rename = "dryRun")]
@@ -617,6 +716,9 @@ pub struct SurgicalFsServer {
     search_backend: std::sync::Arc<SearchBackend>,
     write_sessions: std::sync::Arc<WriteSessionManager>,
     tool_router: ToolRouter<Self>,
+    /// The tools as clients see them, and the types their arguments are held to;
+    /// worked out once, here, from `tool_router` (see `Presented`).
+    presented: std::sync::Arc<Presented>,
     /// Process-wide shared state (DEC-DRAFT-L): live tool set, activity tracker,
     /// metrics, concurrency limiter, event bus, and config snapshot. Cheap to
     /// clone (`Arc`), so every `SurgicalFsServer` clone observes one instance.
@@ -645,12 +747,15 @@ impl SurgicalFsServer {
         path_guard: PathGuard,
         shared: std::sync::Arc<crate::shared::SharedState>,
     ) -> Self {
+        let tool_router = Self::tool_router();
+        let presented = std::sync::Arc::new(Presented::new(&tool_router));
         Self {
             config,
             path_guard,
             search_backend: shared.search_backend.clone(),
             write_sessions: std::sync::Arc::new(WriteSessionManager::new()),
-            tool_router: Self::tool_router(),
+            tool_router,
+            presented,
             shared,
         }
     }
@@ -1432,9 +1537,262 @@ fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
     counter.0
 }
 
+// ─── The tool list as clients see it ─────────────────────────────────────────
+
+/// Write tools that only add, never replace or remove: their `destructiveHint`
+/// is false. Every other write tool (`config::WRITE_TOOL_NAMES`) may replace or
+/// remove something, so its hint is true.
+const ADDITIVE_WRITE_TOOLS: [&str; 2] = ["create_directory", "file_append"];
+
+/// What a tool does, as a client is told: whether it only reads, and, for a write
+/// tool, whether it may replace or remove what is there. No tool reaches outside
+/// the allowed folders, so none is open to the wider world.
+fn annotations_for(tool: &str) -> ToolAnnotations {
+    let base = ToolAnnotations::new().open_world(false);
+    if !crate::config::WRITE_TOOL_NAMES.contains(&tool) {
+        base.read_only(true)
+    } else {
+        base.read_only(false)
+            .destructive(!ADDITIVE_WRITE_TOOLS.contains(&tool))
+    }
+}
+
+/// Keywords no client needs and some refuse: removed from every schema node.
+const DROPPED_KEYWORDS: [&str; 5] = ["$schema", "title", "format", "minimum", "maximum"];
+
+/// Keywords whose value maps NAMES to schemas: the names are not keywords, so a
+/// parameter called `format` or `title` keeps its place.
+const SCHEMA_MAPS: [&str; 4] = ["properties", "patternProperties", "$defs", "definitions"];
+
+/// Keywords whose value is data, not a schema: left exactly as they are.
+const DATA_KEYWORDS: [&str; 5] = ["enum", "const", "default", "examples", "required"];
+
+/// Make one tool's input schema presentable, in place and through the whole
+/// schema: drop `DROPPED_KEYWORDS`, and turn a `type` that is one type and
+/// `"null"` into that one type (an optional parameter is one that is not in
+/// `required`; it may still be sent as `null`). Pure; the same result when it runs
+/// twice.
+fn present_schema(node: &mut serde_json::Value) {
+    use serde_json::Value;
+    match node {
+        Value::Object(map) => {
+            for keyword in DROPPED_KEYWORDS {
+                map.remove(keyword);
+            }
+            if let Some(one) = single_type(map.get("type")) {
+                map.insert("type".to_string(), one);
+            }
+            for (key, child) in map.iter_mut() {
+                let key = key.as_str();
+                if DATA_KEYWORDS.contains(&key) {
+                    continue;
+                }
+                if SCHEMA_MAPS.contains(&key) {
+                    if let Value::Object(named) = child {
+                        named.values_mut().for_each(present_schema);
+                    }
+                } else {
+                    present_schema(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(present_schema),
+        _ => {}
+    }
+}
+
+/// The one type a `type` of "one type and `null`" (in either order) stands for;
+/// `None` when it is anything else and so stays as it is.
+fn single_type(kind: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let list = kind?.as_array()?;
+    let mut others = list.iter().filter(|t| t.as_str() != Some("null"));
+    match (others.next(), others.next()) {
+        (Some(one), None) if one.is_string() => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// How a value is held against the type the tool list announces for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgKind {
+    Integer,
+    Number,
+    Boolean,
+    Array,
+    Object,
+}
+
+/// The kind a schema node announces, read from its `type`. A node announced as
+/// `string` (or as anything else, or with no type) has none: its value is never
+/// changed.
+fn kind_of(node: &serde_json::Value) -> Option<ArgKind> {
+    match node.get("type").and_then(|t| t.as_str())? {
+        "integer" => Some(ArgKind::Integer),
+        "number" => Some(ArgKind::Number),
+        "boolean" => Some(ArgKind::Boolean),
+        "array" => Some(ArgKind::Array),
+        "object" => Some(ArgKind::Object),
+        _ => None,
+    }
+}
+
+/// What `sent` becomes for a parameter announced as `kind`, or `None` when it
+/// stays as it is. Only the cases of the table in the specification; nothing else
+/// is ever changed.
+fn coerced(kind: ArgKind, sent: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    // What JSON makes of a text; a text that is no JSON stays as it is.
+    let read = |text: &str| serde_json::from_str::<Value>(text).ok();
+    match (kind, sent) {
+        (ArgKind::Integer, Value::Number(n)) => whole_number_of_float(n),
+        (ArgKind::Integer, Value::String(text)) => whole_number_of_text(text),
+        (ArgKind::Number, Value::String(text)) => read(text).filter(Value::is_number),
+        (ArgKind::Boolean, Value::String(text)) if text.eq_ignore_ascii_case("true") => {
+            Some(Value::Bool(true))
+        }
+        (ArgKind::Boolean, Value::String(text)) if text.eq_ignore_ascii_case("false") => {
+            Some(Value::Bool(false))
+        }
+        (ArgKind::Array, Value::String(text)) => read(text).filter(Value::is_array),
+        (ArgKind::Object, Value::String(text)) => read(text).filter(Value::is_object),
+        _ => None,
+    }
+}
+
+/// A number that is written as a float but has no fraction (`3.0`, `1e3`), as the
+/// whole number it is, when that fits a 64-bit whole number (signed below zero,
+/// unsigned above). `3.7` and a number too large for 64 bits stay as they are, as
+/// does a number that already is a whole number.
+fn whole_number_of_float(n: &serde_json::Number) -> Option<serde_json::Value> {
+    if n.is_i64() || n.is_u64() {
+        return None;
+    }
+    let f = n.as_f64()?;
+    if f.fract() != 0.0 {
+        return None;
+    }
+    // 2^64 and -2^63 are exact in a float: the first is the first value that does
+    // not fit an unsigned 64-bit number, the second the smallest that fits a signed.
+    if (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        Some(serde_json::Value::from(f as u64))
+    } else if (-9_223_372_036_854_775_808.0..0.0).contains(&f) {
+        Some(serde_json::Value::from(f as i64))
+    } else {
+        None
+    }
+}
+
+/// A text of an optional `-` and 1 to 19 digits, as the whole number it is, when
+/// that fits a 64-bit whole number. Nothing else (no `+`, no blanks, no fraction).
+fn whole_number_of_text(text: &str) -> Option<serde_json::Value> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if negative {
+        text.parse::<i64>().ok().map(serde_json::Value::from)
+    } else {
+        digits.parse::<u64>().ok().map(serde_json::Value::from)
+    }
+}
+
+/// Hold a call's arguments against the presentable input schema of its tool, the
+/// one the tool list shows (`schema` is the schema of the whole object of
+/// arguments). Nothing is looked up or built per call: the schema is walked
+/// alongside the value.
+fn coerce_arguments(
+    schema: &serde_json::Map<String, serde_json::Value>,
+    arguments: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(fields) = schema.get("properties").and_then(|p| p.as_object()) {
+        coerce_fields(fields, arguments);
+    }
+}
+
+/// The fields of an object: each key that is present AND has a schema among
+/// `fields` is held to it. A key the schema does not list is never touched.
+fn coerce_fields(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    for (name, value) in object.iter_mut() {
+        if let Some(field_schema) = fields.get(name) {
+            coerce_value(field_schema, value);
+        }
+    }
+}
+
+/// Hold one value against the schema node announced for it: first the table of
+/// changes for the node's type (`coerced`), then, for an object, into each of its
+/// fields that the schema lists, and, for a list, into each element with the
+/// schema's `items`. The depth is that of the schema, never that of the value: the
+/// walk stops where the schema stops. A `string` is never touched, at any level.
+fn coerce_value(schema: &serde_json::Value, value: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(kind) = kind_of(schema) else {
+        return;
+    };
+    if let Some(new) = coerced(kind, value) {
+        *value = new;
+    }
+    match (kind, value) {
+        (ArgKind::Object, Value::Object(object)) => {
+            if let Some(fields) = schema.get("properties").and_then(|p| p.as_object()) {
+                coerce_fields(fields, object);
+            }
+        }
+        (ArgKind::Array, Value::Array(elements)) => {
+            // Only a list whose elements can change is walked; a list of strings
+            // (the usual one) is not looked into.
+            if let Some(items) = schema.get("items").filter(|i| kind_of(i).is_some()) {
+                for element in elements.iter_mut() {
+                    coerce_value(items, element);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every tool as `tools/list` shows it (schema made presentable, annotations
+/// set), and that same schema of each tool kept by the tool's name, both worked
+/// out once from the router when the server is made. The listing and the argument
+/// check read the same schemas, so a call is held to what the list announced.
+struct Presented {
+    /// Sorted by name, as the router lists them.
+    tools: Vec<Tool>,
+    /// The presentable input schema of each tool (the one in `tools`), by name.
+    schemas: HashMap<String, std::sync::Arc<serde_json::Map<String, serde_json::Value>>>,
+}
+
+impl Presented {
+    fn new(router: &ToolRouter<SurgicalFsServer>) -> Self {
+        let mut tools = Vec::new();
+        let mut schemas = HashMap::new();
+        for mut tool in router.list_all() {
+            let mut schema = serde_json::Value::Object((*tool.input_schema).clone());
+            present_schema(&mut schema);
+            if let serde_json::Value::Object(map) = schema {
+                tool.input_schema = std::sync::Arc::new(map);
+                schemas.insert(tool.name.to_string(), tool.input_schema.clone());
+            }
+            tool.annotations = Some(annotations_for(&tool.name));
+            tools.push(tool);
+        }
+        Self { tools, schemas }
+    }
+}
+
 impl ServerHandler for SurgicalFsServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("surgicalfs-mcp", env!("CARGO_PKG_VERSION"))
+                    .with_title("SurgicalFS"),
+            )
             .with_instructions("SurgicalFS — high-performance filesystem MCP server. Provides surgical, token-efficient file operations, search, JSON/CSV/XLSX/PDF/DOCX/PPTX processing, image viewing, and context-aware write strategies.")
     }
 
@@ -1444,11 +1802,15 @@ impl ServerHandler for SurgicalFsServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         self.shared.activity.touch();
-        let all_tools = self.tool_router.list_all();
+        // The one place the tool list is made presentable: both transports list
+        // through here, and the presentation was done once (`Presented`).
         let enabled = self.shared.enabled_tools.read().unwrap();
-        let filtered: Vec<_> = all_tools
-            .into_iter()
+        let filtered: Vec<_> = self
+            .presented
+            .tools
+            .iter()
             .filter(|t| enabled.contains(&*t.name))
+            .cloned()
             .collect();
         Ok(ListToolsResult {
             tools: filtered,
@@ -1459,7 +1821,7 @@ impl ServerHandler for SurgicalFsServer {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // Counts this call as in-flight until the guard drops, then stamps
@@ -1498,6 +1860,20 @@ impl ServerHandler for SurgicalFsServer {
                     None,
                 ));
             }
+        }
+
+        // Hold the arguments against the types the tool list announced, inside
+        // objects and lists too (a client may send a whole number as `3.0` or as
+        // text). Before the tool or the activity feed reads them, so those two see
+        // the same values. (The usage figures of the HTTP handler read the
+        // arguments before this: they take only the paths out of them, which are
+        // text and are never changed, but a list of paths sent as text is changed
+        // here and counted there as no path.)
+        if let (Some(schema), Some(arguments)) = (
+            self.presented.schemas.get(&*request.name),
+            request.arguments.as_mut(),
+        ) {
+            coerce_arguments(schema, arguments);
         }
 
         let tool_name = request.name.to_string();
@@ -1825,5 +2201,820 @@ mod tests {
             serialized_len(&value),
             serde_json::to_string(&value).unwrap().len()
         );
+    }
+
+    // ── 0.7.2: how the server introduces itself, and the tool list clients see ──
+
+    use serde_json::{json, Value};
+
+    #[test]
+    fn the_server_introduces_itself_by_its_own_name() {
+        let dir = temp_dir("serverinfo");
+        let info = server_for(&dir).get_info();
+        assert_eq!(info.server_info.name, "surgicalfs-mcp");
+        assert_eq!(info.server_info.title.as_deref(), Some("SurgicalFS"));
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tool list as `list_tools` gives it (what both transports send), as JSON.
+    async fn listed(server: &SurgicalFsServer) -> Vec<Value> {
+        let (dr, dw) = tokio::io::duplex(64);
+        let running = rmcp::service::serve_directly(server.clone(), (dr, dw), None);
+        let ctx = RequestContext::new(
+            rmcp::model::NumberOrString::Number(0),
+            running.peer().clone(),
+        );
+        let result = server.list_tools(None, ctx).await.unwrap();
+        serde_json::to_value(result).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn property<'a>(tools: &'a [Value], tool: &str, param: &str) -> &'a Value {
+        let t = tools.iter().find(|t| t["name"] == tool).expect(tool);
+        &t["inputSchema"]["properties"][param]
+    }
+
+    /// The first thing wrong with a schema node, for a client that wants exactly one
+    /// type per value, or `None`. It follows `properties` and `items`, the only
+    /// places a schema of this server is nested.
+    fn schema_problem(node: &Value) -> Option<String> {
+        schema_problem_at(node, false)
+    }
+
+    /// `is_root`: the node is the whole input schema of a tool. An object lists its
+    /// fields, except the root of a tool that takes no parameters: some clients'
+    /// schema formats refuse an object that has none.
+    fn schema_problem_at(node: &Value, is_root: bool) -> Option<String> {
+        let Some(obj) = node.as_object() else {
+            return Some(format!("a schema that is not an object: {node}"));
+        };
+        for key in [
+            "$schema", "title", "format", "minimum", "maximum", "$ref", "$defs", "anyOf", "oneOf",
+            "allOf",
+        ] {
+            if obj.contains_key(key) {
+                return Some(format!("has `{key}`"));
+            }
+        }
+        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+            return Some(format!("no single type that is a text: {node}"));
+        };
+        match kind {
+            "array" => match obj.get("items") {
+                Some(items) => schema_problem(items).map(|p| format!("items: {p}")),
+                None => Some("an array without `items`".to_string()),
+            },
+            "object" => match obj.get("properties").and_then(Value::as_object) {
+                Some(props) if !props.is_empty() => props
+                    .iter()
+                    .find_map(|(name, s)| schema_problem(s).map(|p| format!("{name}: {p}"))),
+                _ if is_root => None,
+                _ => Some("an object without fields".to_string()),
+            },
+            _ => None,
+        }
+    }
+
+    /// The check of the check: it finds each kind of fault the tool list must not
+    /// have, so that a new tool that has one fails the test below.
+    #[test]
+    fn the_schema_check_finds_what_a_client_cannot_take() {
+        for bad in [
+            json!({"type": ["integer", "null"]}),
+            json!({}),
+            json!(true),
+            json!(false),
+            json!({"type": "array"}),
+            json!({"type": "array", "items": {}}),
+            json!({"type": "array", "items": true}),
+            json!({"type": "string", "format": "uint32"}),
+            json!({"type": "integer", "minimum": 0}),
+            json!({"type": "integer", "maximum": 5}),
+            json!({"type": "object", "title": "T", "properties": {}}),
+            json!({"$schema": "x", "type": "object"}),
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "title": "A"}}}),
+            json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}),
+            json!({"$ref": "#/$defs/x"}),
+            // An object that lists no fields, at any depth below the root.
+            json!({"type": "object"}),
+            json!({"type": "object", "properties": {}}),
+            json!({"type": "array", "items": {"type": "object"}}),
+            json!({"type": "object", "properties": {"a": {"type": "object"}}}),
+            json!({"type": "object", "properties": {
+                "a": {"type": "array", "items": {"type": "object", "properties": {}}}}}),
+            json!({"type": "object", "properties": {
+                "a": {"type": "object", "properties": {"b": {"type": "object"}}}}}),
+        ] {
+            assert!(schema_problem(&bad).is_some(), "not found: {bad}");
+        }
+        let good = json!({"type": "object", "properties": {
+            "a": {"type": "string", "description": "x"},
+            "b": {"type": "array", "items": {"type": "object", "properties": {
+                "c": {"type": "integer"}}, "required": ["c"]}},
+            "format": {"type": "integer"}}, "required": ["a"]});
+        assert_eq!(schema_problem(&good), None);
+        // The root of a tool without parameters may be an object with no fields; an
+        // object below the root may not.
+        for root in [
+            json!({"type": "object"}),
+            json!({"type": "object", "properties": {}}),
+        ] {
+            assert_eq!(schema_problem_at(&root, true), None, "{root}");
+            assert!(schema_problem_at(&root, false).is_some(), "{root}");
+        }
+        // The other rules still hold for a root.
+        assert!(schema_problem_at(&json!({"type": "object", "title": "T"}), true).is_some());
+        assert!(schema_problem_at(&json!({"type": ["object", "null"]}), true).is_some());
+        assert!(schema_problem_at(
+            &json!({"type": "object", "properties": {"a": {"type": "object"}}}),
+            true
+        )
+        .is_some());
+    }
+
+    /// Point 7: every tool of the list has schemas a client with one type per value
+    /// can take; and the four parameters that had no type at all have one.
+    #[tokio::test]
+    async fn every_listed_schema_has_one_plain_type_per_value() {
+        let dir = temp_dir("listschemas");
+        let tools = listed(&server_for(&dir)).await;
+        assert_eq!(tools.len(), 50);
+        let mut without_parameters = Vec::new();
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            if let Some(problem) = schema_problem_at(&tool["inputSchema"], true) {
+                panic!("{name}: {problem}\n{}", tool["inputSchema"]);
+            }
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
+            // Every object lists its fields: the only root without fields is the
+            // root of the one tool that takes no parameters.
+            let fields = tool["inputSchema"]["properties"].as_object();
+            if fields.is_none_or(|f| f.is_empty()) {
+                without_parameters.push(name.to_string());
+            }
+        }
+        assert_eq!(without_parameters, ["list_allowed_directories"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The four parameters that had no type at all, and then no fields, announce the
+    /// fields their tools read, each with one plain type. A value that may be any
+    /// JSON value has no type, so it is left out of the fields and named in the
+    /// parameter's description, which spells out the whole shape.
+    #[tokio::test]
+    async fn the_free_form_parameters_announce_the_fields_their_tools_read() {
+        let dir = temp_dir("listfreeform");
+        let tools = listed(&server_for(&dir)).await;
+
+        let anchor_fields = json!({
+            "line": {"type": "integer"},
+            "before": {"type": "string"},
+            "after": {"type": "string"},
+            "position": {"type": "string"}
+        });
+
+        // file_insert.anchor: one object, the four ways of naming a place.
+        let anchor = property(&tools, "file_insert", "anchor");
+        assert_eq!(
+            anchor,
+            &json!({
+                "type": "object",
+                "properties": anchor_fields,
+                "description": "Anchor: {\"line\": n}, {\"before\": \"pattern\"}, {\"after\": \"pattern\"}, or {\"position\": \"start\"|\"end\"}"
+            })
+        );
+
+        // file_batch_edit.edits: a list of objects, each with an op and what the op reads.
+        let batch = property(&tools, "file_batch_edit", "edits");
+        assert_eq!(
+            batch["items"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string"},
+                    "find": {"type": "string"},
+                    "replace": {"type": "string"},
+                    "is_regex": {"type": "boolean"},
+                    "occurrence": {"type": "string"},
+                    "anchor": {"type": "object", "properties": anchor_fields},
+                    "content": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"}
+                },
+                "required": ["op"]
+            })
+        );
+        assert_eq!(batch["type"], "array");
+        assert_eq!(
+            batch["description"],
+            "op: replace (find, replace, is_regex, occurrence), insert (anchor, content), patch_lines (start_line, end_line, content), delete_lines (start_line, end_line)"
+        );
+
+        // edit_file.edits: the pairs of the reference server.
+        let edit = property(&tools, "edit_file", "edits");
+        assert_eq!(
+            edit["items"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "oldText": {"type": "string"},
+                    "newText": {"type": "string"}
+                },
+                "required": ["oldText", "newText"]
+            })
+        );
+        assert_eq!(edit["type"], "array");
+        assert_eq!(
+            edit["description"],
+            "Array of {oldText, newText} edit pairs"
+        );
+
+        // json_mutate.operations: `value` may be any JSON value, so it has no entry
+        // among the fields and is named in the description instead.
+        let operations = property(&tools, "json_mutate", "operations");
+        assert_eq!(
+            operations["items"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string"},
+                    "query": {"type": "string"},
+                    "index": {"type": "integer"}
+                },
+                // `query` is announced as needed (the tool reads a missing one as
+                // `$`, and a `set` with none would replace the whole document).
+                "required": ["op", "query"]
+            })
+        );
+        assert_eq!(operations["type"], "array");
+        let described = operations["description"].as_str().unwrap();
+        assert_eq!(
+            described,
+            "Operations: [{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"JSONPath\", \"index\": n (insert only), \"value\": any JSON (set, insert, append)}]"
+        );
+        assert!(described.contains("\"value\": any JSON"));
+
+        // Nothing but the keys above: no `additionalProperties`, anywhere.
+        for tool in &tools {
+            assert!(
+                !tool["inputSchema"]
+                    .to_string()
+                    .contains("additionalProperties"),
+                "{}",
+                tool["name"]
+            );
+        }
+        // The parameters' own descriptions are short: they are sent in every conversation.
+        for (tool, param) in [
+            ("file_insert", "anchor"),
+            ("file_batch_edit", "edits"),
+            ("edit_file", "edits"),
+            ("json_mutate", "operations"),
+        ] {
+            let d = property(&tools, tool, param)["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                d.chars().count() <= 160,
+                "{tool}.{param}: {} characters",
+                d.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An optional parameter is one that is not required; it keeps its single type,
+    /// and a parameter announced as text stays text.
+    #[tokio::test]
+    async fn optional_parameters_stay_optional_and_text_stays_text() {
+        let dir = temp_dir("listoptional");
+        let tools = listed(&server_for(&dir)).await;
+        let head = tools.iter().find(|t| t["name"] == "file_head").unwrap();
+        assert_eq!(head["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(property(&tools, "file_head", "lines")["type"], "integer");
+        assert_eq!(
+            property(&tools, "file_head", "lines")["description"],
+            "Number of lines to read (default: 50)"
+        );
+        assert_eq!(property(&tools, "file_write", "content")["type"], "string");
+        assert_eq!(
+            property(&tools, "file_write", "overwrite")["type"],
+            "boolean"
+        );
+        assert_eq!(
+            property(&tools, "file_search", "file_globs")["type"],
+            "array"
+        );
+        assert_eq!(
+            property(&tools, "file_search", "file_globs")["items"],
+            json!({"type": "string"})
+        );
+        let insert = tools.iter().find(|t| t["name"] == "file_insert").unwrap();
+        let mut required: Vec<&str> = insert["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["anchor", "content", "path"]);
+        // A tool with no parameters still has an object schema.
+        let none = tools
+            .iter()
+            .find(|t| t["name"] == "list_allowed_directories")
+            .unwrap();
+        assert_eq!(none["inputSchema"]["type"], "object");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 6: every tool says whether it only reads. Exactly the tools that are not
+    /// write tools (the list read-only mode goes by) read only; the two that only
+    /// add are write tools whose hint says so.
+    #[tokio::test]
+    async fn every_listed_tool_says_whether_it_only_reads() {
+        let dir = temp_dir("listannotations");
+        let tools = listed(&server_for(&dir)).await;
+        let (mut reading, mut writing) = (0, 0);
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let write = crate::config::WRITE_TOOL_NAMES.contains(&name);
+            let expected = if !write {
+                reading += 1;
+                json!({"readOnlyHint": true, "openWorldHint": false})
+            } else {
+                writing += 1;
+                let destructive = !["create_directory", "file_append"].contains(&name);
+                json!({"readOnlyHint": false, "destructiveHint": destructive, "openWorldHint": false})
+            };
+            assert_eq!(tool["annotations"], expected, "{name}");
+        }
+        assert_eq!(
+            (reading, writing),
+            (33, crate::config::WRITE_TOOL_NAMES.len())
+        );
+        for additive in ["create_directory", "file_append"] {
+            assert!(crate::config::WRITE_TOOL_NAMES.contains(&additive));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The list does not grow: what is dropped from the schemas outweighs the
+    /// annotations. Prints both sizes (run with `--nocapture`).
+    #[tokio::test]
+    async fn the_tool_list_is_not_larger_than_before() {
+        let dir = temp_dir("listsize");
+        let server = server_for(&dir);
+        // Both as `{"tools":[...]}`, the whole of what the result holds.
+        let before = serde_json::to_string(&json!({ "tools": server.tool_router.list_all() }))
+            .unwrap()
+            .len();
+        let after = serde_json::to_string(&json!({ "tools": listed(&server).await }))
+            .unwrap()
+            .len();
+        eprintln!("tool list: {before} bytes before, {after} bytes after");
+        assert!(after <= before, "{after} > {before}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_schema_drops_what_no_client_needs_at_every_depth() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "FileHeadParams",
+            "type": "object",
+            "properties": {
+                "path": {"description": "File path", "type": "string"},
+                "lines": {"description": "n", "type": ["integer", "null"],
+                          "format": "uint32", "minimum": 0},
+                "caps": {"type": ["integer", "null"], "maximum": 9, "format": "uint8"},
+                "globs": {"type": ["array", "null"], "items": {"type": "string", "format": "x"}},
+                "grid": {"type": "array",
+                         "items": {"type": "array", "items": {"type": "string", "title": "T"}}}
+            },
+            "required": ["path"]
+        });
+        present_schema(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"description": "File path", "type": "string"},
+                    "lines": {"description": "n", "type": "integer"},
+                    "caps": {"type": "integer"},
+                    "globs": {"type": "array", "items": {"type": "string"}},
+                    "grid": {"type": "array",
+                             "items": {"type": "array", "items": {"type": "string"}}}
+                },
+                "required": ["path"]
+            })
+        );
+    }
+
+    #[test]
+    fn present_schema_makes_one_type_of_a_type_and_null_in_either_order() {
+        for (before, after) in [
+            (json!(["integer", "null"]), json!("integer")),
+            (json!(["null", "string"]), json!("string")),
+            (json!(["array", "null"]), json!("array")),
+            (json!(["boolean"]), json!("boolean")),
+            (json!("string"), json!("string")),
+            // Not a case it can make one type of: left as it is.
+            (json!(["string", "integer"]), json!(["string", "integer"])),
+            (json!(["null"]), json!(["null"])),
+        ] {
+            let mut node = json!({ "type": before });
+            present_schema(&mut node);
+            assert_eq!(node, json!({ "type": after }));
+        }
+    }
+
+    /// A parameter called `format` or `title` is a parameter, not a keyword; a
+    /// default or an enum is data: none of them is touched.
+    #[test]
+    fn present_schema_keeps_parameters_and_data_that_are_named_like_keywords() {
+        let mut schema = json!({
+            "type": "object",
+            "title": "gone",
+            "properties": {
+                "format": {"type": ["string", "null"], "title": "gone", "format": "gone"},
+                "title": {"type": "string"},
+                "minimum": {"type": "integer", "minimum": 0},
+                "mode": {"type": "string", "enum": ["format", "title"],
+                         "default": {"title": "kept", "format": "kept"}}
+            },
+            "required": ["title", "format"]
+        });
+        present_schema(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "format": {"type": "string"},
+                    "title": {"type": "string"},
+                    "minimum": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["format", "title"],
+                             "default": {"title": "kept", "format": "kept"}}
+                },
+                "required": ["title", "format"]
+            })
+        );
+        let once = schema.clone();
+        present_schema(&mut schema);
+        assert_eq!(schema, once, "running it twice changes nothing");
+    }
+
+    #[test]
+    fn the_kind_of_a_node_comes_from_its_announced_type() {
+        for (node, kind) in [
+            (json!({"type": "integer"}), Some(ArgKind::Integer)),
+            (json!({"type": "number"}), Some(ArgKind::Number)),
+            (json!({"type": "boolean"}), Some(ArgKind::Boolean)),
+            (
+                json!({"type": "array", "items": {"type": "string"}}),
+                Some(ArgKind::Array),
+            ),
+            (json!({"type": "object"}), Some(ArgKind::Object)),
+            // Never changed: text, anything else, and a node with no (single) type.
+            (json!({"type": "string"}), None),
+            (json!({"type": "null"}), None),
+            (json!({"description": "no type"}), None),
+            (json!({"type": ["integer", "null"]}), None),
+            (json!(true), None),
+        ] {
+            assert_eq!(kind_of(&node), kind, "{node}");
+        }
+    }
+
+    /// Point 8, inside objects and lists: the schema is walked alongside the value.
+    #[test]
+    fn coerce_arguments_walks_the_schema_alongside_the_value() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "n": {"type": "integer"},
+                "flag": {"type": "boolean"},
+                "words": {"type": "array", "items": {"type": "string"}},
+                "anchor": {"type": "object", "properties": {
+                    "line": {"type": "integer"}, "before": {"type": "string"}}},
+                "edits": {"type": "array", "items": {"type": "object", "properties": {
+                    "op": {"type": "string"},
+                    "replace": {"type": "string"},
+                    "is_regex": {"type": "boolean"},
+                    "start_line": {"type": "integer"},
+                    "anchor": {"type": "object", "properties": {
+                        "line": {"type": "integer"}, "after": {"type": "string"}}},
+                    "ratios": {"type": "array", "items": {"type": "number"}}}}},
+                "grid": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}
+            }
+        });
+        let mut args = json!({
+            "path": "123",
+            "content": "true",
+            "n": "3",
+            "flag": "TRUE",
+            "words": ["1", "true", "[2]"],
+            // An object sent as text, then a number inside it as text.
+            "anchor": "{\"line\": \"4\", \"before\": \"5\"}",
+            "edits": [
+                {"op": "insert", "start_line": 2.0, "anchor": {"line": "3.0x"},
+                 "replace": "7", "is_regex": "true", "ratios": ["1.5", 2],
+                 "unlisted": "9", "unlisted_number": 5.0},
+                // An element that is text, as an object.
+                "{\"op\": \"x\", \"start_line\": \"6\", \"anchor\": {\"line\": 8.0}}",
+                // A number, a flag as text, and `null`, inside a list.
+                {"start_line": null, "is_regex": "false", "anchor": null},
+                "not an object", 5, null
+            ],
+            "grid": [["1", 2.0], "[\"3\", 4.0]", [null, "x"]],
+            // Not listed: never touched, however it reads.
+            "other": {"n": "3", "x": [1.0, "true"]},
+            "extra": "7"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        coerce_arguments(schema.as_object().unwrap(), &mut args);
+        assert_eq!(
+            Value::Object(args),
+            json!({
+                "path": "123",
+                "content": "true",
+                "n": 3,
+                "flag": true,
+                // A list of text is not looked into: each stays what it is.
+                "words": ["1", "true", "[2]"],
+                // The object as text became an object, and its number a number; the
+                // text field of it stays text.
+                "anchor": {"line": 4, "before": "5"},
+                "edits": [
+                    {"op": "insert", "start_line": 2, "anchor": {"line": "3.0x"},
+                     "replace": "7", "is_regex": true, "ratios": [1.5, 2],
+                     "unlisted": "9", "unlisted_number": 5.0},
+                    {"op": "x", "start_line": 6, "anchor": {"line": 8}},
+                    {"start_line": null, "is_regex": false, "anchor": null},
+                    "not an object", 5, null
+                ],
+                "grid": [[1, 2], [3, 4], [null, "x"]],
+                "other": {"n": "3", "x": [1.0, "true"]},
+                "extra": "7"
+            })
+        );
+        // A schema with no fields, and arguments of no schema, change nothing.
+        let mut args = json!({"n": "3"}).as_object().unwrap().clone();
+        coerce_arguments(&serde_json::Map::new(), &mut args);
+        coerce_arguments(json!({"type": "object"}).as_object().unwrap(), &mut args);
+        assert_eq!(Value::Object(args), json!({"n": "3"}));
+    }
+
+    /// The walk goes as deep as the schema and no deeper: a value nested far
+    /// below the point where the schema stops is left exactly as it is, and a
+    /// value that is nested far deeper than the schema costs no more steps.
+    #[test]
+    fn the_walk_is_as_deep_as_the_schema_never_as_deep_as_the_input() {
+        // The schema stops at `holder`, an object that lists no field.
+        let schema = json!({"type": "object", "properties": {
+            "holder": {"type": "object"},
+            "level": {"type": "object", "properties": {
+                "inner": {"type": "object", "properties": {"n": {"type": "integer"}}}}}}});
+        let mut deep = json!("7");
+        for _ in 0..60 {
+            deep = json!({"n": "7", "child": deep, "list": [1.0, "2"]});
+        }
+        let mut args = json!({
+            "holder": deep.clone(),
+            "level": {"inner": {"n": "7", "deeper": {"n": "7"}}, "other": {"n": "7"}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        coerce_arguments(schema.as_object().unwrap(), &mut args);
+        assert_eq!(args["holder"], deep);
+        assert_eq!(
+            args["level"],
+            json!({"inner": {"n": 7, "deeper": {"n": "7"}}, "other": {"n": "7"}})
+        );
+    }
+
+    /// Point 8, the table of the specification, case by case.
+    #[test]
+    fn arguments_are_changed_only_in_the_cases_of_the_table() {
+        use ArgKind::*;
+        let cases: Vec<(ArgKind, Value, Option<Value>)> = vec![
+            // integer: a number with no fraction, or digits as text
+            (Integer, json!(3.0), Some(json!(3))),
+            (Integer, json!(-4.0), Some(json!(-4))),
+            (Integer, json!(0.0), Some(json!(0))),
+            (Integer, json!(1e3), Some(json!(1000))),
+            (
+                Integer,
+                json!(9007199254740992.0),
+                Some(json!(9007199254740992u64)),
+            ),
+            (Integer, json!(3.7), None),
+            (Integer, json!(1e300), None),
+            (Integer, json!(18446744073709551616.0), None),
+            (Integer, json!(-1e19), None),
+            (Integer, json!(3), None),
+            (Integer, json!("3"), Some(json!(3))),
+            (Integer, json!("-3"), Some(json!(-3))),
+            (Integer, json!("0"), Some(json!(0))),
+            (Integer, json!("007"), Some(json!(7))),
+            (Integer, json!("9223372036854775807"), Some(json!(i64::MAX))),
+            (
+                Integer,
+                json!("9999999999999999999"),
+                Some(json!(9999999999999999999u64)),
+            ),
+            (
+                Integer,
+                json!("-9223372036854775808"),
+                Some(json!(i64::MIN)),
+            ),
+            (Integer, json!("10000000000000000000"), None),
+            (Integer, json!("-9999999999999999999"), None),
+            (Integer, json!("+3"), None),
+            (Integer, json!(" 3"), None),
+            (Integer, json!("3 "), None),
+            (Integer, json!("3.0"), None),
+            (Integer, json!("1e3"), None),
+            (Integer, json!("-"), None),
+            (Integer, json!(""), None),
+            (Integer, json!("٣"), None),
+            (Integer, json!("three"), None),
+            (Integer, json!(true), None),
+            (Integer, json!(null), None),
+            (Integer, json!([3]), None),
+            // number: text that JSON reads as a number
+            (Number, json!("3.5"), Some(json!(3.5))),
+            (Number, json!("-1"), Some(json!(-1))),
+            (Number, json!("1e3"), Some(json!(1000.0))),
+            (Number, json!("abc"), None),
+            (Number, json!("NaN"), None),
+            (Number, json!("true"), None),
+            (Number, json!("[1]"), None),
+            (Number, json!(""), None),
+            (Number, json!(2.5), None),
+            // boolean: the text true or false, in any letter case
+            (Boolean, json!("true"), Some(json!(true))),
+            (Boolean, json!("TRUE"), Some(json!(true))),
+            (Boolean, json!("False"), Some(json!(false))),
+            (Boolean, json!("yes"), None),
+            (Boolean, json!("1"), None),
+            (Boolean, json!(" true"), None),
+            (Boolean, json!(""), None),
+            (Boolean, json!(true), None),
+            (Boolean, json!(1), None),
+            // array and object: text that JSON reads as a value of that kind
+            (Array, json!("[\"a\",\"b\"]"), Some(json!(["a", "b"]))),
+            (Array, json!(" [1, 2] "), Some(json!([1, 2]))),
+            (Array, json!("[]"), Some(json!([]))),
+            (Array, json!("{\"a\":1}"), None),
+            (Array, json!("[1,2"), None),
+            (Array, json!("not json"), None),
+            (Array, json!(""), None),
+            (Array, json!(["a"]), None),
+            (Object, json!("{\"line\":3}"), Some(json!({"line": 3}))),
+            (Object, json!("{}"), Some(json!({}))),
+            (Object, json!("[1]"), None),
+            (Object, json!("{\"line\":"), None),
+            (Object, json!("text"), None),
+            (Object, json!({"line": 3}), None),
+        ];
+        for (kind, sent, becomes) in cases {
+            assert_eq!(coerced(kind, &sent), becomes, "{kind:?} given {sent}");
+        }
+    }
+
+    /// Text parameters, text fields inside a list of objects and parameters the tool
+    /// list does not know are never touched.
+    #[test]
+    fn coerce_arguments_leaves_text_and_unknown_arguments_alone() {
+        let schema = json!({"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "lines": {"type": "integer"},
+            "overwrite": {"type": "boolean"},
+            "edits": {"type": "array", "items": {"type": "object", "properties": {
+                "oldText": {"type": "string"}}}}}});
+        let mut args = json!({
+            "path": "123",
+            "content": "true",
+            "other": "[1]",
+            "extra": "7",
+            "lines": "3",
+            "overwrite": "TRUE",
+            "edits": "[{\"oldText\":\"1\"}]"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        coerce_arguments(schema.as_object().unwrap(), &mut args);
+        assert_eq!(
+            Value::Object(args),
+            json!({
+                "path": "123",
+                "content": "true",
+                "other": "[1]",
+                "extra": "7",
+                "lines": 3,
+                "overwrite": true,
+                // The list as text became a list; the text inside it stays text.
+                "edits": [{"oldText": "1"}]
+            })
+        );
+    }
+
+    /// The argument check holds a call to the schemas that the tool list shows (the
+    /// same ones, not a copy that could differ), for every tool, and does it inside
+    /// objects and lists: whole numbers, flags, lists and objects are held to their
+    /// type, text is never changed.
+    #[tokio::test]
+    async fn the_argument_check_reads_the_schemas_the_list_shows() {
+        let dir = temp_dir("kinds");
+        let server = server_for(&dir);
+        let tools = listed(&server).await;
+        let mut seen = std::collections::HashSet::new();
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let held = &server.presented.schemas[name];
+            assert_eq!(
+                &Value::Object((**held).clone()),
+                &tool["inputSchema"],
+                "{name}"
+            );
+            for schema in tool["inputSchema"]["properties"]
+                .as_object()
+                .into_iter()
+                .flat_map(|p| p.values())
+            {
+                seen.insert(schema["type"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(server.presented.schemas.len(), tools.len());
+        for kind in ["string", "integer", "boolean", "array", "object"] {
+            assert!(seen.contains(kind), "no tool has a {kind} parameter");
+        }
+
+        let hold = |tool: &str, args: Value| -> Value {
+            let mut map = args.as_object().unwrap().clone();
+            coerce_arguments(&server.presented.schemas[tool], &mut map);
+            Value::Object(map)
+        };
+        assert_eq!(
+            hold("file_head", json!({"path": "7", "lines": "3"})),
+            json!({"path": "7", "lines": 3})
+        );
+        assert_eq!(
+            hold("file_write", json!({"content": "123", "overwrite": "true"})),
+            json!({"content": "123", "overwrite": true})
+        );
+        // Inside an object, a list of objects and an object inside that.
+        assert_eq!(
+            hold(
+                "file_insert",
+                json!({"anchor": "{\"line\": 3.0}", "content": "3"})
+            ),
+            json!({"anchor": {"line": 3}, "content": "3"})
+        );
+        assert_eq!(
+            hold(
+                "file_batch_edit",
+                json!({"edits": [
+                    {"op": "patch_lines", "start_line": "2", "end_line": 3.0,
+                     "is_regex": "true", "content": "5", "anchor": {"line": "1"}}]})
+            ),
+            json!({"edits": [
+                {"op": "patch_lines", "start_line": 2, "end_line": 3,
+                 "is_regex": true, "content": "5", "anchor": {"line": 1}}]})
+        );
+        assert_eq!(
+            hold(
+                "json_mutate",
+                json!({"operations": [
+                    {"op": "insert", "query": "$.a", "index": "1.0", "value": "5"},
+                    {"op": "insert", "query": "$.a", "index": 1.0, "value": 5.0}]})
+            ),
+            json!({"operations": [
+                // "1.0" is no whole number as text: left as sent. `value` is any
+                // JSON and is never changed.
+                {"op": "insert", "query": "$.a", "index": "1.0", "value": "5"},
+                {"op": "insert", "query": "$.a", "index": 1, "value": 5.0}]})
+        );
+        assert_eq!(
+            hold(
+                "edit_file",
+                json!({"edits": [{"oldText": "1", "newText": "true"}], "dryRun": "false"})
+            ),
+            json!({"edits": [{"oldText": "1", "newText": "true"}], "dryRun": false})
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

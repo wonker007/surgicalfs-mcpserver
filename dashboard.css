@@ -189,6 +189,8 @@ main.wrap { padding-bottom: 72px; }
 .result.err { color: var(--bad); }
 .result.err::before { content: "!"; }
 .result.info { color: var(--text-muted); }
+.result.warn { color: var(--warn); }
+.result.warn::before { content: "!"; }
 
 /* ── Inputs ── */
 .input, select.input {
@@ -348,6 +350,10 @@ input:disabled + .switch { opacity: 0.45; cursor: not-allowed; }
 .danger-row > div { flex: 1; min-width: 240px; }
 .token-box { display: flex; gap: 10px; align-items: center; background: var(--surface-2); border: 1px solid var(--accent); border-radius: 8px; padding: 9px 12px; }
 .token-box code { flex: 1; word-break: break-all; font-size: 12.5px; }
+/* The client ID and secret of an app added by hand (shown once). */
+.app-secret { gap: 12px; }
+.app-secret .reveal-field { display: flex; flex-direction: column; gap: 5px; }
+.app-secret .hints { padding-left: 18px; }
 
 /* ── Overview ── */
 .strip {
@@ -468,6 +474,10 @@ input:disabled + .switch { opacity: 0.45; cursor: not-allowed; }
 .log-line .lmsg { white-space: pre-wrap; word-break: break-word; }
 .log-line.raw { grid-template-columns: 1fr; }
 
+/* ── Linking a browser (0.7.3) ── */
+.link-card { max-width: 760px; }
+#keyCommand { word-break: break-all; }
+
 /* ── Settings ── */
 #limitsForm { display: flex; flex-direction: column; gap: 12px; }
 .limits { border-collapse: collapse; font-size: 13.5px; width: auto; align-self: flex-start; }
@@ -483,6 +493,41 @@ input:disabled + .switch { opacity: 0.45; cursor: not-allowed; }
 .facts dt { color: var(--text-muted); }
 .facts dd { word-break: break-all; }
 .facts dd .mono { font-size: 12.5px; }
+
+/* ── Folders the tools can reach (0.7.3) ── */
+.folders-body, .folders-editor { display: flex; flex-direction: column; gap: 14px; }
+#foldersBanners:empty { display: none; }
+#foldersBanners { display: flex; flex-direction: column; gap: 8px; }
+.folder-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px 28px; }
+.folder-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.folder-items { list-style: none; display: flex; flex-direction: column; gap: 5px; }
+.folder-items li { display: flex; flex-wrap: wrap; gap: 3px 8px; align-items: baseline; font-size: 13px; }
+.path-text { overflow-wrap: anywhere; }
+.path-text .mono { font-size: 12.5px; }
+.tree-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.tree-box { max-height: 380px; overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.tree, .tree-children { list-style: none; }
+.tree-children { margin-left: 11px; padding-left: 12px; border-left: 1px solid var(--border-strong); }
+.tree-row { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; padding: 2px 0; font-size: 13.5px; }
+.tree-opener {
+  font: inherit; background: none; border: none; cursor: pointer; color: var(--text-dim); width: 22px; height: 22px;
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; flex-shrink: 0;
+}
+.tree-opener:hover { color: var(--text); background: var(--surface); }
+.tree-opener .chev { display: inline-block; font-size: 10px; transition: transform 120ms; }
+.tree-opener[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.tree-spacer { display: inline-block; width: 22px; flex-shrink: 0; }
+.tree-spacer.box { width: 14px; } /* where a checkbox would be: a link has none */
+.tree-check { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.tree-check input { accent-color: var(--accent); width: 15px; height: 15px; }
+.tree-check input:disabled { cursor: not-allowed; }
+.tree-name { overflow-wrap: anywhere; }
+.tree-note { color: var(--text-muted); font-size: 12.5px; }
+.tree-note.bad { color: var(--bad); }
+li.tree-note { padding: 3px 0 3px 30px; }
+.dlg-list { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.dlg-list li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; color: var(--text); }
+.modal:has(.dlg-list) { max-width: 640px; }
 
 /* ── Modal ── */
 .modal-overlay { position: fixed; inset: 0; background: rgba(10, 14, 20, 0.5); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 20px; }

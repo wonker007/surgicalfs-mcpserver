@@ -111,7 +111,26 @@ pub struct SharedState {
     /// state for dashboard stats and "sign out all clients"). Set once by
     /// `run_http`; unset under stdio.
     pub oauth: std::sync::OnceLock<crate::oauth::Runtime>,
+
+    /// What this start made of the allowed folders (0.7.3, part B): where the list
+    /// came from, the config's own list, what the dashboard's file held, and the
+    /// entries left out. Set once by `run_http` (before the control port is bound);
+    /// unset in tests and under stdio, where `/admin/folders` then reports the
+    /// config's list as it was. Read by `GET /admin/folders`.
+    pub folders: std::sync::OnceLock<crate::folders::StartFacts>,
+
+    /// Serializes `POST /admin/folders` `save` and `config` across the check, the
+    /// file write and the answer, so two changes cannot interleave.
+    pub folders_lock: Mutex<()>,
+
+    /// At most this many folder listings (`GET /admin/folders/list`) run at once;
+    /// one more is answered 429. A listing is disk work on a blocking thread, and a
+    /// folder that hangs (a dead network mount on Linux) holds its thread for good.
+    pub folders_list_gate: Arc<Semaphore>,
 }
+
+/// How many folder listings run at once (see `SharedState::folders_list_gate`).
+pub const FOLDER_LISTINGS_AT_ONCE: usize = 2;
 
 impl SharedState {
     /// Build the shared state. `source_path` is the filesystem path the config was
@@ -256,6 +275,9 @@ impl SharedState {
             limits_file_path,
             limits_lock: Mutex::new(()),
             oauth: std::sync::OnceLock::new(),
+            folders: std::sync::OnceLock::new(),
+            folders_lock: Mutex::new(()),
+            folders_list_gate: Arc::new(Semaphore::new(FOLDER_LISTINGS_AT_ONCE)),
         }
     }
 }

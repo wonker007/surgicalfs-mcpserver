@@ -6,6 +6,8 @@ surgicalfs.toml
 .env
 # Per-boot control-plane token (DEC-DRAFT-M) — never commit a secret.
 surgicalfs-ctl.token
+# Dashboard key (0.7.3) — links a browser to the dashboard; a secret.
+surgicalfs-dashboard.key
 # Runtime tool-toggle sidecar (DEC-DRAFT-C) — runtime state, never git-tracked.
 surgicalfs-state.json
 # Persistent MCP-auth sidecar (Phase 3) — cleartext bearer secret, never git-tracked.
@@ -18,3 +20,6 @@ surgicalfs-limits.json
 surgicalfs-oauth.json
 # OAuth store — token-signing key, registered clients, refresh-token hashes.
 surgicalfs-oauth-store.json
+# The dashboard's list of allowed folders (0.7.3), named after the config file it belongs to
+# (surgicalfs.toml.folders.json) - runtime state, never git-tracked.
+*.folders.json

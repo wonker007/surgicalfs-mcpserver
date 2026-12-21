@@ -11,11 +11,17 @@
 //! | `GET /metrics` | bearer + `X-SurgicalFS-Ctl`  | request counters, latency buckets, process |
 //! | `GET /events`  | bearer + `X-SurgicalFS-Ctl`  | SSE activity feed (redacted) |
 //! | `GET /admin/tools` | bearer + `X-SurgicalFS-Ctl` | tool inventory by category |
-//! | `GET /dashboard`, `.css`, `.js` | none (the page embeds the token) | the UI |
+//! | `GET /dashboard`, `.css`, `.js` | none (they hold no secret) | the UI |
+//! | `POST /session` | a proof made with the dashboard key | the control token of this start |
 //! | everything else (`/admin/*`, `/analytics*`, `/logs*`) | bearer + `X-SurgicalFS-Ctl` | operator actions |
 //!
-//! Auth is a per-boot CSPRNG token (`state::generate_ctl_token`). Every authed
-//! route requires `Authorization: Bearer <token>` plus a custom
+//! Auth is a per-boot CSPRNG token (`state::generate_ctl_token`), held in one
+//! place ([`ControlToken`]). A browser gets it only at `POST /session`, by
+//! answering the server's question with a proof that only the holder of the
+//! dashboard key can make (0.7.3; [`DashboardKey`]: the key itself never
+//! travels); scripts that run as the server's own account may also read it from
+//! `surgicalfs-ctl.token`. "Unlink all browsers" makes a new key AND a new token.
+//! Every authed route requires `Authorization: Bearer <token>` plus a custom
 //! `X-SurgicalFS-Ctl: 1` header (CSRF defense — a cross-origin page can't set it
 //! without a CORS preflight, which the strict policy blocks). `/events` is no
 //! exception: the dashboard reads it with `fetch` + a stream reader, so it sends
@@ -26,16 +32,23 @@
 //! plane's own names (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`,
 //! or the loopback `control_bind` itself) gets 403 — the
 //! defence against DNS rebinding, where a web page re-points its own hostname at
-//! 127.0.0.1 to become "same-origin" and read the token from `/dashboard`. A
-//! state-changing request with a foreign `Origin` is refused the same way.
+//! 127.0.0.1 to become "same-origin" and drive the control plane. A
+//! state-changing request with a foreign `Origin` is refused the same way
+//! (`POST /session` included).
 //!
 //! Outermost of all, [`security_headers`] stamps every response (every route
 //! and status, guard refusals and CORS preflights included) with no-framing,
 //! CSP, nosniff, no-referrer, COOP/CORP and `Cache-Control: no-store`.
 //!
-//! Accepted limitation (owner's decision): `GET /dashboard` is unauthenticated
-//! and carries the token — the server trusts the programs and accounts on its
-//! own computer.
+//! What still holds (0.7.3): a program that can read the dashboard key file can
+//! use the dashboard. Before 0.7.3 the page carried the token, so any program on
+//! the computer could. A page's script cannot read the key out of a linked
+//! browser's storage (the browser keeps it as a key that cannot be exported), and
+//! neither can a false page that another program serves at the dashboard's
+//! address. But the browser writes the key into its profile folder, so a program
+//! that runs as the operator and can read that folder can read it, the way it can
+//! read the key file. A program that holds the dashboard's address while the server
+//! is down can serve its own page there; it cannot learn the key.
 
 use std::sync::Arc;
 
@@ -49,7 +62,10 @@ use axum::{
 };
 use serde_json::json;
 use std::time::Duration;
-use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
+use tokio_stream::{
+    wrappers::{BroadcastStream, WatchStream},
+    Stream, StreamExt,
+};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::pathguard::SizeLimits;
@@ -60,18 +76,12 @@ use crate::shared::SharedState;
 /// Validate control-plane auth: EVERY authed route (`/events` included)
 /// requires `Authorization: Bearer <token>` and `X-SurgicalFS-Ctl: 1`.
 async fn ctl_auth(
-    State(ctl_token): State<String>,
+    State(ctl_token): State<ControlToken>,
     headers: HeaderMap,
     req: axum::extract::Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let auth_ok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| constant_time_eq(t.as_bytes(), ctl_token.as_bytes()))
-        .unwrap_or(false);
-    if !auth_ok {
+    if !bearer_is_current(&headers, &ctl_token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     // CSRF defense: the custom header cannot be sent cross-origin without a
@@ -84,6 +94,15 @@ async fn ctl_auth(
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(req).await)
+}
+
+/// Does the request carry `Authorization: Bearer <the control token as it is now>`?
+fn bearer_is_current(headers: &HeaderMap, token: &ControlToken) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| token.accepts(t.as_bytes()))
 }
 
 /// Constant-time byte comparison (XOR fold, no early exit). Third copy in the
@@ -118,6 +137,15 @@ fn ctl_authorities(control_bind: &str) -> Vec<String> {
             names.push(own);
         }
     }
+    // Port 80 is the HTTP default: a browser writes the host without it, in `Host`
+    // and in `Origin`. Both forms are our own.
+    if port == "80" {
+        let bare: Vec<String> = names
+            .iter()
+            .filter_map(|n| n.strip_suffix(":80").map(str::to_string))
+            .collect();
+        names.extend(bare);
+    }
     names
 }
 
@@ -129,27 +157,58 @@ fn ctl_origins(control_bind: &str) -> Vec<String> {
         .collect()
 }
 
-/// What [`ctl_host_guard`] accepts, precomputed once per router.
+/// What [`ctl_host_guard`] accepts, precomputed once per router, and the
+/// counters that keep its refusals from filling the log.
 #[derive(Clone)]
 struct OwnAddress {
     authorities: Arc<Vec<String>>,
     origins: Arc<Vec<String>>,
+    host_refusals: SharedThrottle,
+    origin_refusals: SharedThrottle,
 }
 
 impl OwnAddress {
     fn new(control_bind: &str) -> Self {
-        let authorities = ctl_authorities(control_bind);
-        // Port 80 is the HTTP default: browsers then send the host without it.
-        let mut accepted = authorities.clone();
-        for a in &authorities {
-            if let Some(h) = a.strip_suffix(":80") {
-                accepted.push(h.to_string());
+        Self {
+            authorities: Arc::new(ctl_authorities(control_bind)),
+            origins: Arc::new(ctl_origins(control_bind)),
+            host_refusals: SharedThrottle::default(),
+            origin_refusals: SharedThrottle::default(),
+        }
+    }
+}
+
+/// At most one log line a minute for something a program on this computer can
+/// make happen as often as it likes (a refused request): the line says how many
+/// there were since the last one.
+#[derive(Default)]
+struct Throttle {
+    since_last_line: u64,
+    last_line: Option<std::time::Instant>,
+}
+
+impl Throttle {
+    /// Count one. `Some(n)` when a line is due now (`n` counted since the last
+    /// line, this one included): at most one a minute.
+    fn count(&mut self, now: std::time::Instant) -> Option<u64> {
+        self.since_last_line += 1;
+        match self.last_line {
+            Some(t) if now.saturating_duration_since(t) < Duration::from_secs(60) => None,
+            _ => {
+                self.last_line = Some(now);
+                Some(std::mem::take(&mut self.since_last_line))
             }
         }
-        Self {
-            authorities: Arc::new(accepted),
-            origins: Arc::new(ctl_origins(control_bind)),
-        }
+    }
+}
+
+/// A [`Throttle`] that the clones of a router share.
+#[derive(Clone, Default)]
+struct SharedThrottle(Arc<std::sync::Mutex<Throttle>>);
+
+impl SharedThrottle {
+    fn count(&self, now: std::time::Instant) -> Option<u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).count(now)
     }
 }
 
@@ -208,29 +267,40 @@ fn request_authority(req: &axum::extract::Request) -> Result<String, String> {
 /// Outermost control-plane middleware (dashboard, assets, `/events` and every
 /// API route): refuse a request whose Host is not one of our own names, so a
 /// DNS-rebound web page can never become same-origin with the control plane
-/// and read the token from `/dashboard`. Also refuse a state-changing request
-/// (anything but GET/HEAD) whose `Origin` is present and foreign.
+/// (before 0.7.3 it would have read the token from `/dashboard`). Also refuse a
+/// state-changing request (anything but GET/HEAD) whose `Origin` is present and
+/// foreign, `POST /session` included.
 async fn ctl_host_guard(
     State(own): State<OwnAddress>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    // A refused Host or Origin is logged at most once a minute, with the count: a
+    // program on this computer can send these as fast as it likes.
     let host_ok = match request_authority(&req) {
         Ok(a) => own.authorities.contains(&a),
         Err(raw) => {
-            tracing::warn!(
-                host = log_safe(&raw).as_str(),
-                "control plane: refused a request without a usable Host header"
-            );
+            if let Some(n) = own.host_refusals.count(std::time::Instant::now()) {
+                tracing::warn!(
+                    host = log_safe(&raw).as_str(),
+                    refused = n,
+                    "control plane: refused a request without a usable Host header \
+                     ({n} such refusals since the last line)"
+                );
+            }
             return refuse(NOT_ADDRESSED_TO_US);
         }
     };
     if !host_ok {
-        let raw = request_authority(&req).unwrap_or_default();
-        tracing::warn!(
-            host = log_safe(&raw).as_str(),
-            "control plane: refused a request not addressed to it (possible DNS rebinding)"
-        );
+        if let Some(n) = own.host_refusals.count(std::time::Instant::now()) {
+            let raw = request_authority(&req).unwrap_or_default();
+            tracing::warn!(
+                host = log_safe(&raw).as_str(),
+                refused = n,
+                "control plane: refused a request not addressed to it (possible DNS \
+                 rebinding; {n} such refusals since the last line)"
+            );
+        }
         return refuse(NOT_ADDRESSED_TO_US);
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
@@ -247,15 +317,19 @@ async fn ctl_host_guard(
             _ => false,
         };
         if !origin_ok {
-            let raw = req
-                .headers()
-                .get(header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("<invalid>");
-            tracing::warn!(
-                origin = log_safe(raw).as_str(),
-                "control plane: refused a change from a foreign Origin"
-            );
+            if let Some(n) = own.origin_refusals.count(std::time::Instant::now()) {
+                let raw = req
+                    .headers()
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("<invalid>");
+                tracing::warn!(
+                    origin = log_safe(raw).as_str(),
+                    refused = n,
+                    "control plane: refused a change from a foreign Origin ({n} such \
+                     refusals since the last line)"
+                );
+            }
             return refuse(FOREIGN_ORIGIN);
         }
     }
@@ -394,29 +468,45 @@ async fn metrics_handler(State(shared): State<Arc<SharedState>>) -> Json<serde_j
 }
 
 /// `GET /events` — SSE activity feed. Emits redacted `tool_call` events and
-/// periodic `health` events; keep-alive pings hold the connection open.
+/// periodic `health` events; keep-alive pings hold the connection open. The
+/// stream ENDS when the control token changes ("Unlink all browsers"): a stream
+/// was let in by the old token, and an open stream would otherwise outlive it.
 async fn events_handler(
     State(shared): State<Arc<SharedState>>,
-) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    axum::Extension(token): axum::Extension<ControlToken>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
     let rx = shared.event_bus.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
-        Ok(event) => {
-            let event_type = match &event {
-                crate::shared::ActivityEvent::ToolCall { .. } => "tool_call",
-                crate::shared::ActivityEvent::Health { .. } => "health",
-                crate::shared::ActivityEvent::ToolToggle { .. } => "tool_toggle",
-            };
-            let data = serde_json::to_string(&event).unwrap_or_default();
-            Some(Ok(Event::default().event(event_type).data(data)))
-        }
-        // Lagged (slow consumer dropped messages) — skip, keep streaming.
-        Err(_) => None,
-    });
-    Sse::new(stream).keep_alive(
+    // Listen for a change first, then look at the bearer again: a token that
+    // changed between the check in `ctl_auth` and here must not let this stream
+    // in, and one that changes later ends it.
+    let changes = WatchStream::from_changes(token.changes());
+    if !bearer_is_current(&headers, &token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let events = BroadcastStream::new(rx)
+        .filter_map(|result| match result {
+            Ok(event) => {
+                let event_type = match &event {
+                    crate::shared::ActivityEvent::ToolCall { .. } => "tool_call",
+                    crate::shared::ActivityEvent::Health { .. } => "health",
+                    crate::shared::ActivityEvent::ToolToggle { .. } => "tool_toggle",
+                };
+                let data = serde_json::to_string(&event).unwrap_or_default();
+                Some(Ok(Event::default().event(event_type).data(data)))
+            }
+            // Lagged (slow consumer dropped messages) — skip, keep streaming.
+            Err(_) => None,
+        })
+        .map(Some);
+    // `None` is the end of the stream: the token changed.
+    let ended = changes.map(|_| None);
+    let stream = events.merge(ended).map_while(|item| item);
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
-    )
+    ))
 }
 
 /// `POST /admin/tools` request: an action plus targets (category names and/or
@@ -1169,6 +1259,7 @@ fn oauth_status(shared: &SharedState) -> serde_json::Value {
             json!({
                 "client_id": c.client_id, "name": c.name, "redirect_targets": targets,
                 "created_at": c.created_at, "active_sessions": c.active_sessions,
+                "manual": c.manual,
             })
         })
         .collect();
@@ -1492,7 +1583,7 @@ fn apply_oauth_action(
         }
         other => {
             return Err(bad(format!(
-                "Unknown action: {other}. Use set_mode, set_issuer, put_provider, delete_provider, test_provider, allow_app, remove_app, dismiss_app, clear_app_requests, set_loopback, create_invite, revoke_invite, add_person, remove_person, dismiss_person, remove_client, revoke_all or reset."
+                "Unknown action: {other}. Use set_mode, set_issuer, put_provider, delete_provider, test_provider, allow_app, add_app_by_hand, remove_app, dismiss_app, clear_app_requests, set_loopback, create_invite, revoke_invite, add_person, remove_person, dismiss_person, remove_client, revoke_all or reset."
             )))
         }
     };
@@ -1504,6 +1595,112 @@ fn apply_oauth_action(
         }
     }
     Ok((new, live, extra))
+}
+
+/// Refusal of `add_app_by_hand` outside a running, working "Sign-in required".
+const BY_HAND_NEEDS_FULL: &str = "An app with a client ID and secret can be added only while “Sign-in required” is running. Choose it under Sign-in, restart the server, then add the app.";
+const BY_HAND_NEEDS_WORKING_FULL: &str = "“Sign-in required” is running but not set up correctly, so the app could not sign in. Fix the sign-in settings and restart, then add the app.";
+/// Refusal of `add_app_by_hand` when the store has no file (no config file).
+const BY_HAND_NEEDS_A_FILE: &str = "This server keeps its sign-in data in memory only (it was started without a config file), so an app added by hand would be gone after the next restart. Start the server with a config file, then add the app.";
+
+/// `POST /admin/oauth {"action":"add_app_by_hand","name","redirect_uri"}` —
+/// an app added BY HAND for an AI service that wants a client ID and a secret
+/// typed into its own settings (it does not register itself). Needs "Sign-in
+/// required" running and working, and a store with a file (a server started
+/// with a config file; else the app would be gone after a restart, and the
+/// action is refused before anything is allowed or made). Under the writer
+/// lock: the redirect address
+/// is allowed first (when it is not yet), through the same persist-then-apply
+/// path as `allow_app`; then the client is made and the store saved. The
+/// secret is in THIS answer only (`added_app.client_secret`): never in
+/// `GET /admin/oauth`, a log line or the event feed.
+async fn add_app_by_hand(
+    shared: &SharedState,
+    rt: &crate::oauth::Runtime,
+    req: &OAuthActionRequest,
+) -> Result<Json<serde_json::Value>, CtlErr> {
+    use crate::oauth::{policy, providers, store};
+    let Some(full) = rt.full.clone() else {
+        return Err((StatusCode::CONFLICT, BY_HAND_NEEDS_FULL.to_string()));
+    };
+    if full.misconfigured().is_some() {
+        return Err((StatusCode::CONFLICT, BY_HAND_NEEDS_WORKING_FULL.to_string()));
+    }
+    // With no config file the store has no file: the app made below, and the
+    // client ID and secret handed out, would be unknown after a restart. So
+    // nothing is allowed or made.
+    if !full.store.is_persistent() {
+        return Err((StatusCode::CONFLICT, BY_HAND_NEEDS_A_FILE.to_string()));
+    }
+    // The usual cleaning (format characters removed, controls shown as '?').
+    let name = providers::sanitize(req.name.as_deref().unwrap_or("").trim(), 1000)
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err(bad("name is required"));
+    }
+    if name.chars().count() > store::MAX_CLIENT_NAME_CHARS {
+        return Err(bad(format!(
+            "the name may have at most {} characters",
+            store::MAX_CLIENT_NAME_CHARS
+        )));
+    }
+    let uri = required(&req.redirect_uri, "redirect_uri")?.to_string();
+    if !uri.starts_with("https://") {
+        return Err(bad(
+            "the redirect address must start with https:// (the address the AI service shows for its redirect or callback URL)",
+        ));
+    }
+    policy::allowlist_eligible(&uri).map_err(bad)?;
+    let guard = rt.writer.lock().await;
+    // Checked before anything is saved: a refused app allows nothing.
+    if full.store.manual_client_count() >= store::MAX_MANUAL_CLIENTS {
+        return Err(bad(format!(
+            "at most {} apps can be added by hand; remove one under Connected apps first",
+            store::MAX_MANUAL_CLIENTS
+        )));
+    }
+    let base = guard.staged()?;
+    if !base.allowed_redirect_uris.contains(&uri) || !rt.policy.redirect_allowed(&uri) {
+        let allow = OAuthActionRequest {
+            action: "allow_app".into(),
+            redirect_uri: Some(uri.clone()),
+            ..Default::default()
+        };
+        let (new, _, _) = apply_oauth_action(&base, rt, &allow)?;
+        // Persist FIRST; only then apply live.
+        guard.commit(&new, true).await?;
+    }
+    let (client_id, secret) = full.store.create_manual_client(&name, &uri).map_err(bad)?;
+    if let Err(e) = full.store.persist().await {
+        // The store has a file (checked above) but the save failed: the
+        // client exists in memory only and would be unknown after a restart.
+        // It is taken out again and neither its ID nor its secret is handed
+        // out. The redirect address was allowed first and stays on the list.
+        full.store.remove_client(&client_id);
+        let _ = full.store.persist().await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("saving the app failed ({e}); no app was added. The redirect address stays on the allowed list; remove it under AI apps if nothing else uses it."),
+        ));
+    }
+    drop(guard);
+    // Neither the secret nor the client ID is logged.
+    tracing::info!(
+        name = name.as_str(),
+        "OAuth: an app with a client ID and secret was added by hand via dashboard"
+    );
+    let issuer = full.issuer().to_string();
+    let mut v = oauth_status(shared);
+    v["added_app"] = json!({
+        "name": name,
+        "client_id": client_id,
+        "client_secret": secret,
+        "redirect_uri": uri,
+        "authorization_url": format!("{issuer}/authorize"),
+        "token_url": format!("{issuer}/token"),
+    });
+    Ok(Json(v))
 }
 
 /// `POST /admin/oauth` — see the action table in the module docs / spec §7.
@@ -1638,6 +1835,7 @@ async fn admin_oauth_post_handler(
             tracing::info!("OAuth settings reset via dashboard (TOML applies at next restart)");
             Ok(Json(oauth_status(&shared)))
         }
+        "add_app_by_hand" => add_app_by_hand(&shared, rt, &req).await,
         _ => {
             let guard = rt.writer.lock().await;
             let base = guard.staged()?;
@@ -2002,21 +2200,934 @@ async fn admin_limits_post_handler(
     Ok(Json(limits_status(&shared)))
 }
 
+// ─── Allowed folders (the dashboard's list; applies at the next restart) ─────
+
+/// What this start made of the allowed folders: what `run_http` recorded, else
+/// (a router built without it, as the tests do) the config's list as it was.
+fn folders_facts(shared: &SharedState) -> crate::folders::StartFacts {
+    shared.folders.get().cloned().unwrap_or_else(|| {
+        crate::folders::StartFacts::config_only(&shared.config_snapshot.allowed_directories)
+    })
+}
+
+/// Where the dashboard's file lives: next to the config file, named after its real
+/// name (asks the system: blocking work). `None` for a start with folders on the
+/// command line (no file is read or written), for a start with no config file at all,
+/// and for a config file whose name cannot name a list.
+fn folders_file(
+    shared: &SharedState,
+    facts: &crate::folders::StartFacts,
+) -> Option<std::path::PathBuf> {
+    if !facts.can_change() {
+        return None;
+    }
+    let config = shared.config_snapshot.config_source.as_deref()?;
+    // No name can be made for the list of this config file (its own name is not a plain
+    // one): there is no list file, as for a start with no config file at all.
+    Some(crate::state::folders_file_path(Some(config))).filter(|file| !file.as_os_str().is_empty())
+}
+
+/// The answer of `GET /admin/folders` (and of `save` and `config`): this start's
+/// facts set against the file as it is now. Looks at the disk: blocking work.
+fn folders_status(shared: &SharedState) -> serde_json::Value {
+    let facts = folders_facts(shared);
+    let file = folders_file(shared, &facts);
+    crate::folders::status_json(
+        &facts,
+        file.as_deref(),
+        shared.config_snapshot.config_source.as_deref(),
+    )
+}
+
+/// Run blocking disk work off the async threads.
+async fn folders_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, CtlErr> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The folders could not be looked at.".to_string(),
+        )
+    })
+}
+
+/// `GET /admin/folders` — the folders this start runs with, what the dashboard's
+/// file holds now, and everything the page needs to draw its marks (see
+/// `folders::status_json`).
+async fn admin_folders_get_handler(
+    State(shared): State<Arc<SharedState>>,
+) -> Result<Json<serde_json::Value>, CtlErr> {
+    folders_blocking(move || folders_status(&shared))
+        .await
+        .map(Json)
+}
+
+/// `POST /admin/folders`: `{"action": "check", "folders": [...]}` (saves nothing),
+/// `{"action": "save", "folders": [...]}` and `{"action": "config"}` ("back to the
+/// config file": removes the dashboard's file).
+#[derive(serde::Deserialize)]
+struct FoldersRequest {
+    action: String,
+    folders: Option<Vec<String>>,
+}
+
+/// `POST /admin/folders` — a change applies at the next restart; nothing here
+/// changes the running list. `check` answers what `save` would write; `save` makes
+/// the same check, writes the file, and answers as `GET` does; a refusal names its
+/// entry and its reason and writes nothing. `save` and `config` are refused (409)
+/// while the folders were given on the command line. The disk work runs off the
+/// async threads, and `save` and `config` one at a time.
+async fn admin_folders_post_handler(
+    State(shared): State<Arc<SharedState>>,
+    Json(req): Json<FoldersRequest>,
+) -> Result<Json<serde_json::Value>, CtlErr> {
+    use crate::folders::{self, SaveError};
+    let config = shared.config_snapshot.config_source.clone();
+    match req.action.as_str() {
+        "check" => {
+            let entries = req
+                .folders
+                .ok_or_else(|| bad("'check' needs folders: a list of full paths."))?;
+            let checked = folders_blocking(move || {
+                folders::check_list(&entries, &folders::protected_places(config.as_deref()))
+            })
+            .await?;
+            checked
+                .map(|c| Json(c.to_json()))
+                .map_err(|refusal| (StatusCode::BAD_REQUEST, refusal.0))
+        }
+        "save" | "config" => {
+            let _one_at_a_time = shared.folders_lock.lock().await;
+            let facts = folders_facts(&shared);
+            if !facts.can_change() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    folders::WHY_NOT_COMMAND_LINE.to_string(),
+                ));
+            }
+            // (The real name of the config file is asked of the system: blocking work.)
+            let file_of = shared.clone();
+            let file_facts = facts.clone();
+            let file = folders_blocking(move || folders_file(&file_of, &file_facts)).await?;
+            let Some(file) = file else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "The folders cannot be changed here: {}.",
+                        crate::state::NO_STATE_DIR
+                    ),
+                ));
+            };
+            if req.action == "config" {
+                // The way back is open only while the server would start from the
+                // config file as it is on disk now: a restart that cannot start
+                // leaves no dashboard (under a service, a restart loop).
+                let config_for_now = config.clone();
+                let now = folders_blocking(move || folders::config_now(config_for_now.as_deref()))
+                    .await?;
+                if let Some(why) = now.and_then(|c| c.refusal()) {
+                    return Err((StatusCode::CONFLICT, why));
+                }
+                let removed = folders_blocking(move || folders::clear_file(&file)).await?;
+                removed.map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "The dashboard's list could not be removed ({e}). Nothing was changed."
+                        ),
+                    )
+                })?;
+                tracing::info!(
+                    "The dashboard's list of allowed folders was removed: the config file's \
+                     list applies from the next restart"
+                );
+            } else {
+                let entries = req
+                    .folders
+                    .ok_or_else(|| bad("'save' needs folders: a list of full paths."))?;
+                let saved = folders_blocking(move || {
+                    folders::save(
+                        &file,
+                        &entries,
+                        &folders::protected_places(config.as_deref()),
+                    )
+                })
+                .await?;
+                match saved {
+                    Ok(checked) => tracing::info!(
+                        "Allowed folders saved from the dashboard: {:?} (they apply from the \
+                         next restart)",
+                        checked.folders
+                    ),
+                    Err(SaveError::Refused(refusal)) => {
+                        return Err((StatusCode::BAD_REQUEST, refusal.0))
+                    }
+                    Err(SaveError::NotAsChecked) => {
+                        return Err((StatusCode::CONFLICT, folders::NOT_AS_CHECKED.to_string()))
+                    }
+                    Err(SaveError::NotSaved(why)) => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("The folders could not be saved ({why}). Nothing was changed."),
+                        ))
+                    }
+                }
+            }
+            // The answer is made while the turn is still held, so it shows what this
+            // change made.
+            let answer_from = shared.clone();
+            folders_blocking(move || folders_status(&answer_from))
+                .await
+                .map(Json)
+        }
+        other => Err(bad(format!(
+            "Unknown action: {other}. Use 'check', 'save' or 'config'."
+        ))),
+    }
+}
+
+/// `GET /admin/folders/list?path=...`.
+#[derive(serde::Deserialize)]
+struct FoldersListQuery {
+    path: Option<String>,
+}
+
+/// `GET /admin/folders/list` — the folders directly inside `path` (names only,
+/// never files), or, with no `path`, the computer's drives (or `/`). A path on
+/// another computer, a device or a raw system path, and a path that goes through a
+/// link, is refused from its text and its links alone. At most two listings run at
+/// once; one more is a 429. See `folders::list`.
+async fn admin_folders_list_handler(
+    State(shared): State<Arc<SharedState>>,
+    Query(q): Query<FoldersListQuery>,
+) -> Result<Json<serde_json::Value>, CtlErr> {
+    let Ok(place) = shared.folders_list_gate.clone().try_acquire_owned() else {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Two folder listings are already running. Wait a moment, then try again.".to_string(),
+        ));
+    };
+    // The place is held by the work itself, so that a listing whose caller went away
+    // (and one that hangs on a dead mount) still counts until it ends.
+    let listed = folders_blocking(move || {
+        let _place = place;
+        crate::folders::list(q.path.as_deref())
+    })
+    .await?;
+    listed.map(|l| Json(l.to_json())).map_err(bad)
+}
+
+// ─── The control token ───────────────────────────────────────────────────────
+
+/// The control token of this start, in ONE place that `ctl_auth` (every authed
+/// route), `POST /session` (which gives it out), `/events` (whose streams end when
+/// it changes) and "Unlink all browsers" (which changes it) all use. Clones share
+/// it.
+#[derive(Clone)]
+pub struct ControlToken {
+    inner: Arc<ControlTokenInner>,
+}
+
+struct ControlTokenInner {
+    /// Read for a moment by every request and written for a moment when it
+    /// changes: never held across disk work.
+    current: std::sync::RwLock<String>,
+    /// `surgicalfs-ctl.token`: where a new token is written (empty = no private
+    /// folder, so nothing is written).
+    file: std::path::PathBuf,
+    /// Counts the changes of the token; the open `/events` streams listen.
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl ControlToken {
+    /// `token` is this start's token; `file` is where it is kept for scripts (and
+    /// where a new one is written).
+    pub fn new(token: String, file: std::path::PathBuf) -> Self {
+        Self {
+            inner: Arc::new(ControlTokenInner {
+                current: std::sync::RwLock::new(token),
+                file,
+                changed: tokio::sync::watch::channel(0).0,
+            }),
+        }
+    }
+
+    /// The token as it is now (a copy: nothing keeps it across a change).
+    fn current(&self) -> String {
+        self.inner
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Is `sent` the token as it is now? Constant time; an empty token never
+    /// matches.
+    fn accepts(&self, sent: &[u8]) -> bool {
+        let current = self.inner.current.read().unwrap_or_else(|e| e.into_inner());
+        !current.is_empty() && constant_time_eq(sent, current.as_bytes())
+    }
+
+    /// A receiver that is told when the token changes.
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.changed.subscribe()
+    }
+
+    /// Make `new` the token and tell everyone who listens.
+    fn replace(&self, new: String) {
+        *self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = new;
+        self.inner.changed.send_modify(|n| *n += 1);
+    }
+}
+
+// ─── The dashboard key and `POST /session` (0.7.3) ─────────────────────────────
+
+/// What the proof is made over: this line, a line feed, and the nonce.
+const PROOF_PREFIX: &str = "surgicalfs dashboard session v1\n";
+
+/// What a nonce is sealed with (a different purpose from the proof, so that the
+/// two can never be mistaken for each other).
+const NONCE_PREFIX: &[u8] = b"surgicalfs dashboard nonce v1";
+
+/// How long a nonce is good for.
+const NONCE_SECONDS: u64 = 60;
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+/// The dashboard key this start accepts a proof of at `POST /session`, the file it
+/// is kept in, the command that prints it (shown to a browser that is not
+/// linked), and the key that seals this start's nonces. One per router; clones
+/// share it.
+#[derive(Clone)]
+pub struct DashboardKey {
+    inner: Arc<DashboardKeyInner>,
+}
+
+struct DashboardKeyInner {
+    /// The key as it stands in its file. Read for a moment by `/session`;
+    /// written for a moment by "Unlink all browsers". Never held across disk work.
+    current: std::sync::RwLock<String>,
+    /// Makes "Unlink all browsers" one at a time. Held across the disk work of
+    /// the new key, which runs on a blocking thread; `/session` never takes it.
+    replace_lock: std::sync::Mutex<()>,
+    file: std::path::PathBuf,
+    command: String,
+    /// Seals the nonces: random, made at this start, kept in memory only. A nonce
+    /// of an earlier start (or of another server) does not carry this tag.
+    nonce_key: [u8; 32],
+    refusals: SharedThrottle,
+    /// Only for a start that could not read the key file (a key in memory that
+    /// nobody knows): read the file again when a proof is refused. `None` for every
+    /// other start.
+    reread: Option<Reread>,
+}
+
+/// What a start that could not read its key file does when a proof is refused: read
+/// the file again, at most once in `every`, and once it reads and holds a key make
+/// that the key, for good.
+struct Reread {
+    every: Duration,
+    /// Reads the key file (`state::read_dashboard_key`; a test gives its own).
+    read: KeyReader,
+    state: std::sync::Mutex<RereadState>,
+}
+
+struct RereadState {
+    /// The file's key (or a new one made by "Unlink all browsers") is the key: no
+    /// more reading.
+    done: bool,
+    /// When the file was last read (or its reading started).
+    last: Option<std::time::Instant>,
+}
+
+/// Reads the dashboard key file: `Ok(None)` when there is none.
+type KeyReader = Box<dyn Fn(&std::path::Path) -> std::io::Result<Option<String>> + Send + Sync>;
+
+/// How long apart a start that could not read its key file reads it again.
+const KEY_REREAD_EVERY: Duration = Duration::from_secs(5);
+
+/// The proof of `key` for `nonce`: HMAC-SHA256 over [`PROOF_PREFIX`] and the nonce
+/// text, keyed with the bytes of the key's text exactly as it stands in its file
+/// (no decoding), as 64 lower-case hex digits.
+fn proof_for(key: &str, nonce: &str) -> String {
+    use hmac::Mac as _;
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(PROOF_PREFIX.as_bytes());
+    mac.update(nonce.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(64);
+    for b in tag {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Seconds since the epoch (a nonce carries the time it ends).
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl DashboardKey {
+    /// `file` is where "Unlink all browsers" saves a new key (empty = no
+    /// private folder, so a new key cannot be saved); `command` is the command
+    /// that prints the key, as the operator types it.
+    pub fn new(key: String, file: std::path::PathBuf, command: String) -> Self {
+        Self::build(key, file, command, None)
+    }
+
+    /// The key of a start that could not read its key file: `key` is a key made in
+    /// memory that nobody knows. When a proof is refused, the file is read again (at
+    /// most every [`KEY_REREAD_EVERY`]); once it reads and holds a key, that key is
+    /// the key from then on. (Without this a passing fault, such as another program
+    /// holding the file for a moment, would shut the operator out until the next
+    /// start of the server.)
+    pub fn unreadable_at_start(key: String, file: std::path::PathBuf, command: String) -> Self {
+        let reread = Reread {
+            every: KEY_REREAD_EVERY,
+            read: Box::new(crate::state::read_dashboard_key),
+            state: std::sync::Mutex::new(RereadState {
+                done: false,
+                last: None,
+            }),
+        };
+        Self::build(key, file, command, Some(reread))
+    }
+
+    fn build(
+        key: String,
+        file: std::path::PathBuf,
+        command: String,
+        reread: Option<Reread>,
+    ) -> Self {
+        use rand::Rng as _;
+        Self {
+            inner: Arc::new(DashboardKeyInner {
+                current: std::sync::RwLock::new(key),
+                replace_lock: std::sync::Mutex::new(()),
+                file,
+                command,
+                nonce_key: rand::rng().random(),
+                refusals: SharedThrottle::default(),
+                reread,
+            }),
+        }
+    }
+
+    fn mac_for_nonce(&self, raw: &[u8]) -> HmacSha256 {
+        use hmac::Mac as _;
+        let mut mac =
+            HmacSha256::new_from_slice(&self.inner.nonce_key).expect("HMAC accepts any key length");
+        mac.update(NONCE_PREFIX);
+        mac.update(raw);
+        mac
+    }
+
+    /// A new nonce, good for [`NONCE_SECONDS`] from `now` (seconds since the
+    /// epoch): 16 random bytes and the time it ends, then a tag that only this
+    /// start can make, all as URL-safe text (76 characters). It needs no memory on
+    /// the server.
+    ///
+    /// A nonce is NOT single-use, on purpose: it keeps no state. That costs
+    /// nothing, because a proof is useful only to whoever can send it to this
+    /// server, and the only program that can get a proof for this server's nonce
+    /// is a page (or script) that holds the key and is asked with that nonce; the
+    /// key itself never leaves it. A proof for the nonce of another server, or of
+    /// an earlier start of this one, opens nothing here: that nonce does not carry
+    /// this start's tag.
+    fn nonce_at(&self, now: u64) -> String {
+        use base64::Engine as _;
+        use hmac::Mac as _;
+        use rand::Rng as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut raw = [0u8; 24];
+        rand::rng().fill(&mut raw[..16]);
+        raw[16..].copy_from_slice(&(now + NONCE_SECONDS).to_be_bytes());
+        let tag = self.mac_for_nonce(&raw).finalize().into_bytes();
+        format!("{}.{}", b64.encode(raw), b64.encode(tag))
+    }
+
+    /// Is `nonce` one this start made, and not over its time at `now`? The tag is
+    /// checked in constant time.
+    fn nonce_is_good_at(&self, nonce: &str, now: u64) -> bool {
+        use base64::Engine as _;
+        use hmac::Mac as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        if nonce.len() > MAX_NONCE_LEN {
+            return false;
+        }
+        let Some((raw, tag)) = nonce.split_once('.') else {
+            return false;
+        };
+        let (Ok(raw), Ok(tag)) = (b64.decode(raw), b64.decode(tag)) else {
+            return false;
+        };
+        if raw.len() != 24 || self.mac_for_nonce(&raw).verify_slice(&tag).is_err() {
+            return false;
+        }
+        let Ok(ends) = <[u8; 8]>::try_from(&raw[16..]) else {
+            return false;
+        };
+        let ends = u64::from_be_bytes(ends);
+        // Not over its time, and not further away than one lifetime (a clock that
+        // was put back must not keep a nonce alive for hours).
+        now <= ends && ends <= now.saturating_add(NONCE_SECONDS)
+    }
+
+    /// Is `proof` the proof of the dashboard key this start holds for `nonce`?
+    /// Compared in constant time; there is no proof for an empty key.
+    fn proof_is_right(&self, nonce: &str, proof: &str) -> bool {
+        let current = self.inner.current.read().unwrap_or_else(|e| e.into_inner());
+        !current.is_empty()
+            && constant_time_eq(proof_for(&current, nonce).as_bytes(), proof.as_bytes())
+    }
+
+    /// Count one refused ask. `Some(n)` when a warning line is due now (`n`
+    /// refused since the last line, this one included): at most one a minute.
+    fn refusal_line_due(&self, now: std::time::Instant) -> Option<u64> {
+        self.inner.refusals.count(now)
+    }
+
+    /// Is a read of the key file due at `now`? Only for a start that could not read
+    /// it, only until a read has given a key, and at most once in the interval
+    /// (this call counts as the read).
+    fn reread_due_at(&self, now: std::time::Instant) -> bool {
+        let Some(r) = &self.inner.reread else {
+            return false;
+        };
+        let mut state = r.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done
+            || state
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < r.every)
+        {
+            return false;
+        }
+        state.last = Some(now);
+        true
+    }
+
+    /// Blocking: read the key file, and when it reads and holds a key make that the
+    /// key and leave the state for good. Takes the turn of "Unlink all browsers", so
+    /// a stale read can never put back a key that was just replaced. `true` when
+    /// the key is now the file's.
+    fn take_the_files_key(&self) -> bool {
+        let Some(r) = &self.inner.reread else {
+            return false;
+        };
+        let _one_at_a_time = self
+            .inner
+            .replace_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut state = r.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done {
+            return false;
+        }
+        match (r.read)(&self.inner.file) {
+            Ok(Some(file_key)) if crate::state::is_dashboard_key(&file_key) => {
+                *self
+                    .inner
+                    .current
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = file_key;
+                state.done = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Is `proof` right for `nonce`? When it is not, and this start could not read
+    /// its key file, the file is read again (if that is due), off the async threads,
+    /// and the proof is judged against the key it gives.
+    async fn proof_is_right_after_a_reread(&self, nonce: &str, proof: &str) -> bool {
+        if self.proof_is_right(nonce, proof) {
+            return true;
+        }
+        if self.reread_due_at(std::time::Instant::now()) {
+            let this = self.clone();
+            if let Ok(true) = tokio::task::spawn_blocking(move || this.take_the_files_key()).await {
+                tracing::info!(
+                    "The dashboard key file {} can be read now: this start uses the key it holds \
+                     from here on (value not logged)",
+                    self.inner.file.display()
+                );
+            }
+        }
+        // (Also judged once more when another request took the file's key a moment ago.)
+        self.proof_is_right(nonce, proof)
+    }
+}
+
+/// The one body of every refused `POST /session`, whatever was wrong.
+const KEY_NOT_ACCEPTED: &str = "The dashboard key was not accepted.";
+
+/// The answer to a nonce that is not this start's, is malformed or is over its time.
+const OUT_OF_DATE: &str = "This step is out of date. Begin again.";
+
+/// The most a `POST /session` body may hold (the answer, with a nonce of 76
+/// characters and a proof of 64, is about 170 bytes).
+const MAX_SESSION_BODY: usize = 4096;
+
+/// The longest nonce text that is looked at (ours are 76 characters).
+const MAX_NONCE_LEN: usize = 128;
+
+/// Where the server puts the command that prints the key into the page.
+const LINK_COMMAND_SLOT: &str = "__SURGICALFS_LINK_COMMAND__";
+
+/// Where the server puts its own address into the page.
+const OWN_ADDRESS_SLOT: &str = "__SURGICALFS_OWN_ADDRESS__";
+
+/// The server's own address: where it listens, as numbers (`http://127.0.0.1:9787`,
+/// an IPv6 address in brackets). Known only after the listener is bound. The page
+/// links, keeps and uses a key only at this address, and `POST /session` answers
+/// only a request addressed to it: a name such as `localhost` can lead a browser to
+/// another program that listens on the name's other address.
+#[derive(Clone)]
+struct OwnServer {
+    /// `http://127.0.0.1:9787`.
+    address: Arc<str>,
+    /// `127.0.0.1:9787`: what a `Host` header says.
+    authority: Arc<str>,
+}
+
+/// The server's own address as a browser writes it: no port after the host for
+/// port 80, `:<port>` otherwise (`http://127.0.0.1`, `http://[::1]:9787`). What the
+/// page is given, and what the browser then calls its origin.
+pub fn own_address_text(bound: std::net::SocketAddr) -> String {
+    let host = match bound.ip() {
+        std::net::IpAddr::V4(a) => a.to_string(),
+        std::net::IpAddr::V6(a) => format!("[{a}]"),
+    };
+    if bound.port() == 80 {
+        format!("http://{host}")
+    } else {
+        format!("http://{host}:{}", bound.port())
+    }
+}
+
+/// Does this authority (`127.0.0.1`, `127.0.0.1:9787`, `[::1]`, `[::1]:9787`) name a port?
+fn authority_names_a_port(authority: &str) -> bool {
+    authority
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl OwnServer {
+    /// `address` is written as a browser writes it ([`own_address_text`]): an
+    /// address with no port is port 80.
+    fn new(address: &str) -> Self {
+        let authority = address
+            .strip_prefix("http://")
+            .unwrap_or(address)
+            .to_ascii_lowercase();
+        let authority = if authority_names_a_port(&authority) {
+            authority
+        } else {
+            format!("{authority}:80")
+        };
+        Self {
+            address: address.into(),
+            authority: authority.into(),
+        }
+    }
+
+    /// Is `authority` (a `Host` value, in lower case) this server's own address?
+    /// On port 80 a browser leaves the port out.
+    fn is_addressed_by(&self, authority: &str) -> bool {
+        authority == &*self.authority
+            || self
+                .authority
+                .strip_suffix(":80")
+                .is_some_and(|host| authority == host)
+    }
+}
+
+/// The page's state: the control token of this start (given only at
+/// `POST /session`), the dashboard key, and the server's own address.
+#[derive(Clone)]
+struct Public {
+    token: ControlToken,
+    key: DashboardKey,
+    own: OwnServer,
+    /// The refusals of `/session` for a `Host` that is not the own address.
+    host_refusals: SharedThrottle,
+}
+
+/// What a `POST /session` body asks.
+#[derive(Debug, PartialEq)]
+enum SessionAsk {
+    /// `{"begin": true}`: a nonce, please.
+    Begin,
+    /// `{"nonce": "…", "proof": "…"}`: here is my proof for that nonce.
+    Answer { nonce: String, proof: String },
+    /// Anything else (a `key` field included: nothing accepts the key itself).
+    Other,
+}
+
+/// Read a body strictly: exactly one of the two forms, with exactly their fields.
+fn read_session_ask(bytes: &[u8]) -> SessionAsk {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(bytes) else {
+        return SessionAsk::Other;
+    };
+    if fields.len() == 1 && fields.get("begin") == Some(&serde_json::Value::Bool(true)) {
+        return SessionAsk::Begin;
+    }
+    if fields.len() == 2 {
+        if let (Some(serde_json::Value::String(nonce)), Some(serde_json::Value::String(proof))) =
+            (fields.get("nonce"), fields.get("proof"))
+        {
+            return SessionAsk::Answer {
+                nonce: nonce.clone(),
+                proof: proof.clone(),
+            };
+        }
+    }
+    SessionAsk::Other
+}
+
+fn plain_text(status: StatusCode, body: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body.into(),
+    )
+        .into_response()
+}
+
+/// `POST /session` — a question and an answer; the key itself never travels.
+///
+/// - `{"begin": true}` gives `{"nonce": "…"}`.
+/// - `{"nonce": "…", "proof": "…"}` gives `{"token": "<control token of this
+///   start>"}` when the nonce is this start's and within its time, and the proof is
+///   HMAC-SHA256 over [`PROOF_PREFIX`] and the nonce, keyed with the dashboard key.
+///
+/// It needs no bearer (it is how one is got) and sits behind the same guards as the
+/// page: `Host` must be ours, and so must a POST's `Origin`. Beyond that it answers
+/// only a request addressed to the server's OWN numeric address. A nonce that is not
+/// this start's, is malformed or over its time is 400 with one fixed text (the page
+/// begins again); a wrong proof, and anything else (a body with a `key` field, no
+/// body, a body over 4 KiB, other JSON) is 401 with one fixed text, and a warning at
+/// most once a minute. The key, a proof and a nonce are never logged.
+async fn session_handler(State(p): State<Public>, req: axum::extract::Request) -> Response {
+    let authority = request_authority(&req).unwrap_or_default();
+    if !p.own.is_addressed_by(&authority) {
+        if let Some(n) = p.host_refusals.count(std::time::Instant::now()) {
+            tracing::warn!(
+                host = log_safe(&authority).as_str(),
+                refused = n,
+                "control plane: refused /session at a name other than the server's own address \
+                 ({n} since the last such line)"
+            );
+        }
+        return plain_text(
+            StatusCode::FORBIDDEN,
+            format!(
+                "The dashboard links a browser only at its own address, {}. Open the \
+                 dashboard there.",
+                p.own.address
+            ),
+        );
+    }
+    let ask = match axum::body::to_bytes(req.into_body(), MAX_SESSION_BODY).await {
+        Ok(bytes) => read_session_ask(&bytes),
+        Err(_) => SessionAsk::Other,
+    };
+    match ask {
+        SessionAsk::Begin => {
+            Json(json!({ "nonce": p.key.nonce_at(unix_seconds()) })).into_response()
+        }
+        SessionAsk::Answer { nonce, proof } => {
+            if !p.key.nonce_is_good_at(&nonce, unix_seconds()) {
+                return plain_text(StatusCode::BAD_REQUEST, OUT_OF_DATE);
+            }
+            if p.key.proof_is_right_after_a_reread(&nonce, &proof).await {
+                tracing::info!(
+                    "control plane: a proof of the dashboard key was accepted; this start's \
+                     control token was given out"
+                );
+                return Json(json!({ "token": p.token.current() })).into_response();
+            }
+            session_refused(&p.key)
+        }
+        SessionAsk::Other => session_refused(&p.key),
+    }
+}
+
+/// The one answer to a refused ask, and the warning (at most once a minute).
+fn session_refused(key: &DashboardKey) -> Response {
+    if let Some(n) = key.refusal_line_due(std::time::Instant::now()) {
+        tracing::warn!(
+            refused = n,
+            "control plane: refused a dashboard-key proof at /session ({n} since the last such \
+             line; keys, proofs and nonces are never logged)"
+        );
+    }
+    plain_text(StatusCode::UNAUTHORIZED, KEY_NOT_ACCEPTED)
+}
+
+/// `POST /admin/dashboard-key` request: `new` is the one action.
+#[derive(serde::Deserialize)]
+struct DashboardKeyRequest {
+    action: String,
+}
+
+/// What "Unlink all browsers" made (never the key or the token themselves: they
+/// leave their files only through `--dashboard-link` and `POST /session`).
+struct Unlinked {
+    access: crate::state::KeyAccess,
+    /// `Err` when the new token could not be written to its file (scripts that
+    /// read the file then hold the old token; the dashboard is not affected).
+    token_file: std::io::Result<()>,
+}
+
+/// Why "Unlink all browsers" did not happen.
+enum Unlink {
+    /// The request's bearer is not the control token as it is NOW: another request
+    /// took its turn first and changed it. Nothing was changed.
+    NotLetIn,
+    /// The new key could not be saved. Nothing was changed.
+    NotSaved(std::io::Error),
+}
+
+/// "Unlink all browsers": a new dashboard key AND a new control token. One at a
+/// time; **once a request has taken its turn, its bearer is looked at again**, so a
+/// request that waited behind another one (which changed the token) is refused and
+/// changes nothing. The key is saved FIRST, and a key that cannot be saved is not
+/// used (nothing changes). Then the token is made and written to its file (a
+/// failure of that is returned, not fatal, as at start-up). Only then do both go
+/// live: the key first, so that no proof of the old key is accepted from then on,
+/// then the token, so that every session the old key made ends (and the open
+/// `/events` streams end with it). Blocking work: it runs on a blocking thread.
+fn unlink_all_browsers(
+    key: &DashboardKey,
+    token: &ControlToken,
+    headers: &HeaderMap,
+) -> Result<Unlinked, Unlink> {
+    let _one_at_a_time = key
+        .inner
+        .replace_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !bearer_is_current(headers, token) {
+        return Err(Unlink::NotLetIn);
+    }
+    let new_key = crate::state::generate_ctl_token();
+    let access =
+        crate::state::write_dashboard_key(&key.inner.file, &new_key).map_err(Unlink::NotSaved)?;
+    let new_token = crate::state::generate_ctl_token();
+    let token_file = crate::state::write_ctl_token(&token.inner.file, &new_token);
+    *key.inner.current.write().unwrap_or_else(|e| e.into_inner()) = new_key;
+    // A start that could not read its key file now has a key that is in the file:
+    // there is nothing left to read again.
+    if let Some(r) = &key.inner.reread {
+        r.state.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+    }
+    token.replace(new_token);
+    Ok(Unlinked { access, token_file })
+}
+
+/// `POST /admin/dashboard-key` — `{"action":"new"}` ("Unlink all browsers"): a new
+/// dashboard key and a new control token. The answer is `{"action":"new"}` and
+/// nothing else: no key and no token (a token that was held for a moment must not
+/// become the lasting key, and the key reaches a person only through
+/// `--dashboard-link`). Every browser is unlinked, the asking one too, and every
+/// session ends. The operator's scripts read the new key from its file.
+async fn admin_dashboard_key_handler(
+    axum::Extension(key): axum::Extension<DashboardKey>,
+    axum::Extension(token): axum::Extension<ControlToken>,
+    headers: HeaderMap,
+    Json(req): Json<DashboardKeyRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match req.action.as_str() {
+        "new" => {
+            // The disk work (a new file, an access list through another program)
+            // runs off the async threads.
+            let (k, t) = (key.clone(), token.clone());
+            let done =
+                tokio::task::spawn_blocking(move || unlink_all_browsers(&k, &t, &headers)).await;
+            match done {
+                Ok(Err(Unlink::NotLetIn)) => Err((StatusCode::UNAUTHORIZED, String::new())),
+                Ok(Ok(u)) => {
+                    tracing::warn!(
+                        "Dashboard key replaced from the dashboard: every browser, the one that \
+                         asked included, must be linked again, and the control token of this \
+                         start was changed too, so every open session has ended"
+                    );
+                    tracing::info!(
+                        "{}",
+                        crate::state::describe_key_access(&key.inner.file, &u.access)
+                    );
+                    match &u.token_file {
+                        Ok(()) => tracing::info!(
+                            "Control-plane token written to {} (value not logged)",
+                            token.inner.file.display()
+                        ),
+                        Err(e) => tracing::error!(
+                            "Could not write the control-plane token file {}: {e} — the \
+                             dashboard still works; scripts that read the token file will not \
+                             until the server is started again",
+                            token.inner.file.display()
+                        ),
+                    }
+                    Ok(Json(json!({ "action": "new" })))
+                }
+                Ok(Err(Unlink::NotSaved(e))) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("The new key could not be saved ({e}). The old key still works."),
+                )),
+                Err(_) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The new key could not be made. The old key still works.".to_string(),
+                )),
+            }
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unknown action: {other}. Use 'new'."),
+        )),
+    }
+}
+
+/// Text for an HTML text node or attribute: nothing in it can become markup.
+fn html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 // ─── Dashboard assets (Phase 4: CSS/JS externalized from the HTML) ─────────────
 
 /// `Cache-Control: no-store` for the dashboard assets (the outer
 /// [`security_headers`] layer sets it on every response anyway).
 const DASH_CACHE: &str = "no-store";
 
-/// `GET /dashboard` — serve the slim HTML skeleton with the per-boot token injected.
-/// Unauthenticated by design: the page *is* how the operator obtains the token.
-/// Template injection is not an auth bypass — the control routes still validate
-/// every request's bearer token. The token sits in a `<meta>` tag (no inline
-/// script — the CSP forbids it).
-async fn dashboard_handler(State(ctl_token): State<String>, headers: HeaderMap) -> Response {
+/// `GET /dashboard` — serve the slim HTML skeleton. Unauthenticated, and it holds
+/// no secret (0.7.3): a linked browser's script proves the dashboard key at
+/// `POST /session` and gets the control token. Two things are put into the page, as
+/// text: the server's own address (the page links and uses a key only there) and
+/// the command that prints the key (shown to a browser that is not linked).
+async fn dashboard_handler(State(p): State<Public>, headers: HeaderMap) -> Response {
     if !navigation_made_by_operator(&headers) {
-        // R1: never hand the token-bearing page to a navigation started by
-        // another page (cross-site, or same-site — e.g. another local service).
+        // R1: never hand the page to a navigation started by another page
+        // (cross-site, or same-site — e.g. another local service). The page no
+        // longer carries a secret; the rule stays.
         return (
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -2024,7 +3135,9 @@ async fn dashboard_handler(State(ctl_token): State<String>, headers: HeaderMap) 
         )
             .into_response();
     }
-    let html = include_str!("../dashboard.html").replace("__SURGICALFS_CTL_TOKEN__", &ctl_token);
+    let html = include_str!("../dashboard.html")
+        .replace(OWN_ADDRESS_SLOT, &html_text(&p.own.address))
+        .replace(LINK_COMMAND_SLOT, &html_text(&p.key.inner.command));
     (
         StatusCode::OK,
         [
@@ -2127,14 +3240,21 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
 // ─── Router assembly ─────────────────────────────────────────────────────────
 
 /// Build the control-plane router. Authed routes carry `State<Arc<SharedState>>`
-/// and the `ctl_auth` + CORS layers; `/dashboard` is a separate sub-router with
-/// `State<String>` (the token). Both sub-routers fully apply their state before
+/// and the `ctl_auth` + CORS layers; the page, its two files and `/session` are a
+/// separate sub-router with `State<Public>` (the control token, the dashboard key
+/// and the server's own address). Both sub-routers fully apply their state before
 /// the merge, so axum sees one `Router<()>`.
+///
+/// `own_address` is where the control listener really listens, as numbers
+/// (`http://127.0.0.1:9787`): known only after the bind, so the router is built
+/// after it.
 pub fn control_router(
     shared: Arc<SharedState>,
-    ctl_token: String,
+    ctl_token: ControlToken,
     control_bind: &str,
     mcp_auth: McpAuth,
+    dashboard_key: DashboardKey,
+    own_address: &str,
 ) -> Router {
     let authed = Router::new()
         .route("/health", get(health_handler))
@@ -2162,25 +3282,40 @@ pub fn control_router(
             "/admin/oauth",
             get(admin_oauth_get_handler).post(admin_oauth_post_handler),
         )
+        .route(
+            "/admin/folders",
+            get(admin_folders_get_handler).post(admin_folders_post_handler),
+        )
+        .route("/admin/folders/list", get(admin_folders_list_handler))
         .route("/analytics", get(analytics_handler))
         .route("/analytics/export", get(analytics_export_handler))
         .route("/logs", get(logs_handler))
         .route("/logs/download", get(logs_download_handler))
+        .route("/admin/dashboard-key", post(admin_dashboard_key_handler))
         .layer(axum::middleware::from_fn_with_state(
             ctl_token.clone(),
             ctl_auth,
         ))
         .layer(axum::Extension(mcp_auth))
+        .layer(axum::Extension(dashboard_key.clone()))
+        .layer(axum::Extension(ctl_token.clone()))
         .layer(ctl_cors(control_bind))
         .with_state(shared);
 
-    // Unauthenticated dashboard assets (the page is how the operator gets the
-    // token). CSS/JS handlers ignore the `State<String>` token.
+    // Unauthenticated: the dashboard page and its two files (they hold no
+    // secret), and `POST /session`, where a linked browser exchanges the
+    // dashboard key for the control token. CSS/JS handlers ignore the state.
     let public = Router::new()
         .route("/dashboard", get(dashboard_handler))
         .route("/dashboard.css", get(dashboard_css_handler))
         .route("/dashboard.js", get(dashboard_js_handler))
-        .with_state(ctl_token);
+        .route("/session", post(session_handler))
+        .with_state(Public {
+            token: ctl_token,
+            key: dashboard_key,
+            own: OwnServer::new(own_address),
+            host_refusals: SharedThrottle::default(),
+        });
 
     // Outermost: the own-address guard covers EVERY route (authed and public),
     // before CORS and auth, so a rebound page never reaches the token.
@@ -2204,6 +3339,44 @@ mod tests {
     const TOK: &str = "test-ctl-token-AZ09-_";
     /// The Host every test request carries: the control plane's own address.
     const OWN_HOST: &str = "127.0.0.1:9787";
+    /// The fake dashboard key every test router accepts (43 characters).
+    const DASH_KEY: &str = "test-dashboard-key-0123456789-ABCDEFGHIJKLM";
+    /// The command a test router shows to a browser that is not linked.
+    const LINK_CMD: &str = "& 'C:\\Program Files\\sfs\\surgicalfs-mcp.exe' --dashboard-link";
+    /// The address every test router names as its own (the one `OWN_HOST` is).
+    const OWN_ADDRESS: &str = "http://127.0.0.1:9787";
+
+    fn test_key() -> DashboardKey {
+        DashboardKey::new(
+            DASH_KEY.to_string(),
+            std::path::PathBuf::new(),
+            LINK_CMD.to_string(),
+        )
+    }
+
+    /// A control token with no file (nothing is written when it changes).
+    fn test_token(token: &str) -> ControlToken {
+        ControlToken::new(token.to_string(), std::path::PathBuf::new())
+    }
+
+    /// Every test router accepts [`DASH_KEY`]. (Shadows the real
+    /// `control_router`, which also takes the key and the own address, so that the
+    /// tests written before 0.7.3 build their routers as they did.)
+    fn control_router(
+        shared: Arc<SharedState>,
+        ctl_token: String,
+        control_bind: &str,
+        mcp_auth: McpAuth,
+    ) -> Router {
+        super::control_router(
+            shared,
+            test_token(&ctl_token),
+            control_bind,
+            mcp_auth,
+            test_key(),
+            OWN_ADDRESS,
+        )
+    }
 
     fn test_shared() -> Arc<SharedState> {
         let tmp = std::env::temp_dir().to_string_lossy().to_string();
@@ -2360,17 +3533,24 @@ mod tests {
 
     // ── /dashboard ──
 
+    /// 0.7.3: the page needs no auth and holds no secret (before, it carried the
+    /// control token).
     #[tokio::test]
-    async fn dashboard_injects_token_and_needs_no_auth() {
+    async fn dashboard_needs_no_auth_and_holds_no_secret() {
         let resp = app().oneshot(req("/dashboard", None, false)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(html.contains(TOK), "token not injected into dashboard");
+        assert!(!html.contains(TOK), "the page carries the control token");
         assert!(
-            !html.contains("__SURGICALFS_CTL_TOKEN__"),
+            !html.contains(DASH_KEY),
+            "the page carries the dashboard key"
+        );
+        assert!(
+            !html.contains("__SURGICALFS_"),
             "placeholder left unreplaced"
         );
+        assert!(!html.contains("sfs-ctl-token"), "the old token tag is back");
     }
 
     // ── /events ──
@@ -3138,6 +4318,28 @@ mod tests {
         toml: crate::state::OAuthSettings,
         with_full: bool,
     ) -> (Arc<SharedState>, Option<Arc<crate::oauth::full::FullState>>) {
+        oauth_shared_in(
+            dir,
+            settings,
+            toml,
+            with_full.then(crate::oauth::store::Store::in_memory),
+        )
+    }
+
+    /// A store with a file in `dir`, as a server started with a config file
+    /// has (an app added by hand needs one).
+    fn store_with_file(dir: &std::path::Path) -> crate::oauth::store::Store {
+        crate::oauth::store::Store::load(dir.join("surgicalfs-oauth-store.json"))
+    }
+
+    /// Like `oauth_shared_with` with the full-mode store given (`None`: no
+    /// sign-in state at all).
+    fn oauth_shared_in(
+        dir: &std::path::Path,
+        settings: crate::state::OAuthSettings,
+        toml: crate::state::OAuthSettings,
+        store: Option<crate::oauth::store::Store>,
+    ) -> (Arc<SharedState>, Option<Arc<crate::oauth::full::FullState>>) {
         let tmp = std::env::temp_dir().to_string_lossy().to_string();
         let cfg = crate::config::Config::from_directories(vec![tmp]).unwrap();
         let shared = Arc::new(SharedState::new(
@@ -3152,14 +4354,10 @@ mod tests {
             toml,
             policy.clone(),
         ));
-        let full = with_full.then(|| {
+        let full = store.map(|store| {
             Arc::new(
-                crate::oauth::full::FullState::new(
-                    &settings,
-                    crate::oauth::store::Store::in_memory(),
-                    policy.clone(),
-                )
-                .with_writer(writer.clone()),
+                crate::oauth::full::FullState::new(&settings, store, policy.clone())
+                    .with_writer(writer.clone()),
             )
         });
         assert!(shared
@@ -4118,6 +5316,368 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ── /admin/oauth add_app_by_hand (0.7.2) ──
+
+    /// `add_app_by_hand` in a running "Sign-in required" server: every
+    /// refusal; the answer's fields; the redirect address allowed through the
+    /// persist-then-apply path; the client listed with its mark; the secret
+    /// in this one answer only (never in GET, never in the log); the 21st
+    /// app refused without allowing anything; removal works as for any app.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_app_by_hand_full_mode() {
+        use crate::oauth::full::tests as ft;
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let dir = fresh_dir("byhand");
+        let idp = ft::mock_idp().await;
+        let settings = crate::state::OAuthSettings {
+            mode: "full".into(),
+            issuer: ft::ISSUER.into(),
+            providers: vec![ft::oidc_provider("idp", &idp)],
+            ..Default::default()
+        };
+        // An app added by hand needs a store with a file (a config file).
+        let (shared, full) = oauth_shared_in(
+            &dir,
+            settings.clone(),
+            settings,
+            Some(store_with_file(&dir)),
+        );
+        let full = full.unwrap();
+        assert!(full.store.is_persistent());
+        let rt = shared.oauth.get().unwrap();
+        let app = || {
+            control_router(
+                shared.clone(),
+                TOK.to_string(),
+                "127.0.0.1:9787",
+                McpAuth::default(),
+            )
+        };
+        let sidecar = dir.join("surgicalfs-oauth.json");
+        let uri = "https://service.example.com/oauth/callback";
+        let add = |name: &str, uri: &str| json!({"action": "add_app_by_hand", "name": name, "redirect_uri": uri});
+
+        for (body, words) in [
+            (
+                json!({"action": "add_app_by_hand", "redirect_uri": uri}),
+                "name is required",
+            ),
+            (add(" \u{200B} \t ", uri), "name is required"),
+            (add(&"n".repeat(41), uri), "at most 40 characters"),
+            (
+                json!({"action": "add_app_by_hand", "name": "App"}),
+                "redirect_uri is required",
+            ),
+            (add("App", "http://service.example.com/cb"), "https://"),
+            (add("App", "com.example.app:/cb"), "https://"),
+            (add("App", "https://service.example.com/#x"), "redirect URI"),
+            (add("App", "https://Service.Example.com/cb"), "host"),
+        ] {
+            let (s, text) = oauth_post(app(), body.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {text}");
+            assert!(text.contains(words), "{body}: {text}");
+        }
+        assert!(!sidecar.exists(), "a refused action writes nothing");
+        assert_eq!(full.store.manual_client_count(), 0);
+
+        let (s, text) = oauth_post(app(), add("  Work assistant ", uri)).await;
+        assert_eq!(s, StatusCode::OK, "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let a = &v["added_app"];
+        let cid = a["client_id"].as_str().unwrap().to_string();
+        let secret = a["client_secret"].as_str().unwrap().to_string();
+        assert!(cid.starts_with("sfsapp_") && cid.len() == 31, "{cid}");
+        assert_eq!(secret.len(), 43);
+        assert_eq!(a["name"], "Work assistant");
+        assert_eq!(a["redirect_uri"], uri);
+        assert_eq!(a["authorization_url"], format!("{}/authorize", ft::ISSUER));
+        assert_eq!(a["token_url"], format!("{}/token", ft::ISSUER));
+        // The redirect address: saved first, then live.
+        assert!(rt.policy.redirect_allowed(uri));
+        assert_eq!(
+            crate::state::read_oauth_sidecar(&sidecar)
+                .unwrap()
+                .unwrap()
+                .allowed_redirect_uris,
+            vec![uri.to_string()]
+        );
+        assert_eq!(v["access"]["allowed_redirect_uris"], json!([uri]));
+        let c = full.store.established_client(&cid).unwrap();
+        assert!(c.manual);
+        assert_eq!(
+            c.secret_sha256.as_deref(),
+            Some(crate::oauth::store::sha256_hex(&secret).as_str())
+        );
+        // GET: listed with its mark; the secret is nowhere.
+        let g = body_json(
+            app()
+                .oneshot(req("/admin/oauth", Some(TOK), true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!g.to_string().contains(&secret), "secret in GET");
+        assert!(g.get("added_app").is_none());
+        // The app is on disk before it is handed out: its secret's hash, never the secret.
+        let on_disk = std::fs::read_to_string(dir.join("surgicalfs-oauth-store.json")).unwrap();
+        assert!(on_disk.contains(&crate::oauth::store::sha256_hex(&secret)));
+        assert!(
+            !on_disk.contains(&secret),
+            "the secret reached the store file"
+        );
+        let row = g["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["client_id"] == cid.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(row["manual"], true);
+        assert_eq!(row["name"], "Work assistant");
+        assert_eq!(row["redirect_targets"], json!(["service.example.com"]));
+        // A self-registered client is listed without the mark.
+        let (sealed, _) = full
+            .store
+            .register_client(vec![uri.into()], "Self".into(), "none".into())
+            .unwrap();
+        let me = crate::oauth::store::TokenIdentity {
+            pid: "idp".into(),
+            uiss: idp.base.clone(),
+            sub: "user-1".into(),
+            email: String::new(),
+        };
+        full.store
+            .issue_tokens(
+                &me,
+                &sealed,
+                uri,
+                &format!("{}/mcp", ft::ISSUER),
+                None,
+                full.store.epoch(),
+            )
+            .unwrap();
+        let g = body_json(
+            app()
+                .oneshot(req("/admin/oauth", Some(TOK), true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = g["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["client_id"] == sealed.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(row["manual"], false);
+
+        // 20 in all; the 21st is refused, and its new address is NOT allowed.
+        for n in 1..crate::oauth::store::MAX_MANUAL_CLIENTS {
+            let (s, text) = oauth_post(app(), add(&format!("App {n}"), uri)).await;
+            assert_eq!(s, StatusCode::OK, "{text}");
+        }
+        let other = "https://other.example.com/cb";
+        let (s, text) = oauth_post(app(), add("One more", other)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("at most 20"), "{text}");
+        assert!(!rt.policy.redirect_allowed(other), "nothing allowed");
+        assert!(!crate::state::read_oauth_sidecar(&sidecar)
+            .unwrap()
+            .unwrap()
+            .allowed_redirect_uris
+            .contains(&other.to_string()));
+
+        // Removal works on it as on any app.
+        let (s, _) = oauth_post(app(), json!({"action": "remove_client", "client_id": cid})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(full.store.established_client(&cid).is_none());
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("added by hand"), "the log was captured: {log}");
+        assert!(!log.contains(&secret), "the secret reached the log");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `add_app_by_hand` needs "Sign-in required" running and working.
+    #[tokio::test]
+    async fn add_app_by_hand_needs_sign_in_required_running() {
+        let uri = "https://service.example.com/oauth/callback";
+        let body = json!({"action": "add_app_by_hand", "name": "App", "redirect_uri": uri});
+        let dir = fresh_dir("byhand-auto");
+        let (shared, _) = oauth_shared(
+            &dir,
+            crate::state::OAuthSettings {
+                mode: "auto_approve".into(),
+                ..Default::default()
+            },
+            false,
+        );
+        let app = || {
+            control_router(
+                shared.clone(),
+                TOK.to_string(),
+                "127.0.0.1:9787",
+                McpAuth::default(),
+            )
+        };
+        let (s, text) = oauth_post(app(), body.clone()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("Sign-in required"), "{text}");
+        assert!(!shared.oauth.get().unwrap().policy.redirect_allowed(uri));
+        assert!(!dir.join("surgicalfs-oauth.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Full mode that is not set up correctly (no provider): refused too.
+        let dir = fresh_dir("byhand-broken");
+        let (shared, full) = oauth_shared(
+            &dir,
+            crate::state::OAuthSettings {
+                mode: "full".into(),
+                issuer: "https://mcp.example.com".into(),
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(full.as_ref().unwrap().misconfigured().is_some());
+        let app = || {
+            control_router(
+                shared.clone(),
+                TOK.to_string(),
+                "127.0.0.1:9787",
+                McpAuth::default(),
+            )
+        };
+        let (s, text) = oauth_post(app(), body).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("not set up correctly"), "{text}");
+        assert_eq!(full.unwrap().store.manual_client_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings of a working "Sign-in required" with one provider.
+    fn by_hand_settings(idp: &crate::oauth::full::tests::MockIdp) -> crate::state::OAuthSettings {
+        use crate::oauth::full::tests as ft;
+        crate::state::OAuthSettings {
+            mode: "full".into(),
+            issuer: ft::ISSUER.into(),
+            providers: vec![ft::oidc_provider("idp", idp)],
+            ..Default::default()
+        }
+    }
+
+    /// A server that keeps its sign-in data in memory only (started without
+    /// a config file) refuses `add_app_by_hand` before anything is allowed or
+    /// made: the app would be unknown after the next restart.
+    #[tokio::test]
+    async fn add_app_by_hand_is_refused_when_the_server_keeps_its_data_in_memory() {
+        use crate::oauth::full::tests as ft;
+        let dir = fresh_dir("byhand-memory");
+        let idp = ft::mock_idp().await;
+        let (shared, full) = oauth_shared(&dir, by_hand_settings(&idp), true);
+        let full = full.unwrap();
+        assert!(full.misconfigured().is_none(), "a working sign-in");
+        assert!(!full.store.is_persistent());
+        let app = control_router(
+            shared.clone(),
+            TOK.to_string(),
+            "127.0.0.1:9787",
+            McpAuth::default(),
+        );
+        let uri = "https://service.example.com/oauth/callback";
+        let (s, text) = oauth_post(
+            app,
+            json!({"action": "add_app_by_hand", "name": "App", "redirect_uri": uri}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{text}");
+        assert_eq!(
+            text,
+            "This server keeps its sign-in data in memory only (it was started without a config file), so an app added by hand would be gone after the next restart. Start the server with a config file, then add the app."
+        );
+        assert_eq!(full.store.manual_client_count(), 0, "no app made");
+        assert!(
+            !shared.oauth.get().unwrap().policy.redirect_allowed(uri),
+            "nothing allowed"
+        );
+        assert!(!dir.join("surgicalfs-oauth.json").exists(), "nothing saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When saving the store fails, no app is left behind and none is handed
+    /// out; the words say that no app was added and that the redirect address
+    /// (allowed first) stays on the allowed list.
+    #[tokio::test]
+    async fn add_app_by_hand_leaves_no_app_behind_when_saving_fails() {
+        use crate::oauth::full::tests as ft;
+        let dir = fresh_dir("byhand-save-fails");
+        let idp = ft::mock_idp().await;
+        let settings = by_hand_settings(&idp);
+        let (shared, full) = oauth_shared_in(
+            &dir,
+            settings.clone(),
+            settings,
+            Some(store_with_file(&dir)),
+        );
+        let full = full.unwrap();
+        assert!(full.store.is_persistent());
+        // The store's temp file name is taken by a folder: every save of it fails.
+        std::fs::create_dir_all(dir.join("surgicalfs-oauth-store.json.tmp")).unwrap();
+        let app = control_router(
+            shared.clone(),
+            TOK.to_string(),
+            "127.0.0.1:9787",
+            McpAuth::default(),
+        );
+        let uri = "https://service.example.com/oauth/callback";
+        let (s, text) = oauth_post(
+            app.clone(),
+            json!({"action": "add_app_by_hand", "name": "App", "redirect_uri": uri}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert!(text.contains("saving the app failed"), "{text}");
+        assert!(text.contains("no app was added"), "{text}");
+        assert!(
+            text.contains("The redirect address stays on the allowed list"),
+            "{text}"
+        );
+        assert!(!text.contains("sfsapp_"), "no client ID handed out: {text}");
+        assert_eq!(full.store.manual_client_count(), 0, "no client left behind");
+        assert_eq!(full.store.stats().0, 0);
+        // What the words say is true: the address was allowed first and stays.
+        assert!(shared.oauth.get().unwrap().policy.redirect_allowed(uri));
+        let g = body_json(
+            app.oneshot(req("/admin/oauth", Some(TOK), true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(g["clients"].as_array().unwrap().is_empty());
+        assert_eq!(g["access"]["allowed_redirect_uris"], json!([uri]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn admin_auth_requires_auth() {
         // The state-changing route must be behind ctl auth.
@@ -4613,8 +6173,8 @@ mod tests {
 
     // ── Own-address guard (DNS rebinding) ──
 
-    /// The three representative routes: the unauthenticated page (which embeds
-    /// the token), an authed API route, and the SSE feed.
+    /// The three representative routes: the unauthenticated page, an authed API
+    /// route, and the SSE feed.
     fn guard_routes() -> [String; 3] {
         [
             "/dashboard".to_string(),
@@ -4853,7 +6413,8 @@ mod tests {
     }
 
     /// F1.2: the embedded page has no inline script, no on* handler attribute
-    /// and no style attribute; the token lives in a meta tag.
+    /// and no style attribute. 0.7.3: no token tag; its two placeholders are the
+    /// command that prints the key and the server's own address.
     #[test]
     fn dashboard_html_has_no_inline_script_handlers_or_styles() {
         let html = include_str!("../dashboard.html");
@@ -4883,18 +6444,1417 @@ mod tests {
             }
         }
         assert!(!lower.contains("style="), "style attribute present");
-        assert!(html.contains(r#"<meta name="sfs-ctl-token" content="__SURGICALFS_CTL_TOKEN__">"#));
+        assert!(!lower.contains("sfs-ctl-token"), "the token tag is back");
+        assert_eq!(html.matches(LINK_COMMAND_SLOT).count(), 1);
+        assert_eq!(html.matches(OWN_ADDRESS_SLOT).count(), 1);
+        assert_eq!(html.matches("__SURGICALFS_").count(), 2, "two placeholders");
     }
 
-    /// F1.2: the served page carries the real token in the meta tag and no
-    /// placeholder.
+    /// 0.7.3 (F1.2 before): the page and its two files, as served, hold neither
+    /// the control token nor the dashboard key nor a placeholder; the page shows
+    /// the command that prints the link, as text.
     #[tokio::test]
-    async fn served_dashboard_has_token_in_meta_and_no_placeholder() {
-        let resp = app().oneshot(req("/dashboard", None, false)).await.unwrap();
-        let html =
-            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
-        assert!(!html.contains("__SURGICALFS_CTL_TOKEN__"));
-        assert!(html.contains(&format!(r#"<meta name="sfs-ctl-token" content="{TOK}">"#)));
+    async fn served_dashboard_files_hold_no_secret_and_no_placeholder() {
+        for path in ["/dashboard", "/dashboard.css", "/dashboard.js"] {
+            let resp = app().oneshot(req(path, None, false)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let text =
+                String::from_utf8(to_bytes(resp.into_body(), 1 << 21).await.unwrap().to_vec())
+                    .unwrap();
+            assert!(!text.contains(TOK), "{path} carries the control token");
+            assert!(!text.contains(DASH_KEY), "{path} carries the dashboard key");
+            assert!(!text.contains("__SURGICALFS_"), "{path} has a placeholder");
+            if path == "/dashboard" {
+                assert!(
+                    text.contains(&html_text(LINK_CMD)),
+                    "the key command is shown"
+                );
+                // The server's own address is in the page, as text, once.
+                assert_eq!(text.matches(OWN_ADDRESS).count(), 1, "the own address");
+            }
+        }
+    }
+
+    /// The command is put into the page as text: nothing in it can become markup.
+    #[test]
+    fn the_link_command_is_put_in_as_text() {
+        assert_eq!(
+            html_text(r#"& 'C:\a<b>"c"&d'"#),
+            "&amp; &#39;C:\\a&lt;b&gt;&quot;c&quot;&amp;d&#39;"
+        );
+        assert_eq!(html_text("plain"), "plain");
+    }
+
+    // ── POST /session and the dashboard key (0.7.3) ──
+
+    fn session_req(body: Option<&str>, origin: Option<&str>, host: &str) -> Request<Body> {
+        let mut b = Request::builder()
+            .uri("/session")
+            .method("POST")
+            .header("host", host)
+            .header("content-type", "application/json");
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
+        b.body(body.map_or_else(Body::empty, |s| Body::from(s.to_string())))
+            .unwrap()
+    }
+
+    async fn status_and_text(app: Router, r: Request<Body>) -> (StatusCode, String, String) {
+        let resp = app.oneshot(r).await.unwrap();
+        let status = resp.status();
+        let ct = content_type(&resp);
+        let text = String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+            .to_string();
+        (status, ct, text)
+    }
+
+    /// The proof as a browser or a script makes it, written out by hand (not by
+    /// the function under test): HMAC-SHA256 over the prefix line and the nonce,
+    /// keyed with the key's text, in lower-case hex.
+    fn proof_by_hand(key: &str, nonce: &str) -> String {
+        use hmac::Mac as _;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(format!("surgicalfs dashboard session v1\n{nonce}").as_bytes());
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// `{"begin": true}`: the nonce the server gives.
+    async fn begin(router: &Router) -> String {
+        let (status, ct, text) = status_and_text(
+            router.clone(),
+            session_req(Some(r#"{"begin":true}"#), None, OWN_HOST),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(ct.starts_with("application/json"), "{ct}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1, "{text}");
+        v["nonce"].as_str().unwrap().to_string()
+    }
+
+    /// The answer to a nonce, with the proof of `key` (or any text as the proof).
+    async fn answer(router: &Router, nonce: &str, proof: &str) -> (StatusCode, String) {
+        let body = json!({ "nonce": nonce, "proof": proof }).to_string();
+        let (status, _, text) =
+            status_and_text(router.clone(), session_req(Some(&body), None, OWN_HOST)).await;
+        (status, text)
+    }
+
+    /// The whole exchange a page or a script makes: begin, prove, answer.
+    async fn exchange(router: &Router, key: &str) -> (StatusCode, String) {
+        let nonce = begin(router).await;
+        answer(router, &nonce, &proof_by_hand(key, &nonce)).await
+    }
+
+    /// The rule of the proof, pinned by values made outside this program (Python's
+    /// `hmac`): HMAC-SHA256, key = the key's text, message = the prefix line, a line
+    /// feed and the nonce, lower-case hex.
+    #[test]
+    fn the_proof_follows_the_rule_exactly() {
+        assert_eq!(
+            proof_for(DASH_KEY, "abc"),
+            "83558cec403e2e81689a6cb06458f0058bf053f6c6ca73ed7305cdde4f28b29d"
+        );
+        assert_eq!(
+            proof_for(DASH_KEY, "AAAAAAAAAAAAAAAAAAAAAAAAAAAA.BBBB"),
+            "98a856709f32c4e341712bbc84430c8506b6e2838469a346053df088a8ba215e"
+        );
+        assert_eq!(proof_for(DASH_KEY, "abc"), proof_by_hand(DASH_KEY, "abc"));
+        // Another key, another nonce, another proof.
+        assert_ne!(proof_for("another-key", "abc"), proof_for(DASH_KEY, "abc"));
+        assert_ne!(proof_for(DASH_KEY, "abd"), proof_for(DASH_KEY, "abc"));
+    }
+
+    /// A right proof for this start's nonce gives this start's control token, and
+    /// that token works; neither the key nor the proof does.
+    #[tokio::test]
+    async fn session_gives_this_starts_token_for_a_right_proof() {
+        let router = app();
+        for origin in [
+            None,
+            Some("http://127.0.0.1:9787"),
+            Some("http://localhost:9787"),
+        ] {
+            let nonce = begin(&router).await;
+            assert!(nonce.len() <= 128, "{nonce}");
+            assert!(
+                nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'),
+                "{nonce}"
+            );
+            let body = json!({ "nonce": nonce, "proof": proof_by_hand(DASH_KEY, &nonce) });
+            let (status, ct, text) = status_and_text(
+                router.clone(),
+                session_req(Some(&body.to_string()), origin, OWN_HOST),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{origin:?} {text}");
+            assert!(ct.starts_with("application/json"), "{ct}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v, json!({ "token": TOK }));
+        }
+        // A nonce is not single-use (it keeps no state): the same answer twice.
+        let nonce = begin(&router).await;
+        let proof = proof_by_hand(DASH_KEY, &nonce);
+        assert_eq!(answer(&router, &nonce, &proof).await.0, StatusCode::OK);
+        assert_eq!(answer(&router, &nonce, &proof).await.0, StatusCode::OK);
+        // The token it gives opens an authenticated route; the key and the proof do not.
+        for (bearer, want) in [
+            (TOK, StatusCode::OK),
+            (DASH_KEY, StatusCode::UNAUTHORIZED),
+            (proof.as_str(), StatusCode::UNAUTHORIZED),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(req("/health", Some(bearer), true))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{bearer}");
+        }
+    }
+
+    /// Nothing accepts the key itself: the old form, a body with a `key` field next
+    /// to anything, no body, a body over 4 KiB, other JSON: 401 and one fixed text.
+    #[tokio::test]
+    async fn session_refuses_everything_else_with_one_answer() {
+        let router = app();
+        let nonce = begin(&router).await;
+        let proof = proof_by_hand(DASH_KEY, &nonce);
+        let bodies: Vec<Option<String>> = vec![
+            // The old form: the key itself.
+            Some(json!({ "key": DASH_KEY }).to_string()),
+            Some(json!({ "key": "" }).to_string()),
+            Some(json!({ "key": TOK }).to_string()),
+            Some(json!({ "key": 7 }).to_string()),
+            Some(json!({ "key": [DASH_KEY] }).to_string()),
+            // A key field next to a right proof, or next to a begin.
+            Some(json!({ "nonce": nonce, "proof": proof, "key": DASH_KEY }).to_string()),
+            Some(json!({ "begin": true, "key": DASH_KEY }).to_string()),
+            // Near misses of the two forms.
+            Some(json!({ "begin": false }).to_string()),
+            Some(json!({ "begin": "true" }).to_string()),
+            Some(json!({ "begin": 1 }).to_string()),
+            Some(json!({ "begin": true, "nonce": nonce }).to_string()),
+            Some(json!({ "nonce": nonce }).to_string()),
+            Some(json!({ "proof": proof }).to_string()),
+            Some(json!({ "nonce": 5, "proof": proof }).to_string()),
+            Some(json!({ "nonce": nonce, "proof": [proof] }).to_string()),
+            Some(json!({ "nonce": nonce, "token": proof }).to_string()),
+            Some("{}".to_string()),
+            Some("[]".to_string()),
+            Some("null".to_string()),
+            Some("\"begin\"".to_string()),
+            Some(json!([DASH_KEY]).to_string()),
+            Some(DASH_KEY.to_string()),
+            Some(format!("key={DASH_KEY}")),
+            Some(r#"{"begin":true} trailing"#.to_string()),
+            // Over 4 KiB, with a begin inside.
+            Some(format!(
+                "{{\"begin\":true,\"pad\":\"{}\"}}",
+                "x".repeat(8192)
+            )),
+            Some(String::new()),
+            None,
+        ];
+        for body in bodies {
+            let (status, ct, text) =
+                status_and_text(router.clone(), session_req(body.as_deref(), None, OWN_HOST)).await;
+            let shown = body
+                .as_deref()
+                .map(|b| b.chars().take(60).collect::<String>());
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{shown:?}");
+            assert!(ct.starts_with("text/plain"), "{shown:?} {ct}");
+            assert_eq!(text, KEY_NOT_ACCEPTED, "{shown:?}");
+        }
+        // Only POST.
+        let resp = app().oneshot(req("/session", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// A wrong proof is 401 with the fixed text; a nonce that is not this start's,
+    /// is malformed or over its time is 400 with its own fixed text.
+    #[tokio::test]
+    async fn a_wrong_proof_is_401_and_a_bad_nonce_is_400() {
+        let router = app();
+        let nonce = begin(&router).await;
+        let right = proof_by_hand(DASH_KEY, &nonce);
+        let flipped = {
+            let mut c: Vec<char> = right.chars().collect();
+            c[10] = if c[10] == '0' { '1' } else { '0' };
+            c.into_iter().collect::<String>()
+        };
+        // Wrong proofs, each of them: 401.
+        for proof in [
+            flipped,
+            right.to_uppercase(), // the proof is lower-case hex
+            format!("{right}0"),
+            right[..63].to_string(),
+            String::new(),
+            proof_by_hand("another-key-another-key-another-key-123", &nonce),
+            proof_by_hand(DASH_KEY, &format!("{nonce}x")), // a proof over another text
+            proof_by_hand(TOK, &nonce),
+            DASH_KEY.to_string(),
+        ] {
+            let (status, text) = answer(&router, &nonce, &proof).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{proof}");
+            assert_eq!(text, KEY_NOT_ACCEPTED);
+        }
+        // The right proof for a nonce of another start (another sealing key):
+        // out of date, and no token.
+        let other_start = app();
+        let foreign = begin(&other_start).await;
+        let (status, text) = answer(&router, &foreign, &proof_by_hand(DASH_KEY, &foreign)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(text, OUT_OF_DATE);
+        // Malformed nonces, with a proof that is right for the text as sent.
+        let long = "A".repeat(200);
+        let (raw, tag) = nonce.split_once('.').unwrap();
+        for bad in [
+            String::new(),
+            "x".to_string(),
+            "a.b".to_string(),
+            ".".to_string(),
+            raw.to_string(),                 // no tag
+            format!(".{tag}"),               // no body
+            format!("{raw}.{raw}"),          // a tag that is no tag
+            format!("{raw}.{tag}.{tag}"),    // too many parts
+            format!("{nonce} "),             // trailing space
+            format!("{raw}.{}", &tag[..42]), // a short tag
+            long,
+        ] {
+            let (status, text) = answer(&router, &bad, &proof_by_hand(DASH_KEY, &bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+            assert_eq!(text, OUT_OF_DATE, "{bad:?}");
+        }
+    }
+
+    /// The nonce: this start's is good within its time; a changed one, one over its
+    /// time and one sealed with another key are not.
+    #[test]
+    fn a_nonce_is_good_only_when_this_start_made_it_and_within_its_time() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let key = test_key();
+        let t0 = 1_800_000_000u64;
+        let nonce = key.nonce_at(t0);
+        assert_eq!(nonce.len(), 76, "{nonce}");
+        // Within its time: from the moment it was made to one minute later.
+        for dt in [0, 1, 30, 59, 60] {
+            assert!(key.nonce_is_good_at(&nonce, t0 + dt), "+{dt}");
+        }
+        // Over its time.
+        assert!(!key.nonce_is_good_at(&nonce, t0 + 61));
+        assert!(!key.nonce_is_good_at(&nonce, t0 + 3600));
+        // Before it was made (a clock put back far enough to keep it alive).
+        assert!(!key.nonce_is_good_at(&nonce, t0 - 1));
+        // Two nonces are never the same.
+        assert_ne!(nonce, key.nonce_at(t0));
+        // One sealed with another key: not this start's.
+        let other = test_key();
+        assert!(!other.nonce_is_good_at(&nonce, t0));
+        assert!(other.nonce_is_good_at(&other.nonce_at(t0), t0));
+        // A changed one: every position of the text, one character at a time.
+        let chars: Vec<char> = nonce.chars().collect();
+        for i in 0..chars.len() {
+            if chars[i] == '.' {
+                continue;
+            }
+            let mut changed = chars.clone();
+            changed[i] = if chars[i] == 'A' { 'B' } else { 'A' };
+            let changed: String = changed.into_iter().collect();
+            // (A change that only moves bits no byte reads, in the last character of
+            // a part, decodes to the same bytes or not at all: both are fine as long
+            // as a nonce that is not this one is never accepted for another start.)
+            if b64.decode(changed.split_once('.').unwrap().0).ok()
+                == b64.decode(nonce.split_once('.').unwrap().0).ok()
+                && b64.decode(changed.split_once('.').unwrap().1).ok()
+                    == b64.decode(nonce.split_once('.').unwrap().1).ok()
+            {
+                continue;
+            }
+            assert!(!key.nonce_is_good_at(&changed, t0), "position {i}");
+        }
+        // The time it ends, changed to a later time, with the old tag.
+        let (raw, tag) = nonce.split_once('.').unwrap();
+        let mut bytes = b64.decode(raw).unwrap();
+        bytes[16..].copy_from_slice(&(t0 + 10_000).to_be_bytes());
+        let stretched = format!("{}.{tag}", b64.encode(&bytes));
+        assert!(!key.nonce_is_good_at(&stretched, t0 + 5_000));
+        // Not text of the right form at all.
+        for bad in ["", ".", "a.b", &"A".repeat(300)] {
+            assert!(!key.nonce_is_good_at(bad, t0), "{bad:?}");
+        }
+    }
+
+    /// The two forms of the body, and nothing else.
+    #[test]
+    fn a_session_body_is_one_of_two_forms() {
+        assert_eq!(read_session_ask(br#"{"begin":true}"#), SessionAsk::Begin);
+        assert_eq!(
+            read_session_ask(br#"{"proof":"p","nonce":"n"}"#),
+            SessionAsk::Answer {
+                nonce: "n".into(),
+                proof: "p".into()
+            }
+        );
+        for other in [
+            &br#"{"begin":true,"x":1}"#[..],
+            br#"{"begin":false}"#,
+            br#"{"nonce":"n","proof":"p","key":"k"}"#,
+            br#"{"key":"k"}"#,
+            b"[]",
+            b"",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(read_session_ask(other), SessionAsk::Other, "{other:?}");
+        }
+    }
+
+    /// `/session` answers only a request addressed to the server's own numeric
+    /// address; at another name of this computer the guard lets it through and the
+    /// route refuses it, with a text that names the address. Nothing is given.
+    #[tokio::test]
+    async fn session_answers_only_at_the_servers_own_address() {
+        let router = app();
+        let nonce = begin(&router).await;
+        let good = json!({ "nonce": nonce, "proof": proof_by_hand(DASH_KEY, &nonce) }).to_string();
+        for host in ["localhost:9787", "[::1]:9787", "LOCALHOST:9787"] {
+            for body in [Some(r#"{"begin":true}"#), Some(good.as_str()), None] {
+                let (status, _, text) =
+                    status_and_text(router.clone(), session_req(body, None, host)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+                assert!(text.contains("http://127.0.0.1:9787"), "{host}: {text}");
+                assert!(
+                    !text.contains(TOK) && !text.contains("nonce"),
+                    "{host}: {text}"
+                );
+            }
+        }
+        // At its own address: answered.
+        let (status, _, _) =
+            status_and_text(router.clone(), session_req(Some(&good), None, OWN_HOST)).await;
+        assert_eq!(status, StatusCode::OK);
+        // The page itself is served under any of the names (it shows the right
+        // address and asks for no key there).
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard")
+                    .header("host", "localhost:9787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The own address as a `Host` says it: port 80 may be left out.
+    #[test]
+    fn the_own_address_is_matched_as_a_host_says_it() {
+        let own = OwnServer::new("http://127.0.0.1:9787");
+        assert!(own.is_addressed_by("127.0.0.1:9787"));
+        for no in [
+            "127.0.0.1",
+            "127.0.0.1:9788",
+            "localhost:9787",
+            "",
+            "[::1]:9787",
+        ] {
+            assert!(!own.is_addressed_by(no), "{no}");
+        }
+        let v6 = OwnServer::new("http://[::1]:9787");
+        assert!(v6.is_addressed_by("[::1]:9787"));
+        assert!(!v6.is_addressed_by("127.0.0.1:9787"));
+        let p80 = OwnServer::new("http://127.0.0.1:80");
+        assert!(p80.is_addressed_by("127.0.0.1:80") && p80.is_addressed_by("127.0.0.1"));
+        // The address as a browser writes it (no port for port 80) is the same.
+        let bare = OwnServer::new("http://127.0.0.1");
+        assert!(bare.is_addressed_by("127.0.0.1") && bare.is_addressed_by("127.0.0.1:80"));
+        assert!(!bare.is_addressed_by("127.0.0.1:81") && !bare.is_addressed_by("localhost"));
+        let bare6 = OwnServer::new("http://[::1]");
+        assert!(bare6.is_addressed_by("[::1]") && bare6.is_addressed_by("[::1]:80"));
+        assert!(!bare6.is_addressed_by("[::1]:9787"));
+    }
+
+    /// The own address as a browser writes it: no `:80`, `:<port>` otherwise.
+    #[test]
+    fn the_own_address_is_written_as_a_browser_writes_it() {
+        for (bound, want) in [
+            ("127.0.0.1:9787", "http://127.0.0.1:9787"),
+            ("127.0.0.1:80", "http://127.0.0.1"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("[::1]:9787", "http://[::1]:9787"),
+            ("[::1]:80", "http://[::1]"),
+            ("127.0.0.2:443", "http://127.0.0.2:443"),
+        ] {
+            assert_eq!(own_address_text(bound.parse().unwrap()), want, "{bound}");
+        }
+    }
+
+    /// Port 80: a browser writes the address without `:80`, in `Host` and in
+    /// `Origin`. A POST with `Origin: http://127.0.0.1` and `Host: 127.0.0.1` passes
+    /// the guard and `/session` answers it (otherwise the page would show the address
+    /// card for good on that port). The spelled-out form works too; another port does
+    /// not.
+    #[tokio::test]
+    async fn port_80_is_met_as_a_browser_writes_it() {
+        let router = super::control_router(
+            test_shared(),
+            test_token(TOK),
+            "127.0.0.1:80",
+            McpAuth::default(),
+            test_key(),
+            "http://127.0.0.1",
+        );
+        // The own origins hold the form a browser sends, and the guard uses them.
+        let origins = ctl_origins("127.0.0.1:80");
+        for want in ["http://127.0.0.1", "http://127.0.0.1:80"] {
+            assert!(origins.contains(&want.to_string()), "{want} in {origins:?}");
+            assert!(OwnAddress::new("127.0.0.1:80")
+                .origins
+                .contains(&want.to_string()));
+        }
+        // A whole exchange, as the page makes it, with each spelling of the address.
+        for (host, origin) in [
+            ("127.0.0.1", "http://127.0.0.1"),
+            ("127.0.0.1:80", "http://127.0.0.1:80"),
+            ("127.0.0.1", "http://127.0.0.1:80"),
+        ] {
+            let (status, _, text) = status_and_text(
+                router.clone(),
+                session_req(Some(r#"{"begin":true}"#), Some(origin), host),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{host} {origin}: {text}");
+            let nonce = serde_json::from_str::<serde_json::Value>(&text).unwrap()["nonce"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let body = json!({ "nonce": nonce, "proof": proof_by_hand(DASH_KEY, &nonce) });
+            let (status, _, text) = status_and_text(
+                router.clone(),
+                session_req(Some(&body.to_string()), Some(origin), host),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{host} {origin}: {text}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                json!({ "token": TOK })
+            );
+        }
+        // Not another port, not another host.
+        for (host, origin) in [
+            ("127.0.0.1:81", "http://127.0.0.1"),
+            ("127.0.0.1", "http://127.0.0.1:81"),
+            ("127.0.0.1", "https://127.0.0.1"),
+            ("127.0.0.2", "http://127.0.0.1"),
+        ] {
+            let (status, _, _) = status_and_text(
+                router.clone(),
+                session_req(Some(r#"{"begin":true}"#), Some(origin), host),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host} {origin}");
+        }
+        // The page names the address as a browser writes it, once.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard")
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 21).await.unwrap().to_vec()).unwrap();
+        assert_eq!(
+            page.matches(">http://127.0.0.1</span>").count(),
+            1,
+            "the own address, as a browser writes it"
+        );
+    }
+
+    /// `/session` sits behind the own-address guard like every route: a foreign
+    /// Host or Origin is refused before anything is looked at.
+    #[tokio::test]
+    async fn session_sits_behind_the_own_address_guard() {
+        let router = app();
+        let nonce = begin(&router).await;
+        let good = json!({ "nonce": nonce, "proof": proof_by_hand(DASH_KEY, &nonce) }).to_string();
+        for origin in [
+            "http://attacker.example:9787",
+            "null",
+            "http://127.0.0.1:9788",
+            "https://127.0.0.1:9787",
+        ] {
+            let (status, _, text) = status_and_text(
+                router.clone(),
+                session_req(Some(&good), Some(origin), OWN_HOST),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+            assert!(!text.contains(TOK), "{origin}");
+        }
+        for host in ["attacker.example:9787", "127.0.0.1:9788", ""] {
+            let (status, _, text) =
+                status_and_text(router.clone(), session_req(Some(&good), None, host)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+            assert!(!text.contains(TOK), "{host}");
+        }
+        // A preflight from another site gets nothing either.
+        let preflight = Request::builder()
+            .uri("/session")
+            .method("OPTIONS")
+            .header("host", OWN_HOST)
+            .header("origin", "http://evil.example.com")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(preflight).await.unwrap();
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+        assert_ne!(resp.status(), StatusCode::OK);
+    }
+
+    /// Every answer of `/session` carries the seven headers, as every reply does.
+    #[tokio::test]
+    async fn session_replies_carry_the_security_headers() {
+        let router = app();
+        let nonce = begin(&router).await;
+        let good = json!({ "nonce": nonce, "proof": proof_by_hand(DASH_KEY, &nonce) }).to_string();
+        for (body, want, what) in [
+            (r#"{"begin":true}"#.to_string(), StatusCode::OK, "begin"),
+            (good, StatusCode::OK, "session 200"),
+            (
+                json!({ "nonce": nonce, "proof": "x" }).to_string(),
+                StatusCode::UNAUTHORIZED,
+                "session 401",
+            ),
+            (
+                json!({ "nonce": "x", "proof": "x" }).to_string(),
+                StatusCode::BAD_REQUEST,
+                "session 400",
+            ),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(session_req(Some(&body), None, OWN_HOST))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{what}");
+            assert_seven(&resp, what);
+        }
+        let resp = router
+            .clone()
+            .oneshot(session_req(Some("{}"), None, "localhost:9787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_seven(&resp, "session 403 (not the own address)");
+    }
+
+    /// Every route of the control plane, by hand: all but `/session` and the
+    /// three dashboard files need the bearer.
+    #[tokio::test]
+    async fn only_session_and_the_three_files_answer_without_the_bearer() {
+        for (method, uri) in AUTHED_ROUTES {
+            for (bearer, header) in [(None, true), (None, false), (Some(DASH_KEY), true)] {
+                let mut b = Request::builder()
+                    .uri(uri)
+                    .method(method)
+                    .header("host", OWN_HOST)
+                    .header("content-type", "application/json");
+                if let Some(t) = bearer {
+                    b = b.header("authorization", format!("Bearer {t}"));
+                }
+                if header {
+                    b = b.header("x-surgicalfs-ctl", "1");
+                }
+                let body = if method == "POST" {
+                    Body::from(r#"{"action":"new"}"#)
+                } else {
+                    Body::empty()
+                };
+                let resp = app().oneshot(b.body(body).unwrap()).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {uri} without the bearer ({bearer:?})"
+                );
+            }
+        }
+        for uri in ["/dashboard", "/dashboard.css", "/dashboard.js"] {
+            let resp = app().oneshot(req(uri, None, false)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        }
+        assert_eq!(exchange(&app(), DASH_KEY).await.0, StatusCode::OK);
+    }
+
+    /// Every route behind the bearer, called WITH the right bearer and a body or a
+    /// query it must refuse, answers something other than 401 (the bearer is
+    /// checked and good; what is wrong is the request) and does not fail inside.
+    #[tokio::test]
+    async fn the_right_bearer_with_a_bad_request_is_never_a_401() {
+        for (method, uri) in AUTHED_ROUTES {
+            let bad_requests: Vec<(String, String)> = if method == "POST" {
+                vec![
+                    (uri.to_string(), "not json at all".to_string()),
+                    (
+                        uri.to_string(),
+                        r#"{"action":"no-such-action"}"#.to_string(),
+                    ),
+                    (uri.to_string(), "[]".to_string()),
+                ]
+            } else {
+                // A query the route does not expect, and one that tries a path.
+                let sep = if uri.contains('?') { '&' } else { '?' };
+                vec![
+                    (
+                        format!("{uri}{sep}x=%00&file=../../etc&days=-1"),
+                        String::new(),
+                    ),
+                    (format!("{uri}{sep}file=..%5C..%5Cx&token=a"), String::new()),
+                ]
+            };
+            for (target, body) in bad_requests {
+                let resp = app()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&target)
+                            .method(method)
+                            .header("host", OWN_HOST)
+                            .header("content-type", "application/json")
+                            .header("authorization", format!("Bearer {TOK}"))
+                            .header("x-surgicalfs-ctl", "1")
+                            .body(Body::from(body.clone()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                assert_ne!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {target} {body:?}: the bearer is right"
+                );
+                assert!(
+                    status.as_u16() < 500,
+                    "{method} {target} {body:?}: failed inside ({status})"
+                );
+            }
+        }
+    }
+
+    /// Every route behind the bearer (the list the two tests above go through; a new
+    /// control route goes in here).
+    const AUTHED_ROUTES: [(&str, &str); 23] = [
+        ("GET", "/health"),
+        ("GET", "/ready"),
+        ("GET", "/metrics"),
+        ("GET", "/events"),
+        ("GET", "/admin/tools"),
+        ("POST", "/admin/tools"),
+        ("POST", "/admin/server"),
+        ("GET", "/admin/auth"),
+        ("POST", "/admin/auth"),
+        ("GET", "/admin/logging"),
+        ("POST", "/admin/logging"),
+        ("GET", "/admin/limits"),
+        ("POST", "/admin/limits"),
+        ("GET", "/admin/oauth"),
+        ("POST", "/admin/oauth"),
+        ("GET", "/analytics"),
+        ("GET", "/analytics/export"),
+        ("GET", "/logs"),
+        ("GET", "/logs/download?file=surgicalfs.log.2026-12-20"),
+        ("POST", "/admin/dashboard-key"),
+        ("GET", "/admin/folders"),
+        ("POST", "/admin/folders"),
+        ("GET", "/admin/folders/list?path=C%3A%5C"),
+    ];
+
+    /// A router around a key file and a token file in a folder of the test's own.
+    /// The clones of the three share them (as the real server's do).
+    struct Linked {
+        dir: std::path::PathBuf,
+        key_file: std::path::PathBuf,
+        token_file: std::path::PathBuf,
+        key: DashboardKey,
+        token: ControlToken,
+        shared: Arc<SharedState>,
+    }
+
+    impl Linked {
+        fn new(tag: &str) -> Self {
+            let dir = unique_dir(tag);
+            let key_file = dir.join(crate::state::DASHBOARD_KEY_FILE);
+            let token_file = dir.join("surgicalfs-ctl.token");
+            std::fs::write(&key_file, DASH_KEY).unwrap();
+            std::fs::write(&token_file, TOK).unwrap();
+            Self {
+                key: DashboardKey::new(DASH_KEY.to_string(), key_file.clone(), LINK_CMD.into()),
+                token: ControlToken::new(TOK.to_string(), token_file.clone()),
+                dir,
+                key_file,
+                token_file,
+                shared: test_shared(),
+            }
+        }
+
+        fn router(&self) -> Router {
+            super::control_router(
+                self.shared.clone(),
+                self.token.clone(),
+                "127.0.0.1:9787",
+                McpAuth::default(),
+                self.key.clone(),
+                OWN_ADDRESS,
+            )
+        }
+    }
+
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// "Unlink all browsers": a new key AND a new control token, the key saved
+    /// first. The answer carries NEITHER (the key leaves the key file only through
+    /// `--dashboard-link`, and a token that was held for a moment must not become
+    /// the lasting key). The old key and the old token are refused, the new ones
+    /// (read from the files, as a script of the server's own account does) work,
+    /// both files hold the new values, and an open `/events` stream ends.
+    #[tokio::test]
+    async fn unlink_all_browsers_changes_the_key_and_the_token() {
+        let linked = Linked::new("dashkey-new");
+        let router = linked.router();
+        let (status, text) = exchange(&router, DASH_KEY).await;
+        assert_eq!((status, text.contains(TOK)), (StatusCode::OK, true));
+
+        // An open event stream, let in by the old token.
+        let events = router
+            .clone()
+            .oneshot(req("/events", Some(TOK), true))
+            .await
+            .unwrap();
+        assert_eq!(events.status(), StatusCode::OK);
+        let reading = tokio::spawn(to_bytes(events.into_body(), 1 << 20));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !reading.is_finished(),
+            "the stream stays open until the token changes"
+        );
+
+        // Without the bearer: nothing changes.
+        let resp = router
+            .clone()
+            .oneshot(post_req(
+                "/admin/dashboard-key",
+                None,
+                true,
+                r#"{"action":"new"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(std::fs::read_to_string(&linked.key_file).unwrap(), DASH_KEY);
+        assert_eq!(std::fs::read_to_string(&linked.token_file).unwrap(), TOK);
+        // An unknown action: nothing changes.
+        let resp = router
+            .clone()
+            .oneshot(post_req(
+                "/admin/dashboard-key",
+                Some(TOK),
+                true,
+                r#"{"action":"old"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&linked.key_file).unwrap(), DASH_KEY);
+        assert!(!reading.is_finished());
+
+        // `new`: the answer says what was done and nothing else.
+        let resp = router
+            .clone()
+            .oneshot(post_req(
+                "/admin/dashboard-key",
+                Some(TOK),
+                true,
+                r#"{"action":"new"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+        let answer = String::from_utf8_lossy(&bytes).to_string();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({ "action": "new" }),
+            "{answer}"
+        );
+        // The new key and the new token, from the files.
+        let new_key = crate::state::read_dashboard_key(&linked.key_file)
+            .unwrap()
+            .unwrap();
+        let new_token = std::fs::read_to_string(&linked.token_file).unwrap();
+        assert!(crate::state::is_dashboard_key(&new_key), "{new_key}");
+        assert!(crate::state::is_dashboard_key(&new_token), "{new_token}");
+        assert_ne!(new_key, DASH_KEY);
+        assert_ne!(new_token, TOK);
+        // Neither of them is in the answer, whatever its form.
+        for secret in [new_key.as_str(), new_token.as_str(), TOK, DASH_KEY] {
+            assert!(
+                !answer.contains(secret),
+                "a secret is in the answer: {answer}"
+            );
+        }
+        assert!(
+            !answer.contains("\"key\"") && !answer.contains("\"token\""),
+            "{answer}"
+        );
+        // The old token is refused on a route behind the bearer; the new one works.
+        for (bearer, want) in [
+            (TOK, StatusCode::UNAUTHORIZED),
+            (new_token.as_str(), StatusCode::OK),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(req("/health", Some(bearer), true))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{bearer}");
+        }
+        // The old key's proof is refused, the new key's gives the NEW token.
+        let (status, text) = exchange(&router, DASH_KEY).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::UNAUTHORIZED, KEY_NOT_ACCEPTED)
+        );
+        let (status, text) = exchange(&router, &new_key).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            json!({ "token": new_token })
+        );
+        // The open stream ends by itself, and a new one asks for the new token.
+        let ended = tokio::time::timeout(Duration::from_secs(5), reading).await;
+        assert!(
+            ended.is_ok(),
+            "the stream did not end when the token changed"
+        );
+        let resp = router
+            .clone()
+            .oneshot(req("/events", Some(TOK), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = router
+            .clone()
+            .oneshot(req("/events", Some(&new_token), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A new key that cannot be saved is not used: nothing changes (the old key,
+    /// the old token, the open streams).
+    #[tokio::test]
+    async fn a_new_key_that_cannot_be_saved_changes_nothing() {
+        // No private folder: the key file's path is empty.
+        let router = app();
+        let resp = router
+            .clone()
+            .oneshot(post_req(
+                "/admin/dashboard-key",
+                Some(TOK),
+                true,
+                r#"{"action":"new"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap())
+            .to_string();
+        assert!(text.contains("old key still works"), "{text}");
+        assert_eq!(exchange(&router, DASH_KEY).await.0, StatusCode::OK);
+        let resp = router
+            .clone()
+            .oneshot(req("/health", Some(TOK), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "the token did not change");
+    }
+
+    /// The new token file that cannot be written is logged and not fatal, as at
+    /// start-up: the new key and the new token are live all the same (the key is
+    /// read from its file, and its exchange gives the new token).
+    #[tokio::test]
+    async fn a_token_file_that_cannot_be_written_does_not_stop_unlinking() {
+        let linked = Linked::new("dashkey-tokfile");
+        // The token file's folder is a file: nothing can be made under it.
+        let blocker = linked.dir.join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        let token = ControlToken::new(TOK.to_string(), blocker.join("surgicalfs-ctl.token"));
+        let router = super::control_router(
+            linked.shared.clone(),
+            token,
+            "127.0.0.1:9787",
+            McpAuth::default(),
+            linked.key.clone(),
+            OWN_ADDRESS,
+        );
+        let resp = router
+            .clone()
+            .oneshot(post_req(
+                "/admin/dashboard-key",
+                Some(TOK),
+                true,
+                r#"{"action":"new"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await, json!({ "action": "new" }));
+        let new_key = crate::state::read_dashboard_key(&linked.key_file)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_key, DASH_KEY);
+        // The old token is refused; the new key gives a token that works.
+        let resp = router
+            .clone()
+            .oneshot(req("/health", Some(TOK), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let (status, text) = exchange(&router, &new_key).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let new_token = v["token"].as_str().unwrap();
+        assert_ne!(new_token, TOK);
+        let resp = router
+            .clone()
+            .oneshot(req("/health", Some(new_token), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Two "Unlink all browsers" sent at once with the same (current) token: the
+    /// one that takes its turn first changes the key, and the other, which was let
+    /// in with a token that no longer is the token when its turn came, is refused
+    /// (401) and changes nothing. Whatever the order, the live key is the one in
+    /// the file, and the live token is the one in the token file.
+    #[tokio::test]
+    async fn two_unlinks_at_once_change_the_key_once() {
+        let linked = Linked::new("dashkey-two");
+        let router = linked.router();
+        let post = |r: Router| async move {
+            r.oneshot(post_req(
+                "/admin/dashboard-key",
+                Some(TOK),
+                true,
+                r#"{"action":"new"}"#,
+            ))
+            .await
+            .unwrap()
+            .status()
+        };
+        let (a, b) = tokio::join!(post(router.clone()), post(router.clone()));
+        let mut got = [a, b];
+        got.sort();
+        assert_eq!(
+            got,
+            [StatusCode::OK, StatusCode::UNAUTHORIZED],
+            "exactly one of two requests sent at once changes the key"
+        );
+        // Whatever the order, the file and the live key are the same.
+        let in_file = crate::state::read_dashboard_key(&linked.key_file)
+            .unwrap()
+            .unwrap();
+        assert_ne!(in_file, DASH_KEY, "one of them did change it");
+        let (status, text) = exchange(&router, &in_file).await;
+        assert_eq!(status, StatusCode::OK);
+        let token_in_file = std::fs::read_to_string(&linked.token_file).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            json!({ "token": token_in_file })
+        );
+        let resp = router
+            .clone()
+            .oneshot(req("/health", Some(&token_in_file), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The bearer is looked at AGAIN once a request has taken its turn: a request
+    /// that waited behind another one (which changed the token) is refused and
+    /// changes nothing, whatever it carried when it came in. Shown directly: the
+    /// turn is held, the token is changed while the request waits for it, and the
+    /// turn is let go.
+    #[test]
+    fn a_request_that_waited_for_its_turn_is_checked_again() {
+        let linked = Linked::new("dashkey-recheck");
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {TOK}").parse().unwrap());
+        let turn = linked
+            .key
+            .inner
+            .replace_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (k, t, h) = (linked.key.clone(), linked.token.clone(), headers.clone());
+        let waiting = std::thread::spawn(move || unlink_all_browsers(&k, &t, &h));
+        // Another request has taken its turn and changed the token.
+        linked
+            .token
+            .replace("a-token-made-by-the-other".to_string());
+        drop(turn);
+        let outcome = waiting.join().unwrap();
+        assert!(
+            matches!(outcome, Err(Unlink::NotLetIn)),
+            "the waiting request is refused"
+        );
+        assert_eq!(std::fs::read_to_string(&linked.key_file).unwrap(), DASH_KEY);
+        assert_eq!(std::fs::read_to_string(&linked.token_file).unwrap(), TOK);
+        assert!(linked.key.proof_is_right("n", &proof_for(DASH_KEY, "n")));
+        // With the token as it is now, the same request goes through.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Bearer a-token-made-by-the-other".parse().unwrap(),
+        );
+        assert!(unlink_all_browsers(&linked.key, &linked.token, &headers).is_ok());
+    }
+
+    /// A wrong ask is logged at most once a minute; the line counts the ones in
+    /// between.
+    #[test]
+    fn wrong_keys_are_logged_at_most_once_a_minute() {
+        let key = test_key();
+        let t0 = std::time::Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(key.refusal_line_due(t0), Some(1));
+        assert_eq!(key.refusal_line_due(t0 + s(1)), None);
+        assert_eq!(key.refusal_line_due(t0 + s(59)), None);
+        assert_eq!(key.refusal_line_due(t0 + s(60)), Some(3));
+        assert_eq!(key.refusal_line_due(t0 + s(61)), None);
+        assert_eq!(key.refusal_line_due(t0 + s(200)), Some(2));
+    }
+
+    /// What the log of a test holds, line by line.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        fn lines_with(&self, what: &str) -> usize {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|l| l.contains(what))
+                .count()
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// The guard's lines for a refused `Host` or `Origin` (and `/session`'s for a
+    /// name that is not the own address) are written at most once a minute, with the
+    /// count; and no refused ask logs a key, a proof, a nonce or a token.
+    #[tokio::test]
+    async fn refusals_are_logged_once_a_minute_and_never_with_a_secret() {
+        let log = LogCapture::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let router = app();
+        let nonce = begin(&router).await;
+        let proof = proof_by_hand(DASH_KEY, &nonce);
+        for i in 0..30 {
+            // A Host that is not ours; an Origin that is not ours; the own-address
+            // refusal of /session; a wrong proof; a malformed ask.
+            let host = format!("attacker{i}.example:9787");
+            let r = session_req(Some("{}"), None, &host);
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), 403);
+            let r = session_req(Some("{}"), Some("http://evil.example"), OWN_HOST);
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), 403);
+            let r = session_req(Some("{}"), None, "localhost:9787");
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), 403);
+            let body = json!({ "nonce": nonce, "proof": "0".repeat(64) }).to_string();
+            let r = session_req(Some(&body), None, OWN_HOST);
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), 401);
+            let body = json!({ "key": DASH_KEY }).to_string();
+            let r = session_req(Some(&body), None, OWN_HOST);
+            assert_eq!(router.clone().oneshot(r).await.unwrap().status(), 401);
+        }
+        assert_eq!(log.lines_with("refused a request not addressed to it"), 1);
+        assert_eq!(log.lines_with("refused a change from a foreign Origin"), 1);
+        assert_eq!(log.lines_with("refused /session at a name other than"), 1);
+        assert_eq!(log.lines_with("refused a dashboard-key proof"), 1);
+        // The proof that was right, the key, the nonce and the token are nowhere.
+        let text = log.text();
+        for secret in [DASH_KEY, TOK, nonce.as_str(), proof.as_str()] {
+            assert!(!text.contains(secret), "a secret is in the log");
+        }
+        // The one line counts what it stands for.
+        assert!(text.contains("refused=1"), "{text}");
+    }
+
+    // ── A start that could not read its key file ──
+
+    /// The key file as a start that could not read it sees it: a reader the test
+    /// controls and counts, and the key the file holds once it can be read.
+    struct FileReads {
+        reads: std::sync::atomic::AtomicUsize,
+        readable: std::sync::atomic::AtomicBool,
+        key: String,
+    }
+
+    impl FileReads {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reads: 0.into(),
+                readable: false.into(),
+                key: crate::state::generate_ctl_token(),
+            })
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn make_readable(&self) {
+            self.readable
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reader(self: &Arc<Self>) -> KeyReader {
+            let this = self.clone();
+            Box::new(move |_| {
+                this.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if this.readable.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(Some(this.key.clone()))
+                } else {
+                    Err(std::io::Error::other("held by another program"))
+                }
+            })
+        }
+    }
+
+    impl DashboardKey {
+        /// A key of a start that could not read its key file, with the reader and the
+        /// interval given.
+        fn unreadable_with(
+            key: String,
+            file: std::path::PathBuf,
+            every: Duration,
+            read: KeyReader,
+        ) -> Self {
+            let reread = Reread {
+                every,
+                read,
+                state: std::sync::Mutex::new(RereadState {
+                    done: false,
+                    last: None,
+                }),
+            };
+            DashboardKey::build(key, file, LINK_CMD.to_string(), Some(reread))
+        }
+    }
+
+    fn router_with(key: DashboardKey, token: ControlToken) -> Router {
+        super::control_router(
+            test_shared(),
+            token,
+            "127.0.0.1:9787",
+            McpAuth::default(),
+            key,
+            OWN_ADDRESS,
+        )
+    }
+
+    /// Still unreadable: the file's key is refused, and the file is read once in the
+    /// interval, not once per refused ask. A start that could read its file never
+    /// reads it again. The interval is a parameter.
+    #[tokio::test]
+    async fn an_unreadable_start_reads_the_file_again_at_most_once_in_the_interval() {
+        let file = FileReads::new();
+        let memory = crate::state::generate_ctl_token();
+        let key = DashboardKey::unreadable_with(
+            memory.clone(),
+            std::path::PathBuf::new(),
+            Duration::from_secs(3600),
+            file.reader(),
+        );
+        let router = router_with(key, test_token(TOK));
+        // The key in memory is the live key (nobody knows it): a right proof needs no read.
+        assert_eq!(exchange(&router, &memory).await.0, StatusCode::OK);
+        assert_eq!(file.reads(), 0);
+        // The file's key is refused while the file cannot be read: one read, not five.
+        for _ in 0..5 {
+            let (status, text) = exchange(&router, &file.key).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (StatusCode::UNAUTHORIZED, KEY_NOT_ACCEPTED)
+            );
+        }
+        assert_eq!(file.reads(), 1, "at most one read in the interval");
+        assert_eq!(exchange(&router, &memory).await.0, StatusCode::OK);
+        // The interval, with the times given: due at once, then every five seconds.
+        let (t0, s) = (std::time::Instant::now(), Duration::from_secs);
+        let key = DashboardKey::unreadable_with(
+            memory,
+            std::path::PathBuf::new(),
+            KEY_REREAD_EVERY,
+            file.reader(),
+        );
+        assert_eq!(KEY_REREAD_EVERY, s(5));
+        let due: Vec<bool> = [0, 1, 4, 5, 9, 10, 11]
+            .iter()
+            .map(|dt| key.reread_due_at(t0 + s(*dt)))
+            .collect();
+        assert_eq!(due, [true, false, false, true, false, true, false]);
+        // A start that could read its file never reads it again.
+        assert!(!test_key().reread_due_at(t0));
+    }
+
+    /// Once the file reads and holds a key, that key is the key: the ask at hand is
+    /// judged against it, a proof of it is accepted from then on, a proof of the old
+    /// key in memory is refused, and the file is not read again. One log line, with
+    /// neither key in it.
+    #[tokio::test]
+    async fn an_unreadable_start_takes_the_files_key_once_it_reads() {
+        let log = LogCapture::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let file = FileReads::new();
+        let memory = crate::state::generate_ctl_token();
+        let key = DashboardKey::unreadable_with(
+            memory.clone(),
+            std::path::PathBuf::new(),
+            Duration::ZERO,
+            file.reader(),
+        );
+        let router = router_with(key, test_token(TOK));
+        // Still unreadable: refused.
+        assert_eq!(
+            exchange(&router, &file.key).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(file.reads(), 1);
+        // The fault passes. The very ask that finds the file readable is judged
+        // against its key, and so is every later one.
+        file.make_readable();
+        let (status, text) = exchange(&router, &file.key).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            json!({ "token": TOK })
+        );
+        assert_eq!(file.reads(), 2);
+        // The old key in memory is refused now, and nothing reads the file again.
+        let (status, text) = exchange(&router, &memory).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::UNAUTHORIZED, KEY_NOT_ACCEPTED)
+        );
+        assert_eq!(exchange(&router, &file.key).await.0, StatusCode::OK);
+        assert_eq!(file.reads(), 2, "the state is left for good");
+        let text = log.text();
+        assert_eq!(log.lines_with("can be read now"), 1, "{text}");
+        for secret in [file.key.as_str(), memory.as_str(), TOK] {
+            assert!(!text.contains(secret), "a secret is in the log");
+        }
+    }
+
+    /// A file that reads but holds no key (no file, or not a key) does not end the
+    /// waiting; "Unlink all browsers" does (its key is in the file).
+    #[tokio::test]
+    async fn an_unreadable_start_waits_for_a_key_and_an_unlink_ends_the_waiting() {
+        let memory = crate::state::generate_ctl_token();
+        let other_key = crate::state::generate_ctl_token();
+        // The reader says "no file", then "not a key", then a key.
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s, k) = (step.clone(), other_key.clone());
+        let key = DashboardKey::unreadable_with(
+            memory.clone(),
+            std::path::PathBuf::new(),
+            Duration::ZERO,
+            Box::new(
+                move |_| match s.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Ok(None),
+                    1 => Ok(Some("not a dashboard key".to_string())),
+                    _ => Ok(Some(k.clone())),
+                },
+            ),
+        );
+        let router = router_with(key, test_token(TOK));
+        for _ in 0..2 {
+            assert_eq!(
+                exchange(&router, &other_key).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(exchange(&router, &memory).await.0, StatusCode::OK);
+        assert_eq!(exchange(&router, &other_key).await.0, StatusCode::OK);
+        assert_eq!(exchange(&router, &memory).await.0, StatusCode::UNAUTHORIZED);
+        // An unlink: the new key is in the file, so nothing is read again.
+        let dir = unique_dir("dashkey-unreadable-unlink");
+        let key_file = dir.join(crate::state::DASHBOARD_KEY_FILE);
+        let token_file = dir.join("surgicalfs-ctl.token");
+        let file = FileReads::new();
+        let key = DashboardKey::unreadable_with(
+            memory.clone(),
+            key_file.clone(),
+            Duration::ZERO,
+            file.reader(),
+        );
+        let token = ControlToken::new(TOK.to_string(), token_file);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {TOK}").parse().unwrap());
+        assert!(unlink_all_browsers(&key, &token, &headers).is_ok());
+        let new_key = crate::state::read_dashboard_key(&key_file)
+            .unwrap()
+            .unwrap();
+        let router = router_with(key, token);
+        assert_eq!(exchange(&router, &new_key).await.0, StatusCode::OK);
+        assert_eq!(
+            exchange(&router, &file.key).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            file.reads(),
+            0,
+            "the file is not read again after an unlink"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// F5.1 / F5.3: `restart_required` reflects staged ≠ running (no value is
@@ -5053,13 +8013,16 @@ mod tests {
             let body =
                 String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec())
                     .unwrap();
+            // 0.7.3: the page holds no secret either way (before, the page that
+            // was served carried the token); the rule stays.
+            assert!(!body.contains(TOK), "token in the page for {sfs:?}");
+            assert!(!body.contains(DASH_KEY), "key in the page for {sfs:?}");
+            assert!(!body.contains("__SURGICALFS_"), "{sfs:?}");
             if ok {
                 assert_eq!(status, StatusCode::OK, "{sfs:?}");
-                assert!(body.contains(TOK), "{sfs:?}");
+                assert!(body.contains(r#"id="linkView""#), "{sfs:?}");
             } else {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{sfs:?}");
-                assert!(!body.contains(TOK), "token leaked for {sfs:?}");
-                assert!(!body.contains("__SURGICALFS_CTL_TOKEN__"));
                 assert!(body.contains("does not open from links on other pages"));
             }
         }
@@ -5076,5 +8039,637 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // ── /admin/folders (the allowed folders in the dashboard, 0.7.3 part B) ──
+
+    fn folders_router(shared: Arc<SharedState>) -> Router {
+        control_router(
+            shared,
+            TOK.to_string(),
+            "127.0.0.1:9787",
+            McpAuth::default(),
+        )
+    }
+
+    /// A folder of the test's own (its real path).
+    fn folders_dir(tag: &str) -> std::path::PathBuf {
+        dunce::canonicalize(unique_dir(&format!("folders-{tag}"))).unwrap()
+    }
+
+    fn txt(p: &std::path::Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// The dashboard's list for the config file `surgicalfs.toml` of this folder.
+    fn list_file_of(dir: &std::path::Path) -> std::path::PathBuf {
+        crate::state::folders_file_path(Some(&dir.join("surgicalfs.toml")))
+    }
+
+    /// Write the config file `surgicalfs.toml` of this folder, naming these folders.
+    fn write_config_naming(dir: &std::path::Path, folders: &[&std::path::Path]) {
+        let list: Vec<String> = folders
+            .iter()
+            .map(|f| format!("'{}'", f.display()))
+            .collect();
+        std::fs::write(
+            dir.join("surgicalfs.toml"),
+            format!("[security]\nallowed_directories = [{}]\n", list.join(", ")),
+        )
+        .unwrap();
+    }
+
+    /// A shared state whose config sits in `dir`; `facts` is what its start recorded
+    /// (none: a state built without them, which reports the config's list as it was).
+    fn shared_with_folders(
+        dir: &std::path::Path,
+        facts: Option<crate::folders::StartFacts>,
+    ) -> Arc<SharedState> {
+        let cfg = crate::config::Config::from_directories(vec![txt(dir)]).unwrap();
+        let shared = Arc::new(SharedState::new(
+            &cfg,
+            Some(dir.join("surgicalfs.toml")),
+            None,
+        ));
+        if let Some(facts) = facts {
+            assert!(shared.folders.set(facts).is_ok());
+        }
+        shared
+    }
+
+    /// Send a request and read the answer as text.
+    async fn send(router: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let resp = router.clone().oneshot(request).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn folders_get(router: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let (status, text) = send(router, req(uri, Some(TOK), true)).await;
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn folders_post(
+        router: &Router,
+        body: serde_json::Value,
+    ) -> (StatusCode, String, serde_json::Value) {
+        let (status, text) = send(
+            router,
+            post_req("/admin/folders", Some(TOK), true, &body.to_string()),
+        )
+        .await;
+        let v = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        (status, text, v)
+    }
+
+    fn percent_encoded(s: &str) -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    /// B.5 "Without the bearer: 401 on all three": no bearer, a wrong one, or the
+    /// right one without the control header, never reaches the handler.
+    #[tokio::test]
+    async fn the_three_folder_routes_need_the_bearer_and_the_header() {
+        let router = app();
+        for (method, uri, body) in [
+            ("GET", "/admin/folders", ""),
+            (
+                "POST",
+                "/admin/folders",
+                r#"{"action":"check","folders":[]}"#,
+            ),
+            ("POST", "/admin/folders", r#"{"action":"config"}"#),
+            ("GET", "/admin/folders/list", ""),
+            ("GET", "/admin/folders/list?path=C%3A%5C", ""),
+        ] {
+            for (bearer, header, want) in [
+                (None, true, StatusCode::UNAUTHORIZED),
+                (None, false, StatusCode::UNAUTHORIZED),
+                (Some("wrong"), true, StatusCode::UNAUTHORIZED),
+                (Some(DASH_KEY), true, StatusCode::UNAUTHORIZED),
+                (Some(TOK), false, StatusCode::FORBIDDEN),
+            ] {
+                let mut b = Request::builder()
+                    .uri(uri)
+                    .method(method)
+                    .header("host", OWN_HOST)
+                    .header("content-type", "application/json");
+                if let Some(t) = bearer {
+                    b = b.header("authorization", format!("Bearer {t}"));
+                }
+                if header {
+                    b = b.header("x-surgicalfs-ctl", "1");
+                }
+                let (status, text) =
+                    send(&router, b.body(Body::from(body.to_string())).unwrap()).await;
+                assert_eq!(status, want, "{method} {uri} {bearer:?} {header}");
+                assert!(
+                    !text.contains("folders\""),
+                    "an answer without the bearer: {text}"
+                );
+            }
+        }
+        // A right bearer and header does reach them.
+        let (status, _) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = folders_get(&router, "/admin/folders/list").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// B.2: `GET` gives what the page reads; `check` saves nothing and answers what
+    /// `save` then writes; `save` answers as `GET` does, with the restart required
+    /// and the running list unchanged; `config` removes the file again.
+    #[tokio::test]
+    async fn folders_are_checked_saved_and_taken_back_through_the_routes() {
+        let dir = folders_dir("routes");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let file = list_file_of(&dir);
+        write_config_naming(&dir, &[&a]);
+        let facts = crate::folders::StartFacts::config_only(&[txt(&dir)]);
+        let router = folders_router(shared_with_folders(&dir, Some(facts)));
+
+        let (status, v) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["source"], "config");
+        assert_eq!(v["can_change"], true);
+        // The running folder holds the config file, and the answer says so.
+        assert_eq!(
+            v["running"],
+            json!([{"path": txt(&dir), "found": true, "holds": "config"}])
+        );
+        // The config file as it is now: readable, its one folder found.
+        assert_eq!(
+            v["config_now"],
+            json!({"readable": true, "problem": null, "folders": [{"path": txt(&a), "found": true}]})
+        );
+        assert_eq!(v["saved"], serde_json::Value::Null);
+        assert_eq!(v["restart_required"], false);
+        assert_eq!(v["max_entries"], 100);
+        assert!(v["protected"].as_array().unwrap().len() == 3, "{v}");
+
+        // check: the real paths in name order; nothing is written.
+        let (status, text, checked) = folders_post(
+            &router,
+            json!({"action": "check", "folders": [txt(&b), txt(&a)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(checked["folders"], json!([txt(&a), txt(&b)]));
+        assert_eq!(checked["dropped"], json!([]));
+        // (A folder in the temp folder may lie inside a profile's `AppData`: that is
+        // the one warning the throwaway folders can get.)
+        let real_warnings: Vec<&serde_json::Value> = checked["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["kind"] != "profile")
+            .collect();
+        assert!(real_warnings.is_empty(), "{checked}");
+        assert_eq!(checked["empty"], false);
+        assert!(!file.exists(), "check wrote nothing");
+
+        // save: what check answered is written, the running list is not touched.
+        let (status, text, saved) = folders_post(
+            &router,
+            json!({"action": "save", "folders": checked["folders"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(saved["saved"], checked["folders"]);
+        assert_eq!(saved["restart_required"], true);
+        assert_eq!(
+            saved["running"],
+            json!([{"path": txt(&dir), "found": true, "holds": "config"}])
+        );
+        assert_eq!(
+            saved["config_now"]["readable"], true,
+            "the save answers as GET does"
+        );
+        assert_eq!(
+            saved["source"], "config",
+            "this start's source does not change"
+        );
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(on_disk["version"], 1);
+        assert_eq!(on_disk["allowed_directories"], checked["folders"]);
+        let (_, again) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(again["saved"], checked["folders"]);
+
+        // config: back to the config file.
+        let (status, text, back) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(back["saved"], serde_json::Value::Null);
+        assert_eq!(back["restart_required"], false);
+        assert!(!file.exists());
+        // ... and again, with no file.
+        let (status, _, _) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B.1 / B.5: a refusal names its entry and its reason, writes nothing, and
+    /// leaves an old file as it was (400).
+    #[tokio::test]
+    async fn a_refused_list_names_its_entry_and_changes_nothing() {
+        let dir = folders_dir("refused");
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let file = list_file_of(&dir);
+        let router = folders_router(shared_with_folders(&dir, None));
+        let (status, _, _) =
+            folders_post(&router, json!({"action": "save", "folders": [txt(&a)]})).await;
+        assert_eq!(status, StatusCode::OK);
+        let before = std::fs::read(&file).unwrap();
+
+        let a_file = dir.join("f.txt");
+        std::fs::write(&a_file, "x").unwrap();
+        let exe = dunce::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let program_folder = exe.parent().unwrap().to_path_buf();
+        for (entry, word) in [
+            (txt(&dir), "config"),
+            (txt(&dir.join("gone")), "not found"),
+            (txt(&a_file), "not a folder"),
+            ("relative".to_string(), "full path"),
+            (txt(&program_folder), "program"),
+        ] {
+            for action in ["save", "check"] {
+                let (status, text, _) = folders_post(
+                    &router,
+                    json!({"action": action, "folders": [txt(&a), entry]}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{action} {entry}: {text}");
+                assert!(text.contains(&entry), "names its entry: {text}");
+                assert!(text.contains(word), "{entry}: {text}");
+            }
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "{entry}: the file changed"
+            );
+        }
+        // 101 entries.
+        let many: Vec<String> = vec![txt(&a); 101];
+        let (status, text, _) =
+            folders_post(&router, json!({"action": "save", "folders": many})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(text.contains("100"), "{text}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B.5 "A server started with folder arguments: `can_change` is false and a save
+    /// is refused"; `check` is no change and still answers.
+    #[tokio::test]
+    async fn folders_from_the_command_line_are_shown_and_cannot_be_changed() {
+        let dir = folders_dir("command-line");
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let facts = crate::folders::settle(true, &[txt(&a)], None);
+        let router = folders_router(shared_with_folders(&dir, Some(facts)));
+        let (_, v) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(v["source"], "command line");
+        assert_eq!(v["can_change"], false);
+        assert!(v["why_not"].as_str().unwrap().contains("command line"));
+        assert_eq!(
+            v["running"],
+            json!([{"path": txt(&a), "found": true, "holds": null}])
+        );
+        assert_eq!(v["config"], json!([]));
+        assert_eq!(v["config_now"], serde_json::Value::Null, "no config file");
+        for body in [
+            json!({"action": "save", "folders": [txt(&a)]}),
+            json!({"action": "config"}),
+        ] {
+            let (status, text, _) = folders_post(&router, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert!(text.contains("command line"), "{text}");
+        }
+        assert!(!list_file_of(&dir).exists());
+        let (status, _, checked) =
+            folders_post(&router, json!({"action": "check", "folders": [txt(&a)]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(checked["folders"], json!([txt(&a)]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.7.3 part B, after the review: "Back to the config file" is refused (409), and
+    /// removes nothing, while the server would not start from the config file as it is
+    /// on disk now: a folder of it is gone, or it cannot be read.
+    #[tokio::test]
+    async fn back_to_the_config_file_is_refused_while_the_server_would_not_start_from_it() {
+        let dir = folders_dir("config-refused");
+        let (a, gone) = (dir.join("a"), dir.join("gone"));
+        std::fs::create_dir_all(&a).unwrap();
+        write_config_naming(&dir, &[&a, &gone]);
+        let file = list_file_of(&dir);
+        let facts = crate::folders::StartFacts::config_only(&[txt(&a)]);
+        let router = folders_router(shared_with_folders(&dir, Some(facts)));
+        let (status, _, _) =
+            folders_post(&router, json!({"action": "save", "folders": [txt(&a)]})).await;
+        assert_eq!(status, StatusCode::OK);
+        let before = std::fs::read(&file).unwrap();
+
+        // A folder of the config file is gone: the answer says which, and `GET` shows it.
+        let (_, v) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(
+            v["config_now"],
+            json!({"readable": true, "problem": null, "folders": [
+                {"path": txt(&a), "found": true}, {"path": txt(&gone), "found": false}]})
+        );
+        let (status, text, _) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(
+            text.contains(&txt(&gone)) && !text.contains(&txt(&a)),
+            "{text}"
+        );
+        assert!(text.contains("config file"), "{text}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was removed");
+
+        // The config file cannot be read now (and its text is not repeated).
+        std::fs::write(
+            dir.join("surgicalfs.toml"),
+            "[security\nsecret = \"hunter2-SECRET\" oops",
+        )
+        .unwrap();
+        let (_, v) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(v["config_now"]["readable"], false);
+        assert!(v["config_now"]["problem"].is_string());
+        assert_eq!(v["config_now"]["folders"], json!([]));
+        let (status, text, _) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // An empty list is no config to go back to either.
+        std::fs::write(
+            dir.join("surgicalfs.toml"),
+            "[security]\nallowed_directories = []\n",
+        )
+        .unwrap();
+        let (status, _, _) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // The config file is good again: the way back is open.
+        write_config_naming(&dir, &[&a]);
+        let (status, text, back) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(back["saved"], serde_json::Value::Null);
+        assert_eq!(back["config_now"]["readable"], true);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.7.3 part B, after the review: `save` writes only what `check` answered. A list
+    /// whose own check does not give the same folders back (another order, a spelling,
+    /// a folder swapped for a link since it was checked) is a 409 and writes nothing.
+    #[tokio::test]
+    async fn save_refuses_folders_that_are_not_as_they_were_checked() {
+        let dir = folders_dir("save-409");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let file = list_file_of(&dir);
+        let router = folders_router(shared_with_folders(&dir, None));
+        let said = "The folders are not as they were checked. Check the list again.";
+        for bad in [
+            json!([txt(&b), txt(&a)]),
+            json!([format!("{}{}", txt(&a), std::path::MAIN_SEPARATOR), txt(&b)]),
+        ] {
+            let (status, text, _) =
+                folders_post(&router, json!({"action": "save", "folders": bad})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{bad}: {text}");
+            assert_eq!(text, said);
+            assert!(!file.exists(), "nothing was written");
+        }
+        // The same entries, as check answered them, are saved.
+        let (_, _, checked) = folders_post(
+            &router,
+            json!({"action": "check", "folders": [txt(&b), txt(&a)]}),
+        )
+        .await;
+        let (status, text, _) = folders_post(
+            &router,
+            json!({"action": "save", "folders": checked["folders"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        // A folder swapped for a link between check and save: not written.
+        let data = dir.join("data");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let (_, _, confirmed) =
+            folders_post(&router, json!({"action": "check", "folders": [txt(&data)]})).await;
+        let before = std::fs::read(&file).unwrap();
+        std::fs::remove_dir(&data).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&other, &data).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&data)
+                .arg(&other)
+                .output()
+                .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&other, &data).is_ok();
+        if linked {
+            let (status, text, _) = folders_post(
+                &router,
+                json!({"action": "save", "folders": confirmed["folders"]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert_eq!(text, said);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "the file is as it was"
+            );
+        } else {
+            // Straight to the error stream, which the test harness does not hold back:
+            // a case that was not run is seen in an ordinary run.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOTE (skipped) the swap: this system will not make a link here"
+            );
+        }
+        let _ = std::fs::remove_dir(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.7.3 part B, after the review: at most two listings run at once; a third is a
+    /// 429 with a sentence. The two places are taken here by hand, as two listings in
+    /// the middle of their work would hold them; they come back when a call ends.
+    #[tokio::test]
+    async fn a_third_listing_at_once_is_refused_with_429() {
+        let dir = folders_dir("list-gate");
+        let shared = shared_with_folders(&dir, None);
+        let router = folders_router(shared.clone());
+        let uri = format!("/admin/folders/list?path={}", percent_encoded(&txt(&dir)));
+        assert_eq!(crate::shared::FOLDER_LISTINGS_AT_ONCE, 2);
+        // Two listings under way.
+        let held = shared
+            .folders_list_gate
+            .clone()
+            .try_acquire_many_owned(2)
+            .unwrap();
+        let (status, text) = send(&router, req(&uri, Some(TOK), true)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert!(
+            text.contains("listings") && text.contains("try again"),
+            "{text}"
+        );
+        // One of them ends: there is room for one more.
+        drop(held);
+        let one = shared
+            .folders_list_gate
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let (status, _) = send(&router, req(&uri, Some(TOK), true)).await;
+        assert_eq!(status, StatusCode::OK, "one free place is enough");
+        // The place a call took is given back when it ends, answers and refusals alike.
+        let (status, _) = send(
+            &router,
+            req("/admin/folders/list?path=relative", Some(TOK), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        drop(one);
+        assert_eq!(shared.folders_list_gate.available_permits(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server with no config file has nowhere to keep the list: a change says so.
+    #[tokio::test]
+    async fn without_a_config_file_a_change_says_there_is_nowhere_to_keep_it() {
+        let router = app();
+        let (status, v) = folders_get(&router, "/admin/folders").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["source"], "config");
+        let (status, text, _) =
+            folders_post(&router, json!({"action": "save", "folders": []})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("private folder"), "{text}");
+        let (status, _, _) = folders_post(&router, json!({"action": "config"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// A request that is not understood is a 400 (or the extractor's own 4xx), never
+    /// a failure inside.
+    #[tokio::test]
+    async fn folder_requests_that_are_not_understood_are_refused() {
+        let router = app();
+        for body in [
+            json!({"action": "no-such-action"}),
+            json!({"action": "check"}),
+            json!({"action": "save"}),
+            json!({"action": "save", "folders": "C:\\x"}),
+            json!({"folders": []}),
+        ] {
+            let (status, text, _) = folders_post(&router, body.clone()).await;
+            assert!(
+                status.is_client_error() && status != StatusCode::UNAUTHORIZED,
+                "{body}: {status} {text}"
+            );
+        }
+        let (status, _) = send(
+            &router,
+            post_req("/admin/folders", Some(TOK), true, "not json"),
+        )
+        .await;
+        assert!(status.is_client_error());
+    }
+
+    /// B.2 third route: folders only, in name order; no path gives the drives; a path
+    /// that is no full path, holds a `..`, or names another computer is a 400.
+    #[tokio::test]
+    async fn the_list_route_lists_folders_and_refuses_what_it_must() {
+        let dir = folders_dir("list");
+        for d in ["y", "x"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let router = app();
+        let uri = format!("/admin/folders/list?path={}", percent_encoded(&txt(&dir)));
+        let (status, v) = folders_get(&router, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["path"], txt(&dir));
+        assert_eq!(
+            v["folders"],
+            json!([
+                {"name": "x", "path": txt(&dir.join("x")), "link": false, "target": null, "leaves": false, "can_add": false},
+                {"name": "y", "path": txt(&dir.join("y")), "link": false, "target": null, "leaves": false, "can_add": false},
+            ])
+        );
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["skipped"], 0);
+        assert_eq!(v["unreadable"], serde_json::Value::Null);
+
+        let (status, v) = folders_get(&router, "/admin/folders/list").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["path"], serde_json::Value::Null);
+        assert!(!v["folders"].as_array().unwrap().is_empty());
+
+        // A folder that is not there answers with a sentence, not an error.
+        let gone = format!(
+            "/admin/folders/list?path={}",
+            percent_encoded(&txt(&dir.join("gone")))
+        );
+        let (status, v) = folders_get(&router, &gone).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["unreadable"].is_string());
+        assert_eq!(v["folders"], json!([]));
+
+        let mut refused = vec![
+            "relative".to_string(),
+            format!("{}{}..", txt(&dir), std::path::MAIN_SEPARATOR),
+            "%00".to_string(),
+            String::new(),
+        ];
+        if cfg!(windows) {
+            refused.push(r"\\127.0.0.1\sfs-no-share\x".to_string());
+            refused.push(r"\\.\pipe\sfs-no-pipe".to_string());
+        }
+        for p in refused {
+            let uri = format!(
+                "/admin/folders/list?path={}",
+                if p == "%00" {
+                    p.clone()
+                } else {
+                    percent_encoded(&p)
+                }
+            );
+            let (status, text) = send(&router, req(&uri, Some(TOK), true)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{p:?}: {text}");
+            assert!(!text.is_empty());
+        }
+        if cfg!(windows) {
+            let uri = format!(
+                "/admin/folders/list?path={}",
+                percent_encoded(r"\\127.0.0.1\sfs-no-share\x")
+            );
+            let (_, text) = send(&router, req(&uri, Some(TOK), true)).await;
+            assert!(text.contains("another computer"), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

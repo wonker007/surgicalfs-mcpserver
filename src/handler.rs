@@ -26,7 +26,163 @@ use rmcp::{
 };
 use serde_json::Value;
 
+use crate::config::Origin;
 use crate::server;
+
+/// The protocol versions this server speaks, newest first.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The answer to a request that names a protocol version later than the newest
+/// one above, and to `server/discover` (see `version_gate_refuses`). Plain text on
+/// purpose (see `mcp_handler`).
+const UNSUPPORTED_VERSION_BODY: &str = "Unsupported MCP protocol version. This server speaks 2025-11-25 and earlier and expects an initialize request.";
+
+/// Whether `value` has the form of a date (`YYYY-MM-DD`, ten characters) and is
+/// later than the newest version this server speaks. Dates of this form compare
+/// as text.
+fn is_newer_than_supported(value: &str) -> bool {
+    let has_date_form = value.len() == 10
+        && value.bytes().enumerate().all(|(i, c)| match i {
+            4 | 7 => c == b'-',
+            _ => c.is_ascii_digit(),
+        });
+    has_date_form && value > SUPPORTED_PROTOCOL_VERSIONS[0]
+}
+
+/// Whether the version gate answers this request with the plain-text 400.
+///
+/// - `initialize` never: a client that falls back to it after the gate's answer may
+///   still send the newer version in `MCP-Protocol-Version`, and `initialize` names
+///   a version this server speaks.
+/// - `server/discover` always, with or without the header: it is the first request of
+///   the newer revision of the protocol, and a client that speaks both ways must be
+///   sent back to `initialize`.
+/// - Everything else (also a body that is no JSON, whose method is not known): when
+///   the header names a version LATER than the newest one spoken here. That is an
+///   exception to the specification, which wants a 400 for any unsupported version:
+///   it is made only for a later version, so that no client that works now (a missing
+///   header, an older or unknown older version, text that is no date) stops working.
+fn version_gate_refuses(headers: &HeaderMap, method: Option<&str>) -> bool {
+    match method {
+        Some("initialize") => false,
+        Some("server/discover") => true,
+        _ => headers
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_newer_than_supported),
+    }
+}
+
+/// The answer to a request from a web page that this server does not know, or that
+/// does not say its body is JSON. Plain text, and the same words for both: it says
+/// nothing about which origins are allowed or what else was wrong.
+const ORIGIN_REFUSED_BODY: &str = "Origin not allowed.";
+
+/// Whether a request that names `origin` in its `Origin` header may reach a server
+/// that asks for no credential. A browser puts `Origin` on every POST that a page
+/// sends, and says there which site the page is from; a program that is not a
+/// browser sends none. The origin must be exactly one of:
+///
+/// - a loopback origin (`http` or `https`; host `127.0.0.1`, `localhost` or `[::1]`;
+///   any port): a page served from this computer;
+/// - `public_origin`: the public address the server started with (the origin of the
+///   issuer, which can come from the dashboard's settings and not only from
+///   `[oauth] issuer`);
+/// - an entry of `extra` (`[server] allowed_origins`).
+///
+/// Compared as text, after the scheme and the host are put in lower case: no
+/// resolving, no looking up, no part of a name that only starts like another
+/// (`localhost.example.com` is not `localhost`). `null`, an empty value, a value
+/// with a path or anything else that is not `scheme://host[:port]` is not allowed.
+/// A server that asks for a token or a sign-in does not call this.
+fn origin_allowed(origin: &str, public_origin: Option<&str>, extra: &[String]) -> bool {
+    let Some(origin) = Origin::parse(origin) else {
+        return false;
+    };
+    if origin.is_loopback() {
+        return true;
+    }
+    // An entry that is no origin allows nothing (`Config::load` refuses one, so
+    // this holds only for a config made in code).
+    let same = |entry: &str| Origin::parse(entry).is_some_and(|o| o == origin);
+    public_origin.is_some_and(same) || extra.iter().any(|e| same(e))
+}
+
+/// The origins `origin_allowed` is held to, worked out once at start-up: the origin
+/// of the configured issuer (the server's own public address) when there is one,
+/// and `[server] allowed_origins`. Both are kept in their one fixed form.
+#[derive(Clone, Debug, Default)]
+pub struct AllowedOrigins {
+    public: Option<String>,
+    extra: Vec<String>,
+}
+
+impl AllowedOrigins {
+    /// `public_origin`: the issuer, or `None` when none is configured (or it is no
+    /// origin). `extra`: `[server] allowed_origins`. A value that is no origin is
+    /// left out, with a warning (`Config::load` has refused such an entry already).
+    pub fn new(public_origin: Option<&str>, extra: &[String]) -> Self {
+        let fixed = |text: &str| Origin::parse(text).map(|o| o.to_string());
+        let public = public_origin.and_then(fixed);
+        let extra = extra
+            .iter()
+            .filter_map(|e| {
+                let kept = fixed(e);
+                if kept.is_none() {
+                    tracing::warn!(
+                        "[server] allowed_origins: an entry is not an origin and is left out"
+                    );
+                }
+                kept
+            })
+            .collect();
+        Self { public, extra }
+    }
+
+    /// Whether a request that names `origin` in its `Origin` header comes from a
+    /// site this server knows (`origin_allowed`).
+    pub fn allows(&self, origin: &str) -> bool {
+        origin_allowed(origin, self.public.as_deref(), &self.extra)
+    }
+
+    /// Whether a request with these headers may reach a server that asks for no
+    /// credential. A request with no `Origin` header is a program, not a web page,
+    /// and is not looked at. One that has an `Origin` must have every `Origin`
+    /// header allowed (a value that is not text counts as not allowed) AND say that
+    /// its body is JSON (`application/json`).
+    ///
+    /// The second rule is what keeps out a page served from this computer: its
+    /// origin is a loopback one, which is allowed, and a browser sends a
+    /// `text/plain` or form body from any page without asking anyone, for this
+    /// server reads such a body as JSON all the same. A browser sends
+    /// `application/json` from another origin only after a preflight, and this
+    /// server never grants one (`OPTIONS /mcp` is 405).
+    fn allows_request(&self, headers: &HeaderMap) -> bool {
+        let mut origins = headers.get_all(header::ORIGIN).iter().peekable();
+        if origins.peek().is_none() {
+            return true;
+        }
+        origins.all(|value| value.to_str().is_ok_and(|origin| self.allows(origin)))
+            && has_json_content_type(headers)
+    }
+}
+
+/// Whether the request says its body is JSON: it has a `Content-Type` and every
+/// `Content-Type` it has is `application/json` (the media type, in any letter case;
+/// parameters such as `; charset=utf-8` may follow). Nothing that only looks like it
+/// (`application/jsonx`, `application/problem+json`, `text/json`).
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter().peekable();
+    types.peek().is_some()
+        && types.all(|value| {
+            value.to_str().is_ok_and(|text| {
+                text.split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            })
+        })
+}
 
 /// Shared state for the stateless `/mcp` handler.
 #[derive(Clone)]
@@ -41,13 +197,16 @@ pub struct AppState {
     /// requires a valid OAuth access token — OR the static `auth_token` when one
     /// is configured (so header-capable clients keep working).
     pub oauth_guard: Option<std::sync::Arc<crate::oauth::full::FullState>>,
+    /// Which web pages may reach `/mcp` when no token and no sign-in is asked for.
+    pub allowed_origins: std::sync::Arc<AllowedOrigins>,
 }
 
 /// Data-plane access log (middleware on the `/mcp` + `/health` router). One
 /// `target: "access"` line per HTTP request with ONLY request metadata: method,
 /// path, status, latency, client IP (`CF-Connecting-IP`, set by the tunnel),
-/// user-agent, `Accept`, `MCP-Protocol-Version`, and whether an `Authorization`
-/// header was present (never its value). No bodies, query strings, or arguments.
+/// user-agent, `Accept`, `MCP-Protocol-Version`, `Origin` (so that an operator sees
+/// which web page was turned away), and whether an `Authorization` header was
+/// present (never its value). No bodies, query strings, or arguments.
 /// Exists so connector failures (e.g. OAuth discovery probes 404ing) are visible
 /// by path instead of only as cloudflared status-code counts.
 pub async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -56,7 +215,7 @@ pub async fn access_log(req: axum::extract::Request, next: axum::middleware::Nex
     let path = req.uri().path().to_string();
     // Extract owned copies in a block so no borrow of `req` (whose body is
     // `!Sync`) lives across the `.await` — the future must stay `Send`.
-    let (client_ip, user_agent, accept, protocol_version, has_auth) = {
+    let (client_ip, user_agent, accept, protocol_version, origin, has_auth) = {
         let headers = req.headers();
         let hdr = |name: &str| {
             headers
@@ -72,6 +231,7 @@ pub async fn access_log(req: axum::extract::Request, next: axum::middleware::Nex
             hdr("user-agent"),
             hdr("accept"),
             hdr("mcp-protocol-version"),
+            hdr("origin"),
             headers.contains_key(header::AUTHORIZATION),
         )
     };
@@ -88,6 +248,7 @@ pub async fn access_log(req: axum::extract::Request, next: axum::middleware::Nex
         user_agent = user_agent.as_str(),
         accept = accept.as_str(),
         mcp_protocol_version = protocol_version.as_str(),
+        origin = origin.as_str(),
         has_auth,
         "http request"
     );
@@ -100,10 +261,19 @@ fn bearer_ok(configured_token: &str, auth_header: Option<&str>) -> bool {
     if configured_token.is_empty() {
         return true;
     }
-    match auth_header.and_then(|v| v.strip_prefix("Bearer ")) {
+    match auth_header.and_then(bearer_value) {
         Some(token) => constant_time_eq(token.as_bytes(), configured_token.as_bytes()),
         None => false,
     }
+}
+
+/// What follows `Bearer ` in an `Authorization` header, or `None` when the header
+/// is not of that form. The name of the scheme is not case-sensitive in HTTP
+/// (`bearer` and `BEARER` are the same scheme); exactly one space follows it, and
+/// the rest, as it is, is the token.
+fn bearer_value(header_value: &str) -> Option<&str> {
+    let (scheme, token) = header_value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
 /// Best-effort constant-time byte comparison for the bearer token: no early exit
@@ -118,14 +288,70 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
             == 0
 }
 
+/// An answer that carries no body (HTTP 202), for what needs none: a notification
+/// and a reply that the client posts.
+fn accepted() -> Response {
+    (StatusCode::ACCEPTED, "").into_response()
+}
+
 /// Stateless JSON-RPC-over-HTTP entry point for `/mcp`.
 pub async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    // Auth is checked inline (not via middleware) to avoid the axum state-type
-    // conflict between a `State<String>` middleware and a `State<AppState>` route.
+    // The order: where the request comes from, then the version gate, then the
+    // sign-in check, then the rest of the body.
+    //
+    // 1. Where it comes from. Where NO credential is asked for (no access token is
+    //    set, and sign-in is not required), nothing asks a caller who it is, so any
+    //    web page that can reach this address could send tool calls. A browser says
+    //    which site a page is from in `Origin` (a program that is not a browser
+    //    sends none); a request from a site this server does not know, or one that
+    //    does not say its body is JSON, is refused before anything of it is read
+    //    (`AllowedOrigins::allows_request` has the reasons). Where a token or a
+    //    sign-in IS asked for, `Origin` is not looked at: a web page cannot know the
+    //    credential, so the check would add nothing, and it must not get in the way
+    //    of a client that sends an `Origin` of its own. An exception to the
+    //    specification's wording, made for that reason.
+    let no_credential = state.oauth_guard.is_none() && state.auth_token.is_empty();
+    if no_credential && !state.allowed_origins.allows_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain")],
+            ORIGIN_REFUSED_BODY,
+        )
+            .into_response();
+    }
+
+    // The body is parsed once, here, and the same value is used below: the version
+    // gate needs the method, and it comes before the sign-in check. The body is at
+    // most 1 MiB (the route's limit) and is in memory already. A body that is no
+    // JSON is answered as before, after the sign-in check.
+    let parsed = serde_json::from_str::<Value>(&body);
+    let named_method = parsed
+        .as_ref()
+        .ok()
+        .and_then(|r| r.get("method"))
+        .and_then(Value::as_str);
+
+    // 2. The version gate. A client that speaks the newer revision of the protocol
+    //    (2026-07-28 and later has no `initialize`) tries its own way first, naming
+    //    that version in `MCP-Protocol-Version` or asking `server/discover`, and
+    //    falls back to `initialize` only when the answer is HTTP 400 whose body is
+    //    NOT one of the new JSON-RPC errors. So the answer is plain text, which is
+    //    what makes such a client move on.
+    if version_gate_refuses(&headers, named_method) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain")],
+            UNSUPPORTED_VERSION_BODY,
+        )
+            .into_response();
+    }
+
+    // 3. Sign-in. Checked inline (not via middleware) to avoid the axum state-type
+    //    conflict between a `State<String>` middleware and a `State<AppState>` route.
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     match &state.oauth_guard {
         Some(guard) => {
@@ -149,7 +375,8 @@ pub async fn mcp_handler(
         }
     }
 
-    let request: Value = match serde_json::from_str(&body) {
+    // 4. The body.
+    let request: Value = match parsed {
         Ok(v) => v,
         Err(e) => return json_rpc_error(None, -32700, &format!("Parse error: {e}")),
     };
@@ -157,6 +384,12 @@ pub async fn mcp_handler(
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+    // A reply that the client posts (to a request this server never makes, but a
+    // client may answer anyway): no method, and a result or an error.
+    let is_client_reply = request.get("method").is_none()
+        && (request.get("result").is_some() || request.get("error").is_some());
+    // A notification: a method and no id, whatever the method.
+    let is_notification = request.get("method").is_some_and(Value::is_string) && id.is_none();
 
     // JSON-RPC method + (initialize only) the client's protocol version and name.
     // Never logs params beyond these — tool arguments stay out of the log. Values
@@ -178,9 +411,15 @@ pub async fn mcp_handler(
         tracing::info!(target: "access", rpc_method = rpc_method.as_str(), "rpc");
     }
 
+    if is_client_reply || is_notification {
+        return accepted();
+    }
+
     match method {
         "initialize" => handle_initialize(&state, id, &params),
-        "notifications/initialized" => (StatusCode::ACCEPTED, "").into_response(),
+        // As before, also from a client that gives it an id.
+        "notifications/initialized" => accepted(),
+        "ping" => json_rpc_response(id, serde_json::json!({})),
         "tools/list" => handle_list_tools(&state, id).await,
         "tools/call" => handle_call_tool(&state, id, params).await,
         other => json_rpc_error(id, -32601, &format!("Method not found: {other}")),
@@ -189,20 +428,25 @@ pub async fn mcp_handler(
 
 /// `initialize` — `get_info()` (= `InitializeResult`) needs no context.
 ///
-/// We echo the client's requested `protocolVersion` when present. The MCP spec
-/// says the server responds with the same version it will use, and the rmcp
-/// `serve()` path (used by the old transport) negotiated this — a client pinned
-/// to an older version may reject the server's newer default from `get_info()`.
+/// The answer names the protocol version the server will use: the one the client
+/// asked for when the server speaks it (`SUPPORTED_PROTOCOL_VERSIONS`), otherwise
+/// the newest one it speaks, as the specification says. A client pinned to an
+/// older version gets that version back.
 fn handle_initialize(state: &AppState, id: Option<Value>, params: &Value) -> Response {
     let mut info = match serde_json::to_value(state.server.get_info()) {
         Ok(v) => v,
         Err(e) => return json_rpc_error(id, -32603, &format!("internal error: {e}")),
     };
-    if let (Some(pv), Some(obj)) = (
-        params.get("protocolVersion").and_then(|v| v.as_str()),
-        info.as_object_mut(),
-    ) {
-        obj.insert("protocolVersion".to_string(), Value::String(pv.to_string()));
+    let version = params
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert(
+            "protocolVersion".to_string(),
+            Value::String(version.to_string()),
+        );
     }
     json_rpc_response(id, info)
 }
@@ -356,6 +600,7 @@ fn sse_json_rpc_response(id: Option<Value>, result: Value) -> Response {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use serde_json::json;
 
     fn header_map(auth: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -389,6 +634,7 @@ mod tests {
             peer,
             auth_token: auth_token.to_string(),
             oauth_guard: None,
+            allowed_origins: std::sync::Arc::new(AllowedOrigins::default()),
         };
         (state, rs)
     }
@@ -504,6 +750,11 @@ mod tests {
             call(&state, Some("Bearer static-secret"), body).await.0,
             StatusCode::OK
         );
+        // The static token's check does not go by the letter case of the scheme word.
+        assert_eq!(
+            call(&state, Some("bearer static-secret"), body).await.0,
+            StatusCode::OK
+        );
         assert_eq!(
             call(&state, Some(&format!("Bearer {good}")), body).await.0,
             StatusCode::OK
@@ -529,7 +780,28 @@ mod tests {
         assert!(bearer_ok("secret", Some("Bearer secret")));
         assert!(!bearer_ok("secret", None));
         assert!(!bearer_ok("secret", Some("Bearer wrong")));
-        assert!(!bearer_ok("secret", Some("secret"))); // missing "Bearer " scheme
+        // Missing "Bearer " scheme.
+        assert!(!bearer_ok("secret", Some("secret")));
+        // The scheme's name is not case-sensitive (HTTP); one space follows it.
+        for word in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+            assert!(
+                bearer_ok("secret", Some(&format!("{word} secret"))),
+                "{word}"
+            );
+            assert!(
+                !bearer_ok("secret", Some(&format!("{word} wrong"))),
+                "{word}"
+            );
+            assert!(
+                !bearer_ok("secret", Some(&format!("{word}  secret"))),
+                "{word}"
+            );
+            assert!(
+                !bearer_ok("secret", Some(&format!("{word}secret"))),
+                "{word}"
+            );
+        }
+        assert!(!bearer_ok("secret", Some("Basic secret")));
     }
 
     #[test]
@@ -622,6 +894,400 @@ mod tests {
         let (st, v) = call(&state, Some("Bearer s3cret"), list).await;
         assert_eq!(st, StatusCode::OK);
         assert!(v["result"]["tools"].is_array());
+    }
+
+    // ── 0.7.2: protocol answers ──
+
+    /// Like `call`, but with the headers of the test's choosing, and the raw answer:
+    /// status, `Content-Type` and body text.
+    async fn call_raw(
+        state: &AppState,
+        headers: HeaderMap,
+        body: &str,
+    ) -> (StatusCode, Option<String>, String) {
+        let resp = mcp_handler(State(state.clone()), headers, body.to_string()).await;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn with_version(version: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("mcp-protocol-version", version.parse().unwrap());
+        h
+    }
+
+    /// Point 1: `ping` is answered with an empty result, for any kind of id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ping_is_answered_with_an_empty_result() {
+        let (state, _rs) = build_state("").await;
+        for (id, body) in [
+            (json!(7), r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#),
+            (
+                json!("abc"),
+                r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#,
+            ),
+            (
+                json!(0),
+                r#"{"jsonrpc":"2.0","id":0,"method":"ping","params":{}}"#,
+            ),
+        ] {
+            let (st, v) = call(&state, None, body).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v["result"], json!({}), "{body}");
+            assert_eq!(v["id"], id);
+            assert!(v.get("error").is_none(), "{v}");
+        }
+        // It is not a way round the sign-in check.
+        let (state, _rs) = build_state("s3cret").await;
+        let (st, _) = call(&state, None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Point 2: a notification, whatever its method, and a reply that the client
+    /// posts, get 202 and no body. A request with an id is still answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notifications_and_client_replies_get_202_and_no_body() {
+        let (state, _rs) = build_state("").await;
+        for body in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"x"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":1}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/made_up"}"#,
+            // Any method without an id is a notification, also one that would be a request.
+            r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+            // A reply posted by the client (to a request the server made).
+            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":"s-1","result":{"roots":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"no"}}"#,
+        ] {
+            let (st, _ct, text) = call_raw(&state, HeaderMap::new(), body).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+            assert!(text.is_empty(), "{body}: {text}");
+        }
+        // A request is a request when it has an id (also the id `null`, as before).
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"made_up"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"made_up"}"#,
+        ] {
+            let (st, v) = call(&state, None, body).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(v["error"]["code"], -32601, "{body}");
+        }
+        // No method and no result or error: as before, an error answer.
+        let (st, v) = call(&state, None, r#"{"jsonrpc":"2.0","id":4}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["error"]["code"], -32601);
+        // The sign-in check still comes first.
+        let (state, _rs) = build_state("s3cret").await;
+        let (st, _, _) = call_raw(
+            &state,
+            HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Point 3: `initialize` names the version it will use: the one asked for when
+    /// the server speaks it, otherwise the newest it speaks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialize_names_a_version_the_server_speaks() {
+        let (state, _rs) = build_state("").await;
+        let init = |params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{params}}}"#)
+        };
+        for asked in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            let (_st, v) = call(
+                &state,
+                None,
+                &init(&format!(r#"{{"protocolVersion":"{asked}"}}"#)),
+            )
+            .await;
+            assert_eq!(v["result"]["protocolVersion"], asked);
+        }
+        for params in [
+            r#"{"protocolVersion":"2099-01-01"}"#,
+            r#"{"protocolVersion":"2026-07-28"}"#,
+            r#"{"protocolVersion":"2024-01-01"}"#,
+            r#"{"protocolVersion":"banana"}"#,
+            r#"{"protocolVersion":""}"#,
+            r#"{"protocolVersion":20251125}"#,
+            r#"{"protocolVersion":null}"#,
+            r#"{}"#,
+            r#"null"#,
+        ] {
+            let (_st, v) = call(&state, None, &init(params)).await;
+            assert_eq!(v["result"]["protocolVersion"], "2025-11-25", "{params}");
+            assert!(v["result"]["capabilities"]["tools"].is_object(), "{params}");
+        }
+        let (_st, v) = call(
+            &state,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        )
+        .await;
+        assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    /// Point 4: a request that names a protocol version later than the newest the
+    /// server speaks gets HTTP 400 with a plain-text body (a client that speaks both
+    /// ways takes that as "no such server, use initialize"). Anything else changes
+    /// nothing. The check comes before the sign-in check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_protocol_version_gets_a_plain_text_400() {
+        let (state, _rs) = build_state("").await;
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let body = "Unsupported MCP protocol version. This server speaks 2025-11-25 and earlier and expects an initialize request.";
+        for newer in [
+            "2026-07-28",
+            "2025-11-26",
+            "2025-12-01",
+            "2026-01-01",
+            "2099-12-31",
+        ] {
+            let (st, ct, text) = call_raw(&state, with_version(newer), list).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{newer}");
+            assert_eq!(ct.as_deref(), Some("text/plain"), "{newer}");
+            assert_eq!(text, body, "{newer}");
+            assert!(serde_json::from_str::<Value>(&text).is_err());
+        }
+        // Whatever the body (but `initialize`, which the gate never refuses, see
+        // `initialize_is_never_sent_away_by_the_version_gate`): the header decides.
+        let (st, _, text) = call_raw(&state, with_version("2026-07-28"), "not json").await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, body));
+        let (st, _, text) = call_raw(&state, with_version("2026-07-28"), "").await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, body));
+        let (st, _, text) = call_raw(
+            &state,
+            with_version("2026-07-28"),
+            r#"{"jsonrpc":"2.0","id":1,"method":"made_up"}"#,
+        )
+        .await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, body));
+
+        // Not a newer version, or not a date: as today.
+        for same_as_today in [
+            "2025-11-25",
+            "2025-06-18",
+            "2025-03-26",
+            "2024-11-05",
+            "2020-01-01",
+            "2025-11-24",
+            "",
+            "abc",
+            "latest",
+            "2026-07-2",
+            "2026-07-288",
+            "2026-07-28 ",
+            "2026/07/28",
+            "2026-7-28",
+            "202X-07-28",
+            "20260728",
+            "2026-07-28T00:00",
+        ] {
+            let (st, _, text) = call_raw(&state, with_version(same_as_today), list).await;
+            assert_eq!(st, StatusCode::OK, "{same_as_today:?}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert!(v["result"]["tools"].is_array(), "{same_as_today:?}");
+        }
+        // A header that is not text at all counts as no header.
+        let mut odd = HeaderMap::new();
+        odd.insert(
+            "mcp-protocol-version",
+            axum::http::HeaderValue::from_bytes(&[0xe2, 0x80, 0x93]).unwrap(),
+        );
+        let (st, _, _) = call_raw(&state, odd, list).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // The check comes first: no bearer is asked for.
+        let (guarded, _rs2) = build_state("s3cret").await;
+        let (st, ct, text) = call_raw(&guarded, with_version("2026-07-28"), list).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(ct.as_deref(), Some("text/plain"));
+        assert_eq!(text, body);
+        let (st, _, _) = call_raw(&guarded, with_version("2025-11-25"), list).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The newest version the gate lets through is the newest the server names.
+    #[test]
+    fn the_gate_and_initialize_agree_on_the_newest_version() {
+        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS[0], "2025-11-25");
+        assert!(UNSUPPORTED_VERSION_BODY.contains(SUPPORTED_PROTOCOL_VERSIONS[0]));
+        let mut newest_first = SUPPORTED_PROTOCOL_VERSIONS.to_vec();
+        newest_first.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(newest_first, SUPPORTED_PROTOCOL_VERSIONS);
+        for v in SUPPORTED_PROTOCOL_VERSIONS {
+            assert!(!is_newer_than_supported(v));
+        }
+        assert!(is_newer_than_supported("2025-11-26"));
+        assert!(!is_newer_than_supported("2025-11-2"));
+        assert!(!is_newer_than_supported("9999-99-9x"));
+    }
+
+    /// Point 5: the server says who it is, and its own version, in `initialize`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialize_gives_the_servers_own_name_and_version() {
+        let (state, _rs) = build_state("").await;
+        let (_st, v) = call(
+            &state,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+        .await;
+        assert_eq!(v["result"]["serverInfo"]["name"], "surgicalfs-mcp");
+        assert_eq!(v["result"]["serverInfo"]["title"], "SurgicalFS");
+        assert_eq!(
+            v["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(!v["result"]["serverInfo"].to_string().contains("rmcp"));
+    }
+
+    // ── 0.7.2: tools over HTTP ──
+
+    /// What a client sees: every tool has annotations and a schema of single types.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_list_over_http_carries_annotations_and_plain_schemas() {
+        let (state, _rs) = build_state("").await;
+        let (_st, v) = call(
+            &state,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        let tools = v["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 50);
+        for t in tools {
+            assert!(t["annotations"]["readOnlyHint"].is_boolean(), "{t}");
+            assert!(t["inputSchema"].get("$schema").is_none(), "{t}");
+            assert!(t["inputSchema"].get("title").is_none(), "{t}");
+        }
+        let head = tools.iter().find(|t| t["name"] == "file_head").unwrap();
+        assert_eq!(
+            head["inputSchema"]["properties"]["lines"]["type"],
+            "integer"
+        );
+        assert_eq!(head["annotations"]["readOnlyHint"], true);
+        let write = tools.iter().find(|t| t["name"] == "file_write").unwrap();
+        assert_eq!(write["annotations"]["readOnlyHint"], false);
+        assert_eq!(write["annotations"]["destructiveHint"], true);
+    }
+
+    fn head_text(v: &Value) -> String {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Point 8: a whole number sent as `3.0` or as text is the same call as `3`;
+    /// `3.7` is refused as before; a flag and a list sent as text work; a text
+    /// parameter is never changed, also when it reads like a number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn arguments_of_the_wrong_but_clear_type_are_accepted() {
+        let (state, _rs) = build_state("").await;
+        let path = tmp_file("coerce", "txt");
+        std::fs::write(&path, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let head = |lines: Value| {
+            let state = state.clone();
+            let p = p.clone();
+            async move {
+                call(
+                    &state,
+                    None,
+                    &tools_call("file_head", json!({"path": p, "lines": lines})),
+                )
+                .await
+                .1
+            }
+        };
+        let plain = head(json!(3)).await;
+        let plain_text = head_text(&plain);
+        assert!(plain_text.contains("three") && !plain_text.contains("four"));
+        for sent in [json!(3.0), json!("3"), json!(3e0)] {
+            let v = head(sent.clone()).await;
+            assert_eq!(head_text(&v), plain_text, "lines: {sent}");
+        }
+        // Over the wire as text too: the number is written as `3.0` in the body.
+        let (_st, v) = call(
+            &state,
+            None,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"file_head","arguments":{{"path":{},"lines":3.0}}}}}}"#,
+                serde_json::to_string(&p).unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(head_text(&v), plain_text);
+        // 3.7 is refused as before: an error answer, not a changed number.
+        let v = head(json!(3.7)).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let v = head(json!("3.7")).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let v = head(json!("three")).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+
+        // A flag as text.
+        let target = tmp_file("coerce-write", "txt");
+        std::fs::write(&target, "old").unwrap();
+        let t = target.to_string_lossy().to_string();
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "file_write",
+                json!({"path": t, "content": "new", "overwrite": "TRUE"}),
+            ),
+        )
+        .await;
+        assert!(v.get("error").is_none(), "{v}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+
+        // A list as text.
+        let (_st, v) = call(
+            &state,
+            None,
+            &tools_call(
+                "read_multiple_files",
+                json!({"paths": serde_json::to_string(&json!([p, t])).unwrap()}),
+            ),
+        )
+        .await;
+        let files: Value = serde_json::from_str(&head_text(&v)).unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 2, "{files}");
+        assert_eq!(files["files"][1]["content"], "new");
+
+        // A text parameter is never changed: content that reads like a number, a
+        // flag or a list is written as it is.
+        for content in ["123", "true", "[1,2]", "{\"a\":1}", "3.0", " 7 "] {
+            let (_st, v) = call(
+                &state,
+                None,
+                &tools_call(
+                    "file_write",
+                    json!({"path": t, "content": content, "overwrite": true}),
+                ),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{v}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
     }
 
     // ── Image / PowerPoint results over the real /mcp handler ──
@@ -896,5 +1562,1404 @@ mod tests {
         .await;
         assert_eq!(v["result"]["content"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 0.7.2: where a request comes from ──
+
+    /// What a program that sends an `Origin` of its own sends with it: JSON, as JSON.
+    fn with_origin(origin: &str) -> HeaderMap {
+        with_origin_and_type(origin, Some("application/json"))
+    }
+
+    /// An `Origin` and, when given, a `Content-Type` of the test's choosing.
+    fn with_origin_and_type(origin: &str, content_type: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("origin", origin.parse().unwrap());
+        if let Some(t) = content_type {
+            h.insert("content-type", t.parse().unwrap());
+        }
+        h
+    }
+
+    const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    const NOT_ALLOWED: &str = "Origin not allowed.";
+
+    /// The decision, by exact text: this computer, the public address, the listed
+    /// origins; nothing else, and nothing that only starts like one of them.
+    #[test]
+    fn origin_allowed_decides_by_exact_text() {
+        let public = Some("https://mcp.example.com");
+        let extra = vec![
+            "https://app.example.com".to_string(),
+            "http://localhost:3000".to_string(),
+            "https://Other.Example.com:8443".to_string(),
+        ];
+        for yes in [
+            "http://127.0.0.1",
+            "https://127.0.0.1",
+            "http://127.0.0.1:8787",
+            "https://127.0.0.1:1",
+            "http://localhost",
+            "https://localhost",
+            "http://localhost:3000",
+            "https://localhost:8443",
+            "http://[::1]",
+            "https://[::1]",
+            "http://[::1]:65535",
+            // Scheme and host in any letter case.
+            "HTTP://LOCALHOST",
+            "Http://LocalHost:80",
+            // The public address, and the entries of the list.
+            "https://mcp.example.com",
+            "HTTPS://MCP.EXAMPLE.COM",
+            "https://app.example.com",
+            "https://APP.example.com",
+            "https://other.example.com:8443",
+        ] {
+            assert!(origin_allowed(yes, public, &extra), "{yes}");
+        }
+        // This computer is allowed with nothing configured at all.
+        for yes in [
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:8787",
+        ] {
+            assert!(origin_allowed(yes, None, &[]), "{yes}");
+        }
+        for no in [
+            // Not allowed, or a site that only looks like one.
+            "https://evil.example",
+            "http://evil.example:8787",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example",
+            "http://evil.example#@localhost",
+            "http://xlocalhost",
+            "http://127.0.0.2",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "http://[0:0:0:0:0:0:0:1]",
+            // The public address with another scheme, port or name.
+            "http://mcp.example.com",
+            "https://mcp.example.com:8443",
+            "https://mcp.example.com.evil.example",
+            "https://sub.mcp.example.com",
+            "https://app.example.com:8443",
+            "http://other.example.com:8443",
+            // Not an origin at all.
+            "null",
+            "NULL",
+            "",
+            " ",
+            "*",
+            "https://",
+            "localhost",
+            "https://mcp.example.com/",
+            "https://mcp.example.com/path",
+            "http://localhost/",
+            "http://localhost:3000/x",
+            "http://127.0.0.1:8787/mcp",
+            "https://mcp.example.com?x=1",
+            "http://localhost:abc",
+            "http://localhost:0",
+            "file://",
+            "chrome-extension://abcdefghijklmnop",
+            "ftp://localhost",
+            "http://local host",
+            "http://localhost\\evil",
+            "https://*.example.com",
+        ] {
+            assert!(!origin_allowed(no, public, &extra), "{no:?}");
+        }
+        // Nothing configured: the public address and the list allow nothing.
+        assert!(!origin_allowed("https://mcp.example.com", None, &[]));
+        assert!(!origin_allowed("https://app.example.com", public, &[]));
+        // A configured value that is no origin allows nothing, not even itself.
+        let broken = vec!["".to_string(), "null".to_string(), "*".to_string()];
+        for text in ["", "null", "*"] {
+            assert!(!origin_allowed(text, Some(text), &broken), "{text:?}");
+        }
+        assert!(!origin_allowed(
+            "https://x.example",
+            Some("not an origin"),
+            &broken
+        ));
+    }
+
+    #[test]
+    fn allowed_origins_are_kept_in_one_form() {
+        let a = AllowedOrigins::new(
+            Some("HTTPS://MCP.Example.com"),
+            &[
+                "https://App.Example.com".to_string(),
+                "not an origin".to_string(),
+                "https://x.example/".to_string(),
+            ],
+        );
+        assert_eq!(a.public.as_deref(), Some("https://mcp.example.com"));
+        assert_eq!(a.extra, ["https://app.example.com"]);
+        assert!(AllowedOrigins::new(Some("not an origin"), &[])
+            .public
+            .is_none());
+        assert!(AllowedOrigins::new(None, &[]).extra.is_empty());
+        assert!(a.allows("https://app.example.com"));
+        assert!(!a.allows("https://x.example"));
+    }
+
+    /// An open server (no access token, no sign-in) serves a request that has no
+    /// `Origin` and each form of this computer's address, whatever the body.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_server_serves_no_origin_and_loopback_origins() {
+        let (state, _rs) = build_state("").await;
+        let (st, _, text) = call_raw(&state, HeaderMap::new(), PING).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(text.contains("\"result\""), "{text}");
+        for origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8787",
+            "https://127.0.0.1:8787",
+            "http://localhost",
+            "http://localhost:3000",
+            "https://localhost:8443",
+            "http://[::1]",
+            "http://[::1]:8787",
+            "HTTP://LOCALHOST:3000",
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin(origin), PING).await;
+            assert_eq!(st, StatusCode::OK, "{origin}");
+            assert!(text.contains("\"result\""), "{origin}: {text}");
+        }
+    }
+
+    /// A foreign origin gets 403 and the same plain words, whatever the body is:
+    /// the body is not read and nothing is called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_server_refuses_a_foreign_origin_before_reading_the_request() {
+        let (state, _rs) = build_state("").await;
+        let mut not_text = HeaderMap::new();
+        not_text.insert(
+            "origin",
+            axum::http::HeaderValue::from_bytes(&[0xe2, 0x80, 0x93]).unwrap(),
+        );
+        let mut empty = HeaderMap::new();
+        empty.insert("origin", axum::http::HeaderValue::from_static(""));
+        // One good `Origin` and one foreign: refused, in either order.
+        let mut mixed = with_origin("http://localhost:3000");
+        mixed.append("origin", "https://evil.example".parse().unwrap());
+        let mut mixed_back = with_origin("https://evil.example");
+        mixed_back.append("origin", "http://localhost:3000".parse().unwrap());
+        let mut refused: Vec<(String, HeaderMap)> = [
+            "https://evil.example",
+            "http://evil.example:8787",
+            "null",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "https://evil.example/",
+            "http://localhost/",
+            "http://localhost:3000/path",
+            "https://mcp.example.com",
+            "*",
+            "file://",
+            "evil",
+        ]
+        .iter()
+        .map(|o| (o.to_string(), with_origin(o)))
+        .collect();
+        refused.push(("empty".into(), empty));
+        refused.push(("not text".into(), not_text));
+        refused.push(("a good one, then a foreign one".into(), mixed));
+        refused.push(("a foreign one, then a good one".into(), mixed_back));
+        for (what, headers) in refused {
+            for body in [PING, "not json at all", ""] {
+                let (st, ct, text) = call_raw(&state, headers.clone(), body).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{what} / {body}");
+                assert_eq!(ct.as_deref(), Some("text/plain"), "{what}");
+                assert_eq!(text, NOT_ALLOWED, "{what}");
+            }
+        }
+        // A notification or a tool list from a foreign page is no way round it.
+        for body in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin("https://evil.example"), body).await;
+            assert_eq!(
+                (st, text.as_str()),
+                (StatusCode::FORBIDDEN, NOT_ALLOWED),
+                "{body}"
+            );
+        }
+    }
+
+    /// The public address (the issuer's origin) and the listed origins are served;
+    /// the same names with another scheme or port are not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_public_address_and_the_listed_origins_are_served() {
+        let (mut state, _rs) = build_state("").await;
+        state.allowed_origins = std::sync::Arc::new(AllowedOrigins::new(
+            Some("https://mcp.example.com"),
+            &[
+                "https://app.example.com".to_string(),
+                "http://localhost:3000".to_string(),
+            ],
+        ));
+        for origin in [
+            "https://mcp.example.com",
+            "https://app.example.com",
+            "HTTPS://App.Example.com",
+            "http://localhost:3000",
+            "http://localhost:4000",
+        ] {
+            let (st, _, _) = call_raw(&state, with_origin(origin), PING).await;
+            assert_eq!(st, StatusCode::OK, "{origin}");
+        }
+        for origin in [
+            "http://mcp.example.com",
+            "https://mcp.example.com:8443",
+            "https://app.example.com:8443",
+            "http://app.example.com",
+            "https://other.example.com",
+            "null",
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin(origin), PING).await;
+            assert_eq!(
+                (st, text.as_str()),
+                (StatusCode::FORBIDDEN, NOT_ALLOWED),
+                "{origin}"
+            );
+        }
+        // With none configured, the public address is a stranger like any other.
+        let (open, _rs2) = build_state("").await;
+        let (st, _, _) = call_raw(&open, with_origin("https://mcp.example.com"), PING).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    /// A tool call from a foreign page changes nothing on disk; the same call with
+    /// no `Origin`, or from this computer, does its work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_tool_call_leaves_no_file_behind() {
+        let (state, _rs) = build_state("").await;
+        let write = |path: &std::path::Path| {
+            tools_call(
+                "file_write",
+                json!({"path": path.to_string_lossy(), "content": "from a page"}),
+            )
+        };
+
+        let foreign = tmp_file("origin-foreign", "txt");
+        let _ = std::fs::remove_file(&foreign);
+        for origin in [
+            "https://evil.example",
+            "null",
+            "http://localhost.evil.example",
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin(origin), &write(&foreign)).await;
+            assert_eq!(
+                (st, text.as_str()),
+                (StatusCode::FORBIDDEN, NOT_ALLOWED),
+                "{origin}"
+            );
+            assert!(!foreign.exists(), "{origin}: the file was written");
+        }
+        // Not a write that was refused later, but one that was never read: a delete
+        // and an overwrite of a file that exists stay undone too.
+        std::fs::write(&foreign, "kept").unwrap();
+        let (st, _, _) = call_raw(
+            &state,
+            with_origin("https://evil.example"),
+            &tools_call("file_delete", json!({"path": foreign.to_string_lossy()})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _, _) = call_raw(
+            &state,
+            with_origin("https://evil.example"),
+            &tools_call(
+                "file_write",
+                json!({"path": foreign.to_string_lossy(), "content": "x", "overwrite": true}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "kept");
+        let _ = std::fs::remove_file(&foreign);
+
+        // No `Origin`, and an origin from this computer: the call is made.
+        let served = tmp_file("origin-served", "txt");
+        for headers in [HeaderMap::new(), with_origin("http://localhost:3000")] {
+            let _ = std::fs::remove_file(&served);
+            let (st, _, text) = call_raw(&state, headers, &write(&served)).await;
+            assert_eq!(st, StatusCode::OK, "{text}");
+            assert_eq!(std::fs::read_to_string(&served).unwrap(), "from a page");
+        }
+        let _ = std::fs::remove_file(&served);
+    }
+
+    /// A page served from this computer (a downloaded page behind a small local web
+    /// server, a development server) is a loopback origin, and a browser sends a
+    /// `text/plain` or form body from it without asking anyone: only
+    /// `application/json` needs a preflight, which this server never grants
+    /// (`OPTIONS /mcp` is 405). So a request that has an `Origin` must also say that
+    /// its body is JSON, as JSON; one that has no `Origin` is not looked at.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_with_an_origin_must_say_its_body_is_json() {
+        let (mut state, _rs) = build_state("").await;
+        state.allowed_origins = std::sync::Arc::new(AllowedOrigins::new(
+            Some("https://mcp.example.com"),
+            &["https://app.example.com".to_string()],
+        ));
+        let target = tmp_file("origin-type", "txt");
+        let write = tools_call(
+            "file_write",
+            json!({"path": target.to_string_lossy(), "content": "from a page", "overwrite": true}),
+        );
+        let wrong: [Option<&str>; 13] = [
+            Some("text/plain"),
+            Some("text/plain;charset=UTF-8"),
+            Some("TEXT/PLAIN"),
+            None,
+            Some(""),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            // Look-alikes of the one media type that is allowed.
+            Some("application/jsonx"),
+            Some("application/json5"),
+            Some("application/problem+json"),
+            Some("text/json"),
+            Some("application/json, text/plain"),
+            Some("xapplication/json"),
+        ];
+        let right = [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json;charset=utf-8",
+            "application/json ; charset=utf-8",
+            "Application/JSON",
+            "APPLICATION/JSON; CHARSET=UTF-8",
+        ];
+        for origin in [
+            "http://localhost:3000",
+            "http://127.0.0.1:8787",
+            "https://localhost",
+            "http://[::1]:8787",
+            // The public address and a listed origin are held to it too.
+            "https://mcp.example.com",
+            "https://app.example.com",
+        ] {
+            for content_type in wrong {
+                let _ = std::fs::remove_file(&target);
+                let headers = with_origin_and_type(origin, content_type);
+                let (st, ct, text) = call_raw(&state, headers, &write).await;
+                assert_eq!(
+                    (st, ct.as_deref(), text.as_str()),
+                    (StatusCode::FORBIDDEN, Some("text/plain"), NOT_ALLOWED),
+                    "{origin} / {content_type:?}"
+                );
+                assert!(!target.exists(), "{origin} / {content_type:?}: written");
+            }
+            for content_type in right {
+                let _ = std::fs::remove_file(&target);
+                let headers = with_origin_and_type(origin, Some(content_type));
+                let (st, _, text) = call_raw(&state, headers, &write).await;
+                assert_eq!(st, StatusCode::OK, "{origin} / {content_type}: {text}");
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    "from a page",
+                    "{origin} / {content_type}"
+                );
+            }
+            // Two `Content-Type` headers: every one of them must be JSON.
+            let mut two = with_origin(origin);
+            two.append("content-type", "text/plain".parse().unwrap());
+            let _ = std::fs::remove_file(&target);
+            let (st, _, text) = call_raw(&state, two, &write).await;
+            assert_eq!((st, text.as_str()), (StatusCode::FORBIDDEN, NOT_ALLOWED));
+            assert!(!target.exists());
+            let mut two_json = with_origin(origin);
+            two_json.append("content-type", "application/json".parse().unwrap());
+            let (st, _, _) = call_raw(&state, two_json, PING).await;
+            assert_eq!(st, StatusCode::OK, "{origin}");
+        }
+        // A foreign origin is refused whatever it says its body is.
+        for content_type in [Some("application/json"), Some("text/plain"), None] {
+            let (st, _, text) = call_raw(
+                &state,
+                with_origin_and_type("https://evil.example", content_type),
+                PING,
+            )
+            .await;
+            assert_eq!((st, text.as_str()), (StatusCode::FORBIDDEN, NOT_ALLOWED));
+        }
+        // No `Origin`: a program, not a web page. The body's type is not looked at.
+        for content_type in [
+            None,
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+            Some("application/json"),
+        ] {
+            let _ = std::fs::remove_file(&target);
+            let mut headers = HeaderMap::new();
+            if let Some(t) = content_type {
+                headers.insert("content-type", t.parse().unwrap());
+            }
+            let (st, _, text) = call_raw(&state, headers, &write).await;
+            assert_eq!(st, StatusCode::OK, "{content_type:?}: {text}");
+            assert!(target.exists(), "{content_type:?}");
+        }
+        let _ = std::fs::remove_file(&target);
+
+        // Where a credential is asked for, neither is looked at: the token and a
+        // foreign `Origin` with a form body are served.
+        let (guarded, _rs2) = build_state("s3cret").await;
+        let mut headers = with_origin_and_type("https://evil.example", Some("text/plain"));
+        headers.insert("authorization", "Bearer s3cret".parse().unwrap());
+        let (st, _, text) = call_raw(&guarded, headers, &write).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "from a page");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// Where a request comes from is looked at first: before the version gate and
+    /// before anything of the body is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn where_a_request_comes_from_is_looked_at_before_the_version_gate() {
+        let (state, _rs) = build_state("").await;
+        let newer = |mut h: HeaderMap| {
+            h.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            h
+        };
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
+            "not json",
+            "",
+        ] {
+            for headers in [
+                with_origin("https://evil.example"),
+                with_origin("null"),
+                // From this computer, but not as JSON.
+                with_origin_and_type("http://localhost:3000", Some("text/plain")),
+                with_origin_and_type("http://localhost:3000", None),
+            ] {
+                let (st, ct, text) = call_raw(&state, newer(headers), body).await;
+                assert_eq!(
+                    (st, ct.as_deref(), text.as_str()),
+                    (StatusCode::FORBIDDEN, Some("text/plain"), NOT_ALLOWED),
+                    "{body}"
+                );
+            }
+        }
+        // A request that passes the origin check reaches the gate.
+        let (st, _, text) = call_raw(
+            &state,
+            newer(with_origin("http://localhost:3000")),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+        // Where a credential is asked for, `Origin` is not looked at, and the gate
+        // still comes before the sign-in check.
+        let (guarded, _rs2) = build_state("s3cret").await;
+        let (st, _, text) = call_raw(
+            &guarded,
+            newer(with_origin("https://evil.example")),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+    }
+
+    /// The text of the version gate's answer, written out for the tests below.
+    const GATE_BODY: &str = "Unsupported MCP protocol version. This server speaks 2025-11-25 and earlier and expects an initialize request.";
+
+    /// A server that asks for sign-in: a full-mode guard with one provider and one
+    /// person on the list.
+    fn sign_in_guard() -> std::sync::Arc<crate::oauth::full::FullState> {
+        let settings = crate::state::OAuthSettings {
+            mode: "full".into(),
+            issuer: "https://mcp.example.com".into(),
+            providers: vec![crate::state::ProviderSettings {
+                id: "idp".into(),
+                kind: "oidc".into(),
+                issuer: "https://idp.example.com".into(),
+                client_id: "cid-at-idp".into(),
+                client_secret: "fake-secret".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            identities: vec![crate::state::IdentityEntry {
+                provider: "idp".into(),
+                email: Some("me@example.com".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let guard = std::sync::Arc::new(crate::oauth::full::FullState::new(
+            &settings,
+            crate::oauth::store::Store::in_memory(),
+            std::sync::Arc::new(crate::oauth::policy::Policy::from_settings(&settings)),
+        ));
+        assert!(guard.misconfigured().is_none());
+        guard
+    }
+
+    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}"#;
+    const DISCOVER: &str = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#;
+
+    /// A client that speaks the newer revision and falls back to `initialize` may
+    /// still send the newer header with it: the gate never refuses `initialize`,
+    /// and `initialize` names a version the server speaks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialize_is_never_sent_away_by_the_version_gate() {
+        let (state, _rs) = build_state("").await;
+        for header in ["2026-07-28", "2099-12-31", "2025-11-26"] {
+            // It asks for a version the server does not speak: the newest spoken.
+            let (st, ct, text) = call_raw(&state, with_version(header), INITIALIZE).await;
+            assert_eq!(st, StatusCode::OK, "{header}: {text}");
+            assert_eq!(ct.as_deref(), Some("application/json"), "{header}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["result"]["protocolVersion"], "2025-11-25", "{header}");
+            assert!(v["result"]["capabilities"]["tools"].is_object());
+            // No version asked for at all.
+            let (st, _, text) = call_raw(
+                &state,
+                with_version(header),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{header}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["result"]["protocolVersion"], "2025-11-25", "{header}");
+            // One it speaks: that one.
+            let (_, _, text) = call_raw(
+                &state,
+                with_version(header),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            )
+            .await;
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["result"]["protocolVersion"], "2025-06-18", "{header}");
+        }
+        // Every other method still gets the gate's answer.
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_allowed_directories","arguments":{}}}"#,
+        ] {
+            let (st, _, text) = call_raw(&state, with_version("2026-07-28"), body).await;
+            assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+        }
+    }
+
+    /// `server/discover` is the first request of the newer revision of the
+    /// protocol. A client that speaks both ways must be sent back to `initialize`,
+    /// so it gets the gate's answer, with the header or without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_discover_always_gets_the_version_gates_answer() {
+        let (state, _rs) = build_state("").await;
+        let notification = r#"{"jsonrpc":"2.0","method":"server/discover","params":{}}"#;
+        for headers in [
+            HeaderMap::new(),
+            with_version("2026-07-28"),
+            with_version("2025-11-25"),
+            with_version("2024-11-05"),
+            with_version("latest"),
+            with_version(""),
+        ] {
+            for body in [DISCOVER, notification] {
+                let (st, ct, text) = call_raw(&state, headers.clone(), body).await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(ct.as_deref(), Some("text/plain"));
+                assert_eq!(text, GATE_BODY);
+                assert!(serde_json::from_str::<Value>(&text).is_err());
+            }
+        }
+        // `tools/list` with the newer header still gets it; with no header it is served.
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (st, _, text) = call_raw(&state, with_version("2026-07-28"), list).await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+        let (st, _, _) = call_raw(&state, HeaderMap::new(), list).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Sign-in required and no token: `server/discover` gets the 400, and
+        // `initialize` is told to sign in.
+        let (mut signed, _rs2) = build_state("").await;
+        signed.oauth_guard = Some(sign_in_guard());
+        for headers in [HeaderMap::new(), with_version("2026-07-28")] {
+            let (st, _, text) = call_raw(&signed, headers.clone(), DISCOVER).await;
+            assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+            let resp = mcp_handler(State(signed.clone()), headers.clone(), INITIALIZE.into()).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
+        let (st, _, text) = call_raw(&signed, with_version("2026-07-28"), list).await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+        // A body that is no JSON is handled as before: the sign-in check first.
+        let (st, _, _) = call_raw(&signed, HeaderMap::new(), "not json").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // The same with an access token.
+        let (guarded, _rs3) = build_state("s3cret").await;
+        let (st, _, text) = call_raw(&guarded, HeaderMap::new(), DISCOVER).await;
+        assert_eq!((st, text.as_str()), (StatusCode::BAD_REQUEST, GATE_BODY));
+        let (st, _, _) = call_raw(&guarded, with_version("2026-07-28"), INITIALIZE).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // With the token, `initialize` and the newer header are served.
+        let mut with_token = with_version("2026-07-28");
+        with_token.insert("authorization", "Bearer s3cret".parse().unwrap());
+        let (st, _, text) = call_raw(&guarded, with_token, INITIALIZE).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        let (st, v) = call(&guarded, Some("Bearer s3cret"), "not json").await;
+        assert_eq!(
+            (st, v["error"]["code"].clone()),
+            (StatusCode::OK, json!(-32700))
+        );
+    }
+
+    /// A request is a notification when it has no id, and `notifications/initialized`
+    /// with an id is answered the same way, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notification_with_an_id_and_a_call_without_one() {
+        let (state, _rs) = build_state("").await;
+        let (st, _, text) = call_raw(
+            &state,
+            HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"notifications/initialized"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert!(text.is_empty(), "{text}");
+
+        // A `tools/call` with no id is a notification: 202, no body, and nothing is
+        // called.
+        let target = tmp_file("no-id", "txt");
+        let _ = std::fs::remove_file(&target);
+        let (st, _, text) = call_raw(
+            &state,
+            HeaderMap::new(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "file_write",
+                           "arguments": {"path": target.to_string_lossy(), "content": "x"}}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert!(text.is_empty(), "{text}");
+        assert!(!target.exists(), "a call without an id was made");
+        // The same call with an id is made.
+        let (st, _, _) = call_raw(
+            &state,
+            HeaderMap::new(),
+            &tools_call(
+                "file_write",
+                json!({"path": target.to_string_lossy(), "content": "x"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(target.exists());
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// A browser leaves the default port out of `Origin`, so an entry written with
+    /// it must be the same origin as the one without it, in both directions; a port
+    /// that is not the scheme's default stays a port of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_port_is_the_same_origin() {
+        let (mut state, _rs) = build_state("").await;
+        state.allowed_origins = std::sync::Arc::new(AllowedOrigins::new(
+            Some("https://mcp.example.com:443"),
+            &[
+                "https://app.example.com:443".to_string(),
+                "http://plain.example.com:80".to_string(),
+                "https://other.example.com".to_string(),
+                "http://third.example.com".to_string(),
+                "https://odd.example.com:80".to_string(),
+                "http://odd2.example.com:443".to_string(),
+            ],
+        ));
+        for yes in [
+            // An entry or an issuer with the default port, a browser's `Origin` without.
+            "https://mcp.example.com",
+            "https://app.example.com",
+            "http://plain.example.com",
+            // And a header that has the default port, for an entry without it.
+            "https://mcp.example.com:443",
+            "https://app.example.com:443",
+            "http://plain.example.com:80",
+            "https://other.example.com:443",
+            "https://other.example.com",
+            "http://third.example.com:80",
+            "http://third.example.com",
+            // A port that is not the scheme's default is a port of its own.
+            "https://odd.example.com:80",
+            "http://odd2.example.com:443",
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin(yes), PING).await;
+            assert_eq!(st, StatusCode::OK, "{yes}: {text}");
+        }
+        for no in [
+            "https://odd.example.com",
+            "https://odd.example.com:443",
+            "http://odd2.example.com",
+            "http://odd2.example.com:80",
+            // The default port of the other scheme is not the default here.
+            "http://app.example.com:443",
+            "https://plain.example.com:80",
+            "http://mcp.example.com:80",
+            "https://other.example.com:80",
+            "https://other.example.com:8443",
+        ] {
+            let (st, _, text) = call_raw(&state, with_origin(no), PING).await;
+            assert_eq!(
+                (st, text.as_str()),
+                (StatusCode::FORBIDDEN, NOT_ALLOWED),
+                "{no}"
+            );
+        }
+        let extra = ["https://app.example.com:443".to_string()];
+        assert!(origin_allowed("https://app.example.com", None, &extra));
+        assert!(origin_allowed(
+            "https://mcp.example.com",
+            Some("https://mcp.example.com:443"),
+            &[]
+        ));
+        assert!(!origin_allowed("https://app.example.com:80", None, &extra));
+    }
+
+    /// The word before the token in `Authorization` is not case-sensitive in HTTP.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scheme_word_of_the_authorization_header_is_not_case_sensitive() {
+        let (state, _rs) = build_state("s3cret").await;
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        for word in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+            let (st, v) = call(&state, Some(&format!("{word} s3cret")), list).await;
+            assert_eq!(st, StatusCode::OK, "{word}");
+            assert!(v["result"]["tools"].is_array(), "{word}");
+            let (st, _) = call(&state, Some(&format!("{word} nope")), list).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{word}");
+        }
+        // The rest is as before: exactly one space, and the token as it is.
+        for odd in [
+            "Bearer  s3cret",
+            "Bearer s3cret ",
+            "Bearer S3CRET",
+            "Bearers3cret",
+            "Basic s3cret",
+            "Token s3cret",
+            "s3cret",
+            "bearer",
+            "",
+        ] {
+            let (st, _) = call(&state, Some(odd), list).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{odd:?}");
+        }
+        // Next to sign-in, the access token is still accepted in any letter case.
+        let (mut signed, _rs2) = build_state("static-secret").await;
+        signed.oauth_guard = Some(sign_in_guard());
+        for word in ["Bearer", "bearer", "BEARER"] {
+            let (st, _) = call(&signed, Some(&format!("{word} static-secret")), list).await;
+            assert_eq!(st, StatusCode::OK, "{word}");
+            let (st, _) = call(&signed, Some(&format!("{word} nope")), list).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{word}");
+        }
+    }
+
+    /// With an access token the server asks for a credential, and `Origin` is not
+    /// looked at: the token and a foreign `Origin` are served; no token is 401, as
+    /// before, never 403.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_an_access_token_origin_is_not_looked_at() {
+        let (state, _rs) = build_state("s3cret").await;
+        let path = tmp_file("origin-token", "txt");
+        let _ = std::fs::remove_file(&path);
+        let write = tools_call(
+            "file_write",
+            json!({"path": path.to_string_lossy(), "content": "with the token"}),
+        );
+        let mut headers = with_origin("https://evil.example");
+        headers.insert("authorization", "Bearer s3cret".parse().unwrap());
+        let (st, _, text) = call_raw(&state, headers, &write).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "with the token");
+        let _ = std::fs::remove_file(&path);
+
+        for origin in ["https://evil.example", "null", "http://localhost:3000"] {
+            let (st, _, text) = call_raw(&state, with_origin(origin), &write).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{origin}");
+            assert_eq!(text, "Missing or invalid bearer token");
+            let mut wrong = with_origin(origin);
+            wrong.insert("authorization", "Bearer nope".parse().unwrap());
+            let (st, _, _) = call_raw(&state, wrong, &write).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{origin}");
+        }
+        assert!(!path.exists());
+        // An origin that is not even text makes no difference either.
+        let mut odd = HeaderMap::new();
+        odd.insert(
+            "origin",
+            axum::http::HeaderValue::from_bytes(&[0xe2, 0x80, 0x93]).unwrap(),
+        );
+        odd.insert("authorization", "Bearer s3cret".parse().unwrap());
+        let (st, _, _) = call_raw(&state, odd, PING).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    /// With sign-in required the server asks for a credential too: a signed-in token
+    /// and a foreign `Origin` are served; without the token it is 401 as before. An
+    /// empty static token does not open `/mcp`, with or without an `Origin`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_sign_in_required_origin_is_not_looked_at() {
+        let settings = crate::state::OAuthSettings {
+            mode: "full".into(),
+            issuer: "https://mcp.example.com".into(),
+            providers: vec![crate::state::ProviderSettings {
+                id: "idp".into(),
+                kind: "oidc".into(),
+                issuer: "https://idp.example.com".into(),
+                client_id: "cid-at-idp".into(),
+                client_secret: "fake-secret".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            identities: vec![crate::state::IdentityEntry {
+                provider: "idp".into(),
+                email: Some("me@example.com".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let guard = std::sync::Arc::new(crate::oauth::full::FullState::new(
+            &settings,
+            crate::oauth::store::Store::in_memory(),
+            std::sync::Arc::new(crate::oauth::policy::Policy::from_settings(&settings)),
+        ));
+        assert!(guard.misconfigured().is_none());
+        let (cid, _) = guard
+            .store
+            .register_client(
+                vec!["http://127.0.0.1/cb".into()],
+                "App".into(),
+                "none".into(),
+            )
+            .unwrap();
+        let who = crate::oauth::store::TokenIdentity {
+            pid: "idp".into(),
+            uiss: "https://idp.example.com".into(),
+            sub: "sub-me".into(),
+            email: "me@example.com".into(),
+        };
+        let token = guard
+            .store
+            .issue_tokens(
+                &who,
+                &cid,
+                "http://127.0.0.1/cb",
+                "https://mcp.example.com/mcp",
+                None,
+                guard.store.epoch(),
+            )
+            .unwrap()
+            .access_token;
+
+        let (mut state, _rs) = build_state("").await;
+        state.oauth_guard = Some(guard);
+        let path = tmp_file("origin-signin", "txt");
+        let _ = std::fs::remove_file(&path);
+        let write = tools_call(
+            "file_write",
+            json!({"path": path.to_string_lossy(), "content": "signed in"}),
+        );
+        for origin in ["https://evil.example", "null", "http://localhost:3000"] {
+            let _ = std::fs::remove_file(&path);
+            let mut headers = with_origin(origin);
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let (st, _, text) = call_raw(&state, headers, &write).await;
+            assert_eq!(st, StatusCode::OK, "{origin}: {text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "signed in");
+
+            let _ = std::fs::remove_file(&path);
+            let resp = mcp_handler(State(state.clone()), with_origin(origin), write.clone()).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{origin}");
+            assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The access log line names the `Origin` of a request (`-` when it has none),
+    /// cut like the other headers, and so shows an operator what was turned away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_access_log_line_has_the_origin() {
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (state, _rs) = build_state("").await;
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(mcp_handler))
+            .with_state(state)
+            .layer(axum::middleware::from_fn(access_log));
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let send = |origin: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut req = axum::http::Request::builder().method("POST").uri("/mcp");
+                if let Some(o) = origin {
+                    req = req.header("origin", o);
+                }
+                app.oneshot(req.body(axum::body::Body::from(PING)).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(send(None).await, StatusCode::OK);
+        assert_eq!(
+            send(Some("https://evil.example".into())).await,
+            StatusCode::FORBIDDEN
+        );
+        let long = format!("https://{}.example", "a".repeat(300));
+        assert_eq!(send(Some(long)).await, StatusCode::FORBIDDEN);
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("http request")).collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(
+            lines[0].contains("origin=\"-\"") && lines[0].contains("status=200"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("origin=\"https://evil.example\"") && lines[1].contains("status=403"),
+            "{}",
+            lines[1]
+        );
+        // Cut to 200 characters, like the other headers.
+        let cut = format!("origin=\"https://{}\"", "a".repeat(192));
+        assert!(lines[2].contains(&cut), "{}", lines[2]);
+        assert!(!lines[2].contains(&"a".repeat(193)), "{}", lines[2]);
+    }
+
+    /// The fields that the four free-form parameters announce are the fields their
+    /// tools read: a call that uses each announced field, with a value of the
+    /// announced type, does what the field is for. (The `value` of a JSON operation
+    /// is any JSON value; it has no entry among the announced fields.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_announced_fields_are_the_ones_the_tools_read() {
+        use std::collections::BTreeSet;
+
+        let (state, _rs) = build_state("").await;
+        let (_st, listed) = call(
+            &state,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let announced = |tool: &str, param: &str, item: bool| -> BTreeSet<String> {
+            let t = tools.iter().find(|t| t["name"] == tool).unwrap();
+            let schema = &t["inputSchema"]["properties"][param];
+            let schema = if item { &schema["items"] } else { schema };
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let keys = |objects: &[&Value]| -> BTreeSet<String> {
+            objects
+                .iter()
+                .flat_map(|o| o.as_object().unwrap().keys().cloned())
+                .collect()
+        };
+
+        let file = tmp_file("announced", "txt");
+        let path = file.to_string_lossy().to_string();
+        let run = |tool: &'static str, args: Value| {
+            let state = state.clone();
+            async move { call(&state, None, &tools_call(tool, args)).await.1 }
+        };
+
+        // file_insert.anchor: the four ways to name a place.
+        let anchors = [
+            (json!({"line": 1}), "a\nX\nb\nc\n"),
+            (json!({"before": "b"}), "a\nX\nb\nc\n"),
+            (json!({"after": "b"}), "a\nb\nX\nc\n"),
+            (json!({"position": "start"}), "X\na\nb\nc\n"),
+            (json!({"position": "end"}), "a\nb\nc\nX\n"),
+        ];
+        for (anchor, expected) in &anchors {
+            std::fs::write(&file, "a\nb\nc\n").unwrap();
+            let v = run(
+                "file_insert",
+                json!({"path": path, "content": "X", "anchor": anchor}),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{anchor}: {v}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                *expected,
+                "{anchor}"
+            );
+        }
+        let used = keys(&anchors.iter().map(|(a, _)| a).collect::<Vec<_>>());
+        assert_eq!(announced("file_insert", "anchor", false), used);
+        assert!(used.contains("line") && used.contains("position"));
+
+        // file_batch_edit.edits: every op, and the nested anchor of an insert.
+        let base = "one\ntwo\nthree\nfour\n";
+        let edits = [
+            (
+                json!({"op": "replace", "find": "t.o", "replace": "2", "is_regex": true}),
+                "one\n2\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "replace", "find": "o", "replace": "0", "is_regex": false,
+                       "occurrence": "last"}),
+                "one\ntwo\nthree\nf0ur\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"line": 2}, "content": "X"}),
+                "one\nX\ntwo\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"before": "three"}, "content": "X"}),
+                "one\ntwo\nX\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"after": "three"}, "content": "X"}),
+                "one\ntwo\nthree\nX\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"position": "end"}, "content": "X"}),
+                "one\ntwo\nthree\nfour\nX\n",
+            ),
+            (
+                json!({"op": "patch_lines", "start_line": 2, "end_line": 3, "content": "mid"}),
+                "one\nmid\nfour\n",
+            ),
+            (
+                json!({"op": "delete_lines", "start_line": 2, "end_line": 3}),
+                "one\nfour\n",
+            ),
+        ];
+        for (edit, expected) in &edits {
+            std::fs::write(&file, base).unwrap();
+            let v = run("file_batch_edit", json!({"path": path, "edits": [edit]})).await;
+            assert!(v.get("error").is_none(), "{edit}: {v}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), *expected, "{edit}");
+        }
+        let used = keys(&edits.iter().map(|(e, _)| e).collect::<Vec<_>>());
+        assert_eq!(announced("file_batch_edit", "edits", true), used);
+        // The anchor inside an `insert` edit announces the same four places.
+        let inner = keys(
+            &edits
+                .iter()
+                .filter_map(|(e, _)| e.get("anchor"))
+                .collect::<Vec<_>>(),
+        );
+        let nested: BTreeSet<String> = tools
+            .iter()
+            .find(|t| t["name"] == "file_batch_edit")
+            .unwrap()["inputSchema"]["properties"]["edits"]["items"]["properties"]["anchor"]
+            ["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(nested, inner);
+        assert_eq!(nested, announced("file_insert", "anchor", false));
+
+        // edit_file.edits: the pairs.
+        let pair = json!({"oldText": "two", "newText": "2"});
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let v = run("edit_file", json!({"path": path, "edits": [pair]})).await;
+        assert!(v.get("error").is_none(), "{v}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n2\n");
+        assert_eq!(announced("edit_file", "edits", true), keys(&[&pair]));
+
+        // json_mutate.operations: `value` may be any JSON value.
+        let json_file = tmp_file("announced", "json");
+        let json_path = json_file.to_string_lossy().to_string();
+        let operations = [
+            (
+                json!({"op": "set", "query": "$.a", "value": {"x": [true, null, 1.5]}}),
+                json!({"a": {"x": [true, null, 1.5]}, "list": [1, 2]}),
+            ),
+            (
+                json!({"op": "set", "query": "$.a", "value": "text"}),
+                json!({"a": "text", "list": [1, 2]}),
+            ),
+            (
+                json!({"op": "append", "query": "$.list", "value": [3]}),
+                json!({"a": 1, "list": [1, 2, [3]]}),
+            ),
+            (
+                json!({"op": "insert", "query": "$.list", "value": 9, "index": 1}),
+                json!({"a": 1, "list": [1, 9, 2]}),
+            ),
+            (
+                json!({"op": "delete", "query": "$.a"}),
+                json!({"list": [1, 2]}),
+            ),
+        ];
+        for (operation, expected) in &operations {
+            std::fs::write(&json_file, r#"{"a":1,"list":[1,2]}"#).unwrap();
+            let v = run(
+                "json_mutate",
+                json!({"path": json_path, "operations": [operation]}),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{operation}: {v}");
+            let after: Value =
+                serde_json::from_str(&std::fs::read_to_string(&json_file).unwrap()).unwrap();
+            assert_eq!(&after, expected, "{operation}");
+        }
+        // Everything the operations use is announced, but `value`.
+        let mut used = keys(&operations.iter().map(|(o, _)| o).collect::<Vec<_>>());
+        assert!(used.remove("value"));
+        assert_eq!(announced("json_mutate", "operations", true), used);
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&json_file);
+    }
+
+    /// Point 8, inside objects and lists: a whole number, a flag or a list that a
+    /// client sends in another form INSIDE `anchor`, `edits` or `operations` is read
+    /// as the tool list announced it. Before this, such a number was read by the
+    /// tool as missing: `json_mutate` inserted at place 0 and reported success.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn numbers_flags_and_lists_inside_objects_and_lists_are_accepted() {
+        let (state, _rs) = build_state("").await;
+        let file = tmp_file("nested", "txt");
+        let path = file.to_string_lossy().to_string();
+        let run = |tool: &'static str, args: Value| {
+            let state = state.clone();
+            async move { call(&state, None, &tools_call(tool, args)).await.1 }
+        };
+
+        // json_mutate: `index` of an insert as `1.0` and as `"1"` is place 1.
+        let json_file = tmp_file("nested", "json");
+        let json_path = json_file.to_string_lossy().to_string();
+        let json_after = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&json_file).unwrap()).unwrap()
+        };
+        for index in [json!(1), json!(1.0), json!("1"), json!(1e0)] {
+            std::fs::write(&json_file, r#"{"list":[1,2]}"#).unwrap();
+            let v = run(
+                "json_mutate",
+                json!({"path": json_path, "operations": [
+                    {"op": "insert", "query": "$.list", "value": 9, "index": index}]}),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{index}: {v}");
+            assert_eq!(json_after(), json!({"list": [1, 9, 2]}), "index {index}");
+        }
+        // The whole list as text, with a float inside it, is read the same way.
+        std::fs::write(&json_file, r#"{"list":[1,2]}"#).unwrap();
+        let ops = serde_json::to_string(
+            &json!([{"op": "insert", "query": "$.list", "value": 9, "index": 1.0}]),
+        )
+        .unwrap();
+        run("json_mutate", json!({"path": json_path, "operations": ops})).await;
+        assert_eq!(json_after(), json!({"list": [1, 9, 2]}));
+
+        // A JSON operation's `value` is any JSON value and stays exactly as sent:
+        // the text "5" stays text, `5.0` stays a float, a flag or a list as text
+        // stays text, and nothing inside a value is changed.
+        let kept = [
+            json!("5"),
+            json!(5.0),
+            json!("true"),
+            json!("[1,2]"),
+            json!("{\"a\":1}"),
+            json!(7),
+            json!({"x": "7", "y": 3.0, "z": "true", "w": [1.0, "2"]}),
+            json!([3.0, "4", false]),
+            json!(null),
+        ];
+        for value in kept {
+            std::fs::write(&json_file, r#"{"a":1,"list":[1,2]}"#).unwrap();
+            let v = run(
+                "json_mutate",
+                json!({"path": json_path, "operations": [
+                    {"op": "set", "query": "$.a", "value": value}]}),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{value}: {v}");
+            let after = json_after();
+            assert_eq!(after["a"], value, "{value}");
+            assert_eq!(after["a"].to_string(), value.to_string(), "{value}");
+            // Appended and inserted values are kept the same way.
+            std::fs::write(&json_file, r#"{"a":1,"list":[1,2]}"#).unwrap();
+            run(
+                "json_mutate",
+                json!({"path": json_path, "operations": [
+                    {"op": "append", "query": "$.list", "value": value}]}),
+            )
+            .await;
+            assert_eq!(json_after()["list"][2].to_string(), value.to_string());
+        }
+        let _ = std::fs::remove_file(&json_file);
+
+        // file_batch_edit: numbers in `anchor` and `start_line` / `end_line`.
+        let base = "one\ntwo\nthree\nfour\n";
+        let batch = |edit: Value| {
+            let path = path.clone();
+            async move { run("file_batch_edit", json!({"path": path, "edits": [edit]})).await }
+        };
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                json!({"op": "insert", "anchor": {"line": 2.0}, "content": "X"}),
+                "one\nX\ntwo\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"line": "2"}, "content": "X"}),
+                "one\nX\ntwo\nthree\nfour\n",
+            ),
+            // The anchor as JSON text, with a number as text inside it.
+            (
+                json!({"op": "insert", "anchor": "{\"line\": 2}", "content": "X"}),
+                "one\nX\ntwo\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": "{\"line\": 2.0}", "content": "X"}),
+                "one\nX\ntwo\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": "{\"after\": \"three\"}", "content": "X"}),
+                "one\ntwo\nthree\nX\nfour\n",
+            ),
+            (
+                json!({"op": "patch_lines", "start_line": "2", "end_line": 3.0, "content": "mid"}),
+                "one\nmid\nfour\n",
+            ),
+            (
+                json!({"op": "patch_lines", "start_line": 2.0, "end_line": "3", "content": "mid"}),
+                "one\nmid\nfour\n",
+            ),
+            (
+                json!({"op": "delete_lines", "start_line": "2", "end_line": 3.0}),
+                "one\nfour\n",
+            ),
+            // A flag as text inside an edit.
+            (
+                json!({"op": "replace", "find": "t.o", "replace": "2", "is_regex": "true"}),
+                "one\n2\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "replace", "find": "t.o", "replace": "2", "is_regex": "FALSE"}),
+                base,
+            ),
+            // Text fields that read like a number or a flag stay text.
+            (
+                json!({"op": "replace", "find": "two", "replace": "123"}),
+                "one\n123\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "replace", "find": "two", "replace": "true"}),
+                "one\ntrue\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "replace", "find": "two", "replace": "3.0"}),
+                "one\n3.0\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"line": 1}, "content": "7"}),
+                "7\none\ntwo\nthree\nfour\n",
+            ),
+            (
+                json!({"op": "insert", "anchor": {"before": "two"}, "content": "[1]"}),
+                "one\n[1]\ntwo\nthree\nfour\n",
+            ),
+        ];
+        for (edit, expected) in &cases {
+            std::fs::write(&file, base).unwrap();
+            let v = batch(edit.clone()).await;
+            assert!(v.get("error").is_none(), "{edit}: {v}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), *expected, "{edit}");
+        }
+        // The whole list of edits as text, with numbers as text inside.
+        std::fs::write(&file, base).unwrap();
+        let edits = serde_json::to_string(&json!([
+            {"op": "patch_lines", "start_line": 1, "end_line": 1, "content": "ONE"},
+            {"op": "delete_lines", "start_line": 4.0, "end_line": 4.0}
+        ]))
+        .unwrap();
+        run("file_batch_edit", json!({"path": path, "edits": edits})).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ONE\ntwo\nthree\n");
+
+        // file_insert: the anchor's number as `3.0` and as text is the same as `3`
+        // (a line anchor of `file_insert` puts the text after that line).
+        for anchor in [
+            json!({"line": 3}),
+            json!({"line": 3.0}),
+            json!({"line": "3"}),
+            json!("{\"line\": 3.0}"),
+        ] {
+            std::fs::write(&file, base).unwrap();
+            let v = run(
+                "file_insert",
+                json!({"path": path, "content": "X", "anchor": anchor}),
+            )
+            .await;
+            assert!(v.get("error").is_none(), "{anchor}: {v}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "one\ntwo\nthree\nX\nfour\n",
+                "{anchor}"
+            );
+        }
+        // A text anchor that names text stays text.
+        std::fs::write(&file, "one\n2\nthree\n").unwrap();
+        run(
+            "file_insert",
+            json!({"path": path, "content": "X", "anchor": {"before": "2"}}),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\nX\n2\nthree\n"
+        );
+
+        // edit_file: the pairs are text, whatever they read like.
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let v = run(
+            "edit_file",
+            json!({"path": path, "edits": [
+                {"oldText": "two", "newText": "123"},
+                {"oldText": "three", "newText": "true"}]}),
+        )
+        .await;
+        assert!(v.get("error").is_none(), "{v}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n123\ntrue\n");
+        let _ = std::fs::remove_file(&file);
     }
 }

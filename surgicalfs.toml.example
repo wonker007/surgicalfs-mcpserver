@@ -1,5 +1,5 @@
 # ============================================================================
-# SurgicalFS configuration (surgicalfs.toml) - version 0.7.1
+# SurgicalFS configuration (surgicalfs.toml) - version 0.7.3
 # ============================================================================
 # Where the server looks for its configuration, in this order:
 #   1. the path given with --config, e.g.
@@ -51,6 +51,11 @@
 # The dashboard only answers requests addressed to 127.0.0.1, localhost, [::1]
 # or this address, on this port, so an SSH tunnel must forward the same port number
 # (ssh -L 9787:127.0.0.1:9787 ...).
+# Only a browser that you have linked can use the dashboard. To link one, run
+#   surgicalfs-mcp --dashboard-link --config "C:\path\to\surgicalfs.toml"
+# open the address it prints, and paste the key it prints into the page. The key
+# is kept in surgicalfs-dashboard.key next to this file. A name such as
+# localhost:9787 is bound at the first address it gives, and at no other.
 # control_bind = "127.0.0.1:9787"
 
 # A shared secret ("bearer token") for apps that can add an HTTP header.
@@ -95,6 +100,26 @@
 # apps and people apply immediately.
 # oauth_mode = "off"
 
+# Websites that may send requests to /mcp from a web browser (default: none).
+# This matters only for a server with no access token and no sign-in. Such a
+# server asks nobody who is calling, so without this check it would answer any
+# web page you open in a browser on this computer.
+# It accepts programs that send no "Origin" header, pages from this computer
+# (127.0.0.1, localhost, [::1]) and pages from the public address the server
+# started with (the issuer in [oauth], or the address saved in the dashboard,
+# which replaces it). A page that sends an "Origin" must also say that its body
+# is JSON (Content-Type: application/json).
+# To let in another website, name it here: one exact origin per entry, for example
+# "https://app.example.com" or "http://localhost:3000". Write http or https, the
+# host, and :port when the site uses one. The usual :443 for https and :80 for
+# http may be written or left out. No path, no query, no "*".
+# An app that is not a web page on an http or https address (a browser extension,
+# a desktop app's built-in page) cannot be listed here. Give the server an access
+# token for it instead.
+# A bad entry stops the server at startup, with a message that names it.
+# A server that asks for an access token or sign-in does not look at this.
+# allowed_origins = []
+
 # How many tool calls may run at the same time (default 10). A call beyond
 # this limit gets an immediate "server at capacity" error instead of waiting.
 # 0 refuses every tool call.
@@ -111,6 +136,17 @@
 # REQUIRED: the folders the server may read and write. Every path a tool is
 # given is checked against this list first; nothing outside it is ever opened.
 # On Windows, write each backslash twice.
+# The dashboard (Settings, "Folders the tools can reach") can change these
+# folders too. The list it saves, in a file named after this one with
+# ".folders.json" added (for surgicalfs.toml: surgicalfs.toml.folders.json,
+# next to it), takes the place of this list for every start with this config
+# file, over HTTP or over stdio, until you choose "Back to the config file" in
+# the dashboard. That is refused while this file could not start the server
+# (it cannot be read, or one of its folders cannot be found). This file itself
+# is never changed by the dashboard, and a change made there applies at the next
+# restart. The saved list is as protected as the folder it lies in: everyone who
+# may create files in that folder can set the allowed folders, as with the other
+# settings files there.
 allowed_directories = [
     "C:\\path\\to\\projects",
     "C:\\path\\to\\notes",

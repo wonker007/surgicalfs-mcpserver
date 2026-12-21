@@ -92,8 +92,13 @@ pub struct ConsentView<'a> {
     pub display: &'a str,
     /// What the account calls itself (UNVERIFIED) — shown labelled as such.
     pub claimed_name: Option<&'a str>,
-    /// Self-reported by the registering client.
+    /// Self-reported by the registering client (or, for an app added by hand,
+    /// the name the operator gave it in the dashboard).
     pub client_name: &'a str,
+    /// The app was added by the operator in the dashboard (decided by the
+    /// caller from the stored client record). The page then says so in the
+    /// place of "name supplied by the app".
+    pub by_hand: bool,
     pub client_short: &'a str,
     pub registered: &'a str,
     pub return_to: &'a str,
@@ -134,10 +139,18 @@ pub fn consent(v: &ConsentView) -> Response {
         "<h1>Allow this app to use your SurgicalFS server?</h1>{notice}\
 <form method=\"post\" action=\"/oauth/{pid}/callback\"><input type=\"hidden\" name=\"consent\" value=\"{cid}\">\
 <div class=\"warn\"><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> <b>I started this connection from my own AI app just now.</b></label><br>Only click Allow if you just clicked Connect (or Reconnect) in your AI app yourself. If you opened a link someone sent you, click Deny — Allow would give that app read/write access to your files.</div>\
-<dl><dt>App</dt><dd>{name} <span class=\"sr\">(name supplied by the app)</span></dd><dt>Client ID</dt><dd>{client}…</dd><dt>Registered</dt><dd>{registered}</dd><dt>Returns to</dt><dd>{dest}</dd><dt>Server</dt><dd>{server}</dd><dt>Signed in with</dt><dd>{provider}</dd><dt>Signed in as</dt><dd>{display}{claimed}</dd></dl>\
+<dl><dt>App</dt><dd>{name} <span class=\"sr\">({name_note})</span></dd><dt>Client ID</dt><dd>{client}…</dd><dt>Registered</dt><dd>{registered}</dd><dt>Returns to</dt><dd>{dest}</dd><dt>Server</dt><dd>{server}</dd><dt>Signed in with</dt><dd>{provider}</dd><dt>Signed in as</dt><dd>{display}{claimed}</dd></dl>\
 <p><button class=\"allow\" type=\"submit\" name=\"decision\" value=\"allow\">Allow</button><button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button></p></form>",
         claimed = claimed_suffix(v.claimed_name),
         name = escape(&name),
+        // A self-registered app names itself; an app added by hand was named
+        // by the operator, and the page says so (a person can then tell it
+        // from another app that gave itself the same name).
+        name_note = if v.by_hand {
+            "added by the operator in this server's dashboard"
+        } else {
+            "name supplied by the app"
+        },
         client = escape(v.client_short),
         registered = escape(v.registered),
         dest = escape(v.return_to),
@@ -375,6 +388,43 @@ mod tests {
         }
     }
 
+    /// The App line of the consent page: "name supplied by the app" for an
+    /// app that registered itself (as before, byte for byte), and, for an app
+    /// the operator added in the dashboard, that it was added there.
+    #[tokio::test]
+    async fn consent_page_says_when_an_app_was_added_by_hand() {
+        let view = |by_hand: bool| ConsentView {
+            consent_id: "c1",
+            provider_id: "a",
+            provider_name: "P",
+            display: "d",
+            claimed_name: None,
+            client_name: "Work assistant",
+            by_hand,
+            client_short: "sfsapp_abcd",
+            registered: "just now",
+            return_to: "service.example.com",
+            server: "https://mcp.example.com",
+            notice: None,
+        };
+        let (_, own) = body(consent(&view(false))).await;
+        assert!(own.contains(
+            "<dt>App</dt><dd>Work assistant <span class=\"sr\">(name supplied by the app)</span></dd>"
+        ));
+        assert!(!own.contains("added by the operator"));
+        let (h, hand) = body(consent(&view(true))).await;
+        assert!(hand.contains(
+            "<dt>App</dt><dd>Work assistant <span class=\"sr\">(added by the operator in this server's dashboard)</span></dd>"
+        ));
+        assert!(!hand.contains("name supplied by the app"));
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        // Apart from that line the two pages are the same.
+        assert_eq!(
+            own.replace("name supplied by the app", "X"),
+            hand.replace("added by the operator in this server's dashboard", "X")
+        );
+    }
+
     #[tokio::test]
     async fn pages_escape_and_are_frame_blocked() {
         let evil = "<script>alert(1)</script>\"'&\u{1b}\u{202E}\u{200B}";
@@ -404,6 +454,7 @@ mod tests {
                 display: evil,
                 claimed_name: Some(evil),
                 client_name: evil,
+                by_hand: false,
                 client_short: evil,
                 registered: evil,
                 return_to: evil,

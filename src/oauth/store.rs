@@ -36,16 +36,36 @@
 //! policy — F2). Every claim is required: a token of an older shape never
 //! parses, so it is rejected. Verifying one costs an HMAC and no I/O.
 //!
-//! Refresh tokens rotate on every use and belong to a *family* (one per
-//! authorization). Presenting an already-rotated token is treated as theft: the
-//! whole family is revoked (OAuth 2.1 §4.3.1 / BCP refresh-token reuse
-//! detection).
+//! Refresh tokens rotate on every use (an app added by hand is the one
+//! exception, below) and belong to a *family* (one per authorization).
+//! Presenting an already-rotated token is treated as theft: the whole family
+//! is revoked (OAuth 2.1 §4.3.1 / BCP refresh-token reuse detection).
 //!
 //! "Sign out all clients" rotates the key (every outstanding access token dies
 //! immediately), drops every refresh token and bumps a revocation **epoch**:
 //! token issuance that started before the revocation (a code issued, or a
 //! refresh token redeemed, under the old epoch) is refused, so an in-flight
 //! request can't mint a token that outlives the revocation.
+//!
+//! **Apps added by hand** (`Client::manual`, made by the operator in the
+//! dashboard for an AI service that wants a fixed client ID and secret and
+//! does not register itself): stored at once (`create_manual_client`; the id
+//! is `sfsapp_` + 18 random bytes, the secret 32 random bytes, kept only as
+//! its SHA-256), at most `MAX_MANUAL_CLIENTS`, never evicted and never counted
+//! toward either cap above. `Client::is_by_hand` (the mark AND a stored
+//! secret) is the one test every relaxed rule asks. Their refresh tokens are
+//! NOT rotated (`redeem_refresh` → `kept`; `renew_kept_refresh` mints a new
+//! access token and gives the same refresh token back, its 30 days started
+//! again at most once a day): rotation defends a client WITHOUT a secret,
+//! and a stolen refresh token of such an app cannot be used without its
+//! secret (whoever holds it can still end that session by presenting it with
+//! another client: it is used up, as for every app). Every other check on
+//! the token stays, and a refresh refused because the person or the redirect
+//! address is no longer allowed ends the kept token (`end_kept_refresh`), as
+//! it uses up a token that rotates. At the 500-token limit the token that
+//! expires first goes. Self-registered apps are unchanged. An in-memory
+//! store (no config file) is never `is_persistent`: the dashboard refuses to
+//! add an app by hand there.
 //!
 //! The store survives restarts, so a deploy doesn't sign apps out. A missing
 //! or unreadable store is replaced by a fresh one (new key ⇒ clients must
@@ -70,7 +90,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Access-token lifetime (seconds).
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
-/// Refresh-token lifetime (seconds); rotated on every use.
+/// Refresh-token lifetime (seconds). A self-registered app's token is
+/// rotated on every use (the new one lives 30 days from its creation); the
+/// token of an app added by hand is kept, and its 30 days start again when
+/// it is used (at most once a day).
 pub const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 /// Established-client cap (least recently used evicted only if reached).
 const MAX_ESTABLISHED: usize = 200;
@@ -87,13 +110,22 @@ const SEALED_NONCE_LEN: usize = 8;
 pub const MAX_CLIENT_ID_LEN: usize = 1024;
 /// Self-reported client names are kept to this many characters.
 pub const MAX_CLIENT_NAME_CHARS: usize = 40;
-/// Live refresh-token cap (expired ones are pruned first, then oldest).
+/// Live refresh-token cap (expired ones are pruned first, then the one that
+/// expires first).
 const MAX_REFRESH_TOKENS: usize = 500;
 /// Remembered rotated-token hashes (reuse detection), oldest dropped first.
 const MAX_USED_REFRESH: usize = 2000;
 const TOKEN_PREFIX: &str = "sfs2";
 /// On-disk store format version.
 const STORE_VERSION: u32 = 2;
+/// Apps added by hand (dashboard): at most this many.
+pub const MAX_MANUAL_CLIENTS: usize = 20;
+/// The client ID of an app added by hand: this prefix + 24 base64url
+/// characters (18 random bytes). Never `sc1…` (a sealed registration).
+pub const MANUAL_CLIENT_PREFIX: &str = "sfsapp_";
+/// A kept refresh token's 30 days start again at most this often (each
+/// renewal is one store write).
+const KEPT_REFRESH_RENEW_SECS: i64 = 24 * 3600;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -134,6 +166,24 @@ pub struct Client {
     /// Opaque key of the identity that established it (per-identity cap).
     #[serde(default)]
     pub owner: String,
+    /// Added by hand in the dashboard (see module docs). Absent in a store
+    /// written by 0.7.1 (→ false); 0.7.1 ignores it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual: bool,
+}
+
+impl Client {
+    /// An app added by hand (module docs): the mark AND a stored secret. The
+    /// ONE place that decides it; every rule that is relaxed for such an app
+    /// asks here, and a record with the mark but no secret hash is an
+    /// ordinary app.
+    pub fn is_by_hand(&self) -> bool {
+        self.manual && self.secret_sha256.is_some()
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn auth_method_code(m: &str) -> Option<u8> {
@@ -246,6 +296,18 @@ pub struct TokenSet {
     pub refresh_token: String,
 }
 
+/// A refresh token accepted at `/token` (`Store::redeem_refresh`).
+#[derive(Debug)]
+pub struct Redeemed {
+    pub record: RefreshRecord,
+    /// The revocation epoch at redemption (pass it on to the issuance).
+    pub epoch: u64,
+    /// `true`: the token belongs to an app added by hand and stays in the
+    /// store (issue with `renew_kept_refresh`); `false`: it was rotated away
+    /// (issue with `issue_tokens` in the same family).
+    pub kept: bool,
+}
+
 /// Why a refresh token was refused.
 #[derive(Debug, PartialEq)]
 pub enum RefreshError {
@@ -264,6 +326,8 @@ pub struct ClientInfo {
     pub created_at: i64,
     /// Live refresh tokens.
     pub active_sessions: usize,
+    /// Added by hand in the dashboard.
+    pub manual: bool,
 }
 
 /// On-disk shape. Refresh records are kept as raw JSON here so a record of
@@ -379,11 +443,16 @@ impl Inner {
         let token = super::random_token();
         let t = now();
         self.refresh.retain(|_, r| r.expires_at > t);
+        // At the limit the token that EXPIRES first goes, not the one made
+        // first: a kept token (an app added by hand) keeps the date of its
+        // first sign-in but its 30 days start again at each renewal, and for
+        // a token that rotates the two orders are the same (30 days from its
+        // creation).
         while self.refresh.len() >= MAX_REFRESH_TOKENS {
             let oldest = self
                 .refresh
                 .iter()
-                .min_by_key(|(_, r)| r.created_at)
+                .min_by_key(|(_, r)| r.expires_at)
                 .map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
@@ -443,7 +512,8 @@ impl Inner {
         let victim = self
             .clients
             .iter()
-            .filter(|(_, c)| pick(c))
+            // An app added by hand is never evicted.
+            .filter(|(_, c)| !c.manual && pick(c))
             .min_by_key(|(_, c)| (c.last_used, c.created_at))
             .map(|(id, _)| id.clone());
         match victim {
@@ -470,7 +540,13 @@ impl Inner {
         let Some(mut c) = sealed else {
             return false;
         };
-        while self.clients.values().filter(|c| c.owner == owner).count()
+        // Both caps count self-registered clients only: apps added by hand
+        // have their own cap (`MAX_MANUAL_CLIENTS`) and are never evicted.
+        while self
+            .clients
+            .values()
+            .filter(|c| !c.manual && c.owner == owner)
+            .count()
             >= MAX_ESTABLISHED_PER_IDENTITY
         {
             if !self.evict_lru(|c| c.owner == owner) {
@@ -478,7 +554,7 @@ impl Inner {
             }
             tracing::warn!(target: "oauth", "per-identity client cap reached: that identity's least recently used client evicted");
         }
-        while self.clients.len() >= MAX_ESTABLISHED {
+        while self.clients.values().filter(|c| !c.manual).count() >= MAX_ESTABLISHED {
             if !self.evict_lru(|_| true) {
                 break;
             }
@@ -612,6 +688,44 @@ impl Store {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Does this store have a file to write to? `false` for an in-memory
+    /// store (no config file): what it holds is gone after a restart.
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// A refresh by an app added by hand was refused because the person is no
+    /// longer on the list or the app's redirect address is no longer allowed:
+    /// its kept token ends here, as the same refusal uses up a token that
+    /// rotates. Only the token of this very client, and only for an app added
+    /// by hand (every other token is ended by `rotate_refresh`). Returns
+    /// whether a token was removed.
+    pub fn end_kept_refresh(&self, token: &str, client_id: &str) -> bool {
+        let hash = sha256_hex(token);
+        let mut g = self.lock();
+        let by_hand = g.clients.get(client_id).is_some_and(Client::is_by_hand);
+        let own = g
+            .refresh
+            .get(&hash)
+            .is_some_and(|r| r.client_id == client_id);
+        if by_hand && own {
+            g.refresh.remove(&hash);
+            g.generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Put a client record into the established table exactly as given
+    /// (tests of other modules: a record that no flow makes).
+    #[cfg(test)]
+    pub(crate) fn put_client_for_tests(&self, client_id: &str, c: Client) {
+        let mut g = self.lock();
+        g.clients.insert(client_id.to_string(), c);
+        g.generation += 1;
     }
 
     /// Completed file writes since start (tests).
@@ -788,6 +902,7 @@ impl Store {
             created_at: issued,
             last_used: 0,
             owner: String::new(),
+            manual: false,
         })
     }
 
@@ -809,6 +924,66 @@ impl Store {
     /// An ESTABLISHED client (tokens only ever exist for these).
     pub fn established_client(&self, client_id: &str) -> Option<Client> {
         self.lock().clients.get(client_id).cloned()
+    }
+
+    /// How many apps were added by hand.
+    pub fn manual_client_count(&self) -> usize {
+        self.lock().clients.values().filter(|c| c.manual).count()
+    }
+
+    /// Add an app BY HAND (the dashboard's `add_app_by_hand`): stored at once
+    /// as an established client with no owner, `manual`, a secret (only its
+    /// SHA-256 is kept) and exactly one redirect URI (the caller has checked
+    /// it against the redirect rules). Returns `(client_id, secret)`; the
+    /// secret exists nowhere else afterwards. Refused at
+    /// `MAX_MANUAL_CLIENTS`.
+    pub fn create_manual_client(
+        &self,
+        name: &str,
+        redirect_uri: &str,
+    ) -> Result<(String, String), String> {
+        let name: String = name.trim().chars().take(MAX_CLIENT_NAME_CHARS).collect();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("a name is required".into());
+        }
+        if redirect_uri.trim().is_empty() {
+            return Err("a redirect address is required".into());
+        }
+        let mut g = self.lock();
+        if g.clients.values().filter(|c| c.manual).count() >= MAX_MANUAL_CLIENTS {
+            return Err(format!(
+                "at most {MAX_MANUAL_CLIENTS} apps can be added by hand; remove one first"
+            ));
+        }
+        // The id and the secret come from the same generator as every key and
+        // token of this store (`rand::rng()`, a CSPRNG).
+        let client_id = (0..8)
+            .find_map(|_| {
+                let raw: [u8; 18] = {
+                    use rand::Rng as _;
+                    rand::rng().random()
+                };
+                let id = format!("{MANUAL_CLIENT_PREFIX}{}", B64.encode(raw));
+                (!g.clients.contains_key(&id)).then_some(id)
+            })
+            .ok_or("no unused client ID could be made; try again")?;
+        let secret = B64.encode(fresh_key());
+        g.clients.insert(
+            client_id.clone(),
+            Client {
+                redirect_uris: vec![redirect_uri.to_string()],
+                client_name: name,
+                auth_method: "client_secret_basic".into(),
+                secret_sha256: Some(sha256_hex(&secret)),
+                created_at: now(),
+                last_used: 0,
+                owner: String::new(),
+                manual: true,
+            },
+        );
+        g.generation += 1;
+        Ok((client_id, secret))
     }
 
     /// Remove an ESTABLISHED client and every refresh token issued to it.
@@ -847,6 +1022,7 @@ impl Store {
                 redirect_uris: c.redirect_uris.clone(),
                 created_at: c.created_at,
                 active_sessions: sessions.get(id.as_str()).copied().unwrap_or(0),
+                manual: c.manual,
             })
             .collect();
         v.sort_by(|a, b| {
@@ -954,18 +1130,98 @@ impl Store {
             .insert_refresh(client_id, id, redirect_uri, &family)
     }
 
-    /// Consume a refresh token (single use). On success returns the record and
-    /// the epoch at redemption (pass both to `issue_tokens`). A token presented
-    /// by another client or expired is burned and refused. An already-rotated
-    /// token revokes its entire family (`RefreshError::Reused`). An unknown
-    /// token changes nothing (no store write).
+    /// `/token`'s refresh step. The presenting client (already authenticated)
+    /// decides, from its STORED record, what happens: an app added by hand
+    /// keeps its token (`kept`; nothing changes here — the issuance renews
+    /// it), provided the token is its own and not expired; every other case
+    /// is `rotate_refresh` (rotation, burn on mismatch or expiry, reuse
+    /// detection), unchanged. One critical section.
+    pub fn redeem_refresh(&self, token: &str, client_id: &str) -> Result<Redeemed, RefreshError> {
+        let hash = sha256_hex(token);
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        if g.clients.get(client_id).is_some_and(Client::is_by_hand) {
+            let t = now();
+            if let Some(rec) = g
+                .refresh
+                .get(&hash)
+                .filter(|r| r.client_id == client_id && r.expires_at > t)
+            {
+                return Ok(Redeemed {
+                    record: rec.clone(),
+                    epoch: g.epoch,
+                    kept: true,
+                });
+            }
+        }
+        Self::rotate_refresh(g, hash, client_id).map(|(record, epoch)| Redeemed {
+            record,
+            epoch,
+            kept: false,
+        })
+    }
+
+    /// Issue for a KEPT refresh token (an app added by hand): in one critical
+    /// section, refuse (`None`) if `revoke_all` ran since `expected_epoch`,
+    /// the client is gone or not added by hand, or the token is gone, not its
+    /// own or expired; else mint an access token from the STORED record
+    /// (identity, redirect URI) and give the same refresh token back. Its 30
+    /// days start again when the last start is a day old or more (one store
+    /// write a day at most).
+    pub fn renew_kept_refresh(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+        aud: &str,
+        expected_epoch: u64,
+    ) -> Option<TokenSet> {
+        let hash = sha256_hex(refresh_token);
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        if g.epoch != expected_epoch || !g.clients.get(client_id).is_some_and(Client::is_by_hand) {
+            return None;
+        }
+        let t = now();
+        let rec = g
+            .refresh
+            .get_mut(&hash)
+            .filter(|r| r.client_id == client_id && r.expires_at > t)?;
+        let renew = t + REFRESH_TOKEN_TTL_SECS - rec.expires_at >= KEPT_REFRESH_RENEW_SECS;
+        if renew {
+            rec.expires_at = t + REFRESH_TOKEN_TTL_SECS;
+        }
+        let (identity, redirect_uri) = (rec.identity(), rec.redirect_uri.clone());
+        if renew {
+            g.generation += 1;
+        }
+        Some(TokenSet {
+            access_token: mint_with_key(&g.key, &identity, client_id, &redirect_uri, aud),
+            expires_in: ACCESS_TOKEN_TTL_SECS,
+            refresh_token: refresh_token.to_string(),
+        })
+    }
+
+    /// Consume a refresh token (single use) — `rotate_refresh` under the lock.
+    /// Production goes through `redeem_refresh`.
+    #[cfg(test)]
     pub fn redeem_refresh_token(
         &self,
         token: &str,
         client_id: &str,
     ) -> Result<(RefreshRecord, u64), RefreshError> {
-        let hash = sha256_hex(token);
-        let mut g = self.lock();
+        Self::rotate_refresh(&mut self.lock(), sha256_hex(token), client_id)
+    }
+
+    /// Consume a refresh token (single use). On success returns the record and
+    /// the epoch at redemption (pass both to `issue_tokens`). A token presented
+    /// by another client or expired is burned and refused. An already-rotated
+    /// token revokes its entire family (`RefreshError::Reused`). An unknown
+    /// token changes nothing (no store write).
+    fn rotate_refresh(
+        g: &mut Inner,
+        hash: String,
+        client_id: &str,
+    ) -> Result<(RefreshRecord, u64), RefreshError> {
         if let Some(rec) = g.refresh.remove(&hash) {
             g.generation += 1;
             g.remember_used(
@@ -1665,5 +1921,532 @@ mod tests {
         let (rec, _) = s.redeem_refresh_token(good_token, "app-1").unwrap();
         assert_eq!(rec.redirect_uri, RURI);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Apps added by hand (0.7.2) ──
+
+    /// Made at once: an established client marked `manual`, no owner, one
+    /// redirect URI, a fresh id and secret; only the secret's hash is kept,
+    /// in memory and on disk; it survives a restart; listed with its mark.
+    #[tokio::test]
+    async fn manual_client_is_stored_listed_and_keeps_only_a_hash() {
+        let dir =
+            std::env::temp_dir().join(format!("sfs-oauth-store-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let s = Store::load(path.clone());
+        let gen0 = s.lock().generation;
+        let (id, secret) = s.create_manual_client("  Work assistant ", RURI).unwrap();
+        assert!(id.starts_with(MANUAL_CLIENT_PREFIX), "{id}");
+        assert_eq!(id.len(), MANUAL_CLIENT_PREFIX.len() + 24);
+        assert_eq!(
+            B64.decode(&id[MANUAL_CLIENT_PREFIX.len()..]).unwrap().len(),
+            18
+        );
+        assert_eq!(B64.decode(&secret).unwrap().len(), 32);
+        assert!(
+            s.lock().generation > gen0,
+            "stored at once, so it is written"
+        );
+        let c = s.established_client(&id).expect("established at once");
+        assert!(c.manual);
+        assert_eq!(c.client_name, "Work assistant");
+        assert_eq!(c.redirect_uris, vec![RURI.to_string()]);
+        assert_eq!(
+            c.secret_sha256.as_deref(),
+            Some(sha256_hex(&secret).as_str())
+        );
+        assert!(c.owner.is_empty(), "no owner");
+        assert!(s.client(&id).unwrap().manual, "THE resolver finds it");
+        assert_eq!(s.manual_client_count(), 1);
+        let listed = s.list_clients();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].manual);
+        assert_eq!(listed[0].name, "Work assistant");
+        // A self-registered client is listed without the mark.
+        let (sealed, _) = reg(&s, "C", "none");
+        s.issue_tokens(&me(), &sealed, RURI, AUD, None, s.epoch())
+            .unwrap();
+        let listed = s.list_clients();
+        assert!(
+            !listed
+                .iter()
+                .find(|c| c.client_id == sealed)
+                .unwrap()
+                .manual
+        );
+        // Two apps never share an id or a secret; names are kept to 40 chars.
+        let (id2, secret2) = s.create_manual_client(&"n".repeat(100), RURI).unwrap();
+        assert_ne!(id, id2);
+        assert_ne!(secret, secret2);
+        assert_eq!(
+            s.established_client(&id2).unwrap().client_name.len(),
+            MAX_CLIENT_NAME_CHARS
+        );
+        assert!(
+            s.create_manual_client("   ", RURI).is_err(),
+            "a name is needed"
+        );
+        assert!(
+            s.create_manual_client("X", "").is_err(),
+            "an address is needed"
+        );
+        // On disk: the mark and the hash, never the secret.
+        s.persist().await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&secret) && !text.contains(&secret2));
+        assert!(text.contains(&sha256_hex(&secret)));
+        assert!(text.contains("\"manual\": true"));
+        let s2 = Store::load(path);
+        assert!(s2.established_client(&id).unwrap().manual);
+        assert!(!s2.established_client(&sealed).unwrap().manual);
+        assert_eq!(s2.manual_client_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At most 20 apps by hand; the 21st is refused with words that say so;
+    /// removing one makes room.
+    #[test]
+    fn at_most_twenty_apps_by_hand() {
+        let s = Store::in_memory();
+        for n in 0..MAX_MANUAL_CLIENTS {
+            s.create_manual_client(&format!("App {n}"), RURI).unwrap();
+        }
+        let e = s.create_manual_client("One more", RURI).unwrap_err();
+        assert!(e.contains("20") && e.contains("by hand"), "{e}");
+        assert_eq!(s.manual_client_count(), MAX_MANUAL_CLIENTS);
+        assert_eq!(s.stats().0, MAX_MANUAL_CLIENTS);
+        let id = s.list_clients()[0].client_id.clone();
+        assert!(s.remove_client(&id));
+        assert!(s.create_manual_client("Again", RURI).is_ok());
+    }
+
+    /// The per-identity cap: an app added by hand (even one the same person
+    /// uses, even the least recently used of all) is never evicted and does
+    /// not count toward the 25; the person's oldest self-registered app goes.
+    #[test]
+    fn manual_client_is_never_evicted_and_not_counted_per_person() {
+        let s = Store::in_memory();
+        let (manual, _) = s.create_manual_client("By hand", RURI).unwrap();
+        s.issue_tokens(&me(), &manual, RURI, AUD, None, s.epoch())
+            .unwrap();
+        let mut mine = Vec::new();
+        for _ in 0..MAX_ESTABLISHED_PER_IDENTITY {
+            let (id, _) = reg(&s, "mine", "none");
+            s.issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+                .unwrap();
+            mine.push(id);
+        }
+        {
+            let mut g = s.lock();
+            for (n, id) in mine.iter().enumerate() {
+                g.clients.get_mut(id).unwrap().last_used = 1000 + n as i64;
+            }
+            g.clients.get_mut(&manual).unwrap().last_used = 1; // the oldest of all
+        }
+        assert_eq!(s.stats().0, MAX_ESTABLISHED_PER_IDENTITY + 1);
+        let (extra, _) = reg(&s, "mine", "none");
+        s.issue_tokens(&me(), &extra, RURI, AUD, None, s.epoch())
+            .unwrap();
+        assert!(s.established_client(&manual).is_some(), "never evicted");
+        assert!(
+            s.established_client(&mine[0]).is_none(),
+            "the person's oldest self-registered app goes"
+        );
+        assert!(s.established_client(&mine[1]).is_some());
+        let owner = identity_owner_key(&me());
+        assert_eq!(
+            s.lock()
+                .clients
+                .values()
+                .filter(|c| !c.manual && c.owner == owner)
+                .count(),
+            MAX_ESTABLISHED_PER_IDENTITY
+        );
+        assert!(s.established_client(&manual).unwrap().owner.is_empty());
+    }
+
+    /// The overall cap of 200 counts self-registered apps only and never
+    /// evicts an app added by hand.
+    #[test]
+    fn overall_cap_never_evicts_manual_and_does_not_count_it() {
+        let s = Store::in_memory();
+        let (manual, _) = s.create_manual_client("By hand", RURI).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..MAX_ESTABLISHED {
+            let (id, _) = reg(&s, "c", "none");
+            let sealed = s.open_sealed_client(&id);
+            assert!(s.lock().establish(&id, &format!("owner-{n}"), sealed));
+            ids.push(id);
+        }
+        {
+            let mut g = s.lock();
+            for (n, id) in ids.iter().enumerate() {
+                g.clients.get_mut(id).unwrap().last_used = 1000 + n as i64;
+            }
+            g.clients.get_mut(&manual).unwrap().last_used = 1;
+        }
+        let (new, _) = reg(&s, "c", "none");
+        assert!(s
+            .issue_tokens(&me(), &new, RURI, AUD, None, s.epoch())
+            .is_some());
+        assert!(s.established_client(&manual).is_some(), "never evicted");
+        assert!(
+            s.established_client(&ids[0]).is_none(),
+            "LRU self-registered"
+        );
+        assert!(s.established_client(&ids[1]).is_some());
+        assert_eq!(s.stats().0, MAX_ESTABLISHED + 1, "200 self-registered + 1");
+    }
+
+    /// The refresh token of an app added by hand is kept: five uses in a
+    /// row and two at the same moment all work, each with a fresh access
+    /// token and the same refresh token; its 30 days start again at most once
+    /// a day; the epoch, the client and the expiry are still checked.
+    #[test]
+    fn manual_refresh_token_is_kept_and_renewed() {
+        let s = Store::in_memory();
+        let (id, _) = s.create_manual_client("By hand", RURI).unwrap();
+        let rt = s
+            .issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        for _ in 0..5 {
+            let r = s.redeem_refresh(&rt, &id).unwrap();
+            assert!(r.kept);
+            assert_eq!(r.record.identity(), me());
+            assert_eq!(r.record.redirect_uri, RURI);
+            let set = s.renew_kept_refresh(&rt, &id, AUD, r.epoch).unwrap();
+            assert_eq!(set.refresh_token, rt, "the same refresh token back");
+            assert_eq!(set.expires_in, ACCESS_TOKEN_TTL_SECS);
+            let c = s.verify_access_token(&set.access_token, AUD).unwrap();
+            assert_eq!(
+                (c.cid.as_str(), c.ruri.as_str(), c.sub.as_str()),
+                (id.as_str(), RURI, "user-1")
+            );
+        }
+        // Twice at the same moment: both redeemed before either issues.
+        let a = s.redeem_refresh(&rt, &id).unwrap();
+        let b = s.redeem_refresh(&rt, &id).unwrap();
+        assert!(s.renew_kept_refresh(&rt, &id, AUD, a.epoch).is_some());
+        assert!(s.renew_kept_refresh(&rt, &id, AUD, b.epoch).is_some());
+        assert_eq!(s.stats().1, 1, "still exactly one refresh token");
+        assert!(s.lock().used.is_empty(), "nothing rotated away");
+        // Renewed less than a day ago: nothing changes, nothing to write.
+        let h = sha256_hex(&rt);
+        let (gen, exp) = {
+            let g = s.lock();
+            (g.generation, g.refresh[&h].expires_at)
+        };
+        let r = s.redeem_refresh(&rt, &id).unwrap();
+        s.renew_kept_refresh(&rt, &id, AUD, r.epoch).unwrap();
+        assert_eq!(s.lock().generation, gen);
+        assert_eq!(s.lock().refresh[&h].expires_at, exp);
+        // A day or more since the last start: the 30 days start again (written).
+        s.lock().refresh.get_mut(&h).unwrap().expires_at -= KEPT_REFRESH_RENEW_SECS + 5;
+        let r = s.redeem_refresh(&rt, &id).unwrap();
+        s.renew_kept_refresh(&rt, &id, AUD, r.epoch).unwrap();
+        assert!(s.lock().refresh[&h].expires_at >= now() + REFRESH_TOKEN_TTL_SECS - 5);
+        assert!(s.lock().generation > gen, "one write for the renewal");
+        // A stale epoch (sign-out in between) mints nothing.
+        let r = s.redeem_refresh(&rt, &id).unwrap();
+        assert!(s.renew_kept_refresh(&rt, &id, AUD, r.epoch + 1).is_none());
+        // An expired token is refused (and burned, as for every app).
+        s.lock().refresh.get_mut(&h).unwrap().expires_at = now() - 1;
+        assert_eq!(
+            s.redeem_refresh(&rt, &id).unwrap_err(),
+            RefreshError::Invalid
+        );
+        assert!(!s.lock().refresh.contains_key(&h));
+        // Presented by another client: refused and burned, as for every app.
+        let rt2 = s
+            .issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        assert_eq!(
+            s.redeem_refresh(&rt2, "someone-else").unwrap_err(),
+            RefreshError::Invalid
+        );
+        assert!(s.redeem_refresh(&rt2, &id).is_err());
+    }
+
+    /// For a self-registered app nothing changed: `redeem_refresh` rotates
+    /// the token, a quick retry is refused, a later reuse revokes the family;
+    /// `renew_kept_refresh` refuses it.
+    #[test]
+    fn self_registered_refresh_still_rotates_through_redeem_refresh() {
+        let (s, cid) = with_client();
+        let first = s
+            .issue_tokens(&me(), &cid, RURI, AUD, None, s.epoch())
+            .unwrap();
+        let r = s.redeem_refresh(&first.refresh_token, &cid).unwrap();
+        assert!(!r.kept);
+        assert!(
+            s.renew_kept_refresh(&first.refresh_token, &cid, AUD, r.epoch)
+                .is_none(),
+            "only for an app added by hand"
+        );
+        let next = s
+            .issue_tokens(
+                &r.record.identity(),
+                &cid,
+                RURI,
+                AUD,
+                Some(&r.record.family),
+                r.epoch,
+            )
+            .unwrap();
+        assert_ne!(next.refresh_token, first.refresh_token, "rotated");
+        assert_eq!(
+            s.redeem_refresh(&first.refresh_token, &cid).unwrap_err(),
+            RefreshError::Invalid
+        );
+        for u in s.lock().used.values_mut() {
+            u.rotated_at -= REUSE_GRACE_SECS + 1;
+        }
+        assert_eq!(
+            s.redeem_refresh(&first.refresh_token, &cid).unwrap_err(),
+            RefreshError::Reused
+        );
+        assert!(
+            s.redeem_refresh(&next.refresh_token, &cid).is_err(),
+            "a token used twice signs the app out"
+        );
+    }
+
+    /// "Sign out everyone" and removing the app end an app added by hand's
+    /// tokens, also a refresh that was in flight.
+    #[test]
+    fn sign_out_everyone_and_removal_end_a_manual_apps_tokens() {
+        let s = Store::in_memory();
+        let (id, _) = s.create_manual_client("By hand", RURI).unwrap();
+        let set = s
+            .issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+            .unwrap();
+        let in_flight = s.redeem_refresh(&set.refresh_token, &id).unwrap();
+        assert_eq!(s.revoke_all(), 1);
+        assert!(s.verify_access_token(&set.access_token, AUD).is_none());
+        assert!(s.redeem_refresh(&set.refresh_token, &id).is_err());
+        assert!(s
+            .renew_kept_refresh(&set.refresh_token, &id, AUD, in_flight.epoch)
+            .is_none());
+        assert!(
+            s.established_client(&id).is_some(),
+            "the app itself stays, like every app"
+        );
+        let set = s
+            .issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+            .unwrap();
+        let in_flight = s.redeem_refresh(&set.refresh_token, &id).unwrap();
+        assert!(s.remove_client(&id));
+        assert!(s
+            .renew_kept_refresh(&set.refresh_token, &id, AUD, in_flight.epoch)
+            .is_none());
+        assert!(s.redeem_refresh(&set.refresh_token, &id).is_err());
+        assert!(s.client(&id).is_none());
+        assert!(s
+            .issue_tokens(&me(), &id, RURI, AUD, None, s.epoch())
+            .is_none());
+        assert_eq!(s.manual_client_count(), 0);
+    }
+
+    /// A store written by 0.7.1 (no `manual` field) loads; its clients are
+    /// self-registered.
+    #[test]
+    fn store_without_the_manual_field_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("sfs-oauth-store-nomanual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        let file = serde_json::json!({
+            "version": 2,
+            "signing_key": B64.encode([5u8; 32]),
+            "clients": {
+                "app-1": { "redirect_uris": [RURI], "client_name": "App", "auth_method": "none", "created_at": 5 },
+                "sfsapp_x": { "redirect_uris": [RURI], "client_name": "Hand", "auth_method": "client_secret_basic", "secret_sha256": "ab", "created_at": 6, "manual": true },
+            },
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let s = Store::load(path);
+        assert_eq!(s.stats().0, 2);
+        assert!(!s.established_client("app-1").unwrap().manual);
+        assert!(s.established_client("sfsapp_x").unwrap().manual);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Fix round after the review of part 2 ──
+
+    /// At the limit of 500 live refresh tokens the one that EXPIRES first is
+    /// pushed out. A kept token (an app added by hand) keeps the date of its
+    /// first sign-in, so by the date it would be the first to go after a
+    /// month; its 30 days start again at each renewal, so by the expiry it is
+    /// not.
+    #[test]
+    fn kept_token_is_not_the_first_to_go_at_the_token_limit() {
+        let s = Store::in_memory();
+        let (manual, _) = s.create_manual_client("By hand", RURI).unwrap();
+        let kept = s
+            .issue_tokens(&me(), &manual, RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        let kept_hash = sha256_hex(&kept);
+        // First signed in 40 days ago; renewed since (its expiry is 30 days off).
+        s.lock().refresh.get_mut(&kept_hash).unwrap().created_at = now() - 40 * 24 * 3600;
+        let mut others = Vec::new();
+        for _ in 0..(MAX_REFRESH_TOKENS - 1) {
+            others.push(sha256_hex(&s.issue_refresh_token("sc1-other", &me(), RURI)));
+        }
+        // One of them expires before all the rest.
+        let first_out = others[7].clone();
+        s.lock().refresh.get_mut(&first_out).unwrap().expires_at = now() + 3600;
+        assert_eq!(s.stats().1, MAX_REFRESH_TOKENS);
+        // One more sign-in at the limit.
+        let newest = sha256_hex(&s.issue_refresh_token("sc1-other", &me(), RURI));
+        let g = s.lock();
+        assert_eq!(g.refresh.len(), MAX_REFRESH_TOKENS, "still at the limit");
+        assert!(g.refresh.contains_key(&kept_hash), "the kept token stays");
+        assert!(g.refresh.contains_key(&newest));
+        assert!(
+            !g.refresh.contains_key(&first_out),
+            "the token that expires first is pushed out"
+        );
+    }
+
+    /// An in-memory store has no file; a store loaded from a path has one,
+    /// also before anything was written to it.
+    #[test]
+    fn a_store_knows_whether_it_has_a_file() {
+        assert!(!Store::in_memory().is_persistent());
+        let dir = std::env::temp_dir().join(format!("sfs-oauth-store-pers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::load(dir.join("store.json"));
+        assert!(s.is_persistent());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `is_by_hand` is the mark AND a stored secret; a record with the mark
+    /// and no secret hash (no flow makes one) is an ordinary app at every
+    /// place in the store: its refresh token rotates and is never kept.
+    #[test]
+    fn a_mark_without_a_secret_is_an_ordinary_app_in_the_store() {
+        let record = |manual: bool, secret: Option<&str>| Client {
+            redirect_uris: vec![RURI.into()],
+            client_name: "X".into(),
+            auth_method: "none".into(),
+            secret_sha256: secret.map(sha256_hex),
+            created_at: now(),
+            last_used: 0,
+            owner: String::new(),
+            manual,
+        };
+        assert!(record(true, Some("s")).is_by_hand());
+        assert!(
+            !record(true, None).is_by_hand(),
+            "the mark alone is not enough"
+        );
+        assert!(
+            !record(false, Some("s")).is_by_hand(),
+            "a secret alone is not either"
+        );
+        assert!(!record(false, None).is_by_hand());
+
+        let s = Store::in_memory();
+        s.put_client_for_tests("marked", record(true, None));
+        let rt = s
+            .issue_tokens(&me(), "marked", RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        let rt2 = s
+            .issue_tokens(&me(), "marked", RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        // renew_kept_refresh refuses it and leaves the token where it was.
+        assert!(s
+            .renew_kept_refresh(&rt2, "marked", AUD, s.epoch())
+            .is_none());
+        assert!(s.lock().refresh.contains_key(&sha256_hex(&rt2)));
+        // redeem_refresh rotates: not kept, the token is used up.
+        let r = s.redeem_refresh(&rt, "marked").unwrap();
+        assert!(!r.kept);
+        assert!(!s.lock().refresh.contains_key(&sha256_hex(&rt)));
+        assert!(s.lock().used.contains_key(&sha256_hex(&rt)));
+        assert_eq!(
+            s.redeem_refresh(&rt, "marked").unwrap_err(),
+            RefreshError::Invalid
+        );
+    }
+
+    /// Another app added by hand, with its own secret, cannot use this
+    /// app's kept token: refused, and the token is used up (as a token
+    /// presented by another client is today); the client check in
+    /// `renew_kept_refresh` holds on its own.
+    #[test]
+    fn another_app_by_hand_cannot_use_a_kept_token() {
+        let s = Store::in_memory();
+        let (a, _) = s.create_manual_client("A", RURI).unwrap();
+        let (b, _) = s.create_manual_client("B", RURI).unwrap();
+        // The check in `renew_kept_refresh` alone: it mints nothing for B and
+        // leaves A's token where it was.
+        let rt = s
+            .issue_tokens(&me(), &a, RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        assert!(s.renew_kept_refresh(&rt, &b, AUD, s.epoch()).is_none());
+        assert!(
+            s.redeem_refresh(&rt, &a).unwrap().kept,
+            "A's token is intact"
+        );
+        // `redeem_refresh`: B presents A's token.
+        let res = s.redeem_refresh(&rt, &b);
+        assert_eq!(res.unwrap_err(), RefreshError::Invalid);
+        assert!(
+            s.redeem_refresh(&rt, &a).is_err(),
+            "burned for A too, as for every app"
+        );
+        // A stranger (any other client) presenting a leaked kept token burns it too.
+        let rt = s
+            .issue_tokens(&me(), &a, RURI, AUD, None, s.epoch())
+            .unwrap()
+            .refresh_token;
+        let (sealed, _) = reg(&s, "anyone", "none");
+        assert!(s.redeem_refresh(&rt, &sealed).is_err());
+        assert!(s.redeem_refresh(&rt, &a).is_err());
+    }
+
+    /// A refused refresh ends a kept token — only the token of the app that
+    /// presents it, and only for an app added by hand (the others' tokens are
+    /// ended by rotation).
+    #[test]
+    fn a_refused_refresh_ends_only_a_kept_token_of_its_own_app() {
+        let s = Store::in_memory();
+        let (a, _) = s.create_manual_client("A", RURI).unwrap();
+        let (b, _) = s.create_manual_client("B", RURI).unwrap();
+        let (sealed, _) = reg(&s, "Self", "none");
+        let issue = |cid: &str| {
+            s.issue_tokens(&me(), cid, RURI, AUD, None, s.epoch())
+                .unwrap()
+                .refresh_token
+        };
+        let (rt_a, rt_b, rt_s) = (issue(&a), issue(&b), issue(&sealed));
+        let gen = s.lock().generation;
+        assert!(!s.end_kept_refresh(&rt_a, &b), "not B's token");
+        assert!(!s.end_kept_refresh(&rt_s, &sealed), "not an ordinary app's");
+        assert!(!s.end_kept_refresh("never-issued", &a));
+        assert_eq!(
+            s.lock().generation,
+            gen,
+            "nothing changed, nothing to write"
+        );
+        assert_eq!(s.stats().1, 3);
+        assert!(s.end_kept_refresh(&rt_a, &a));
+        assert!(s.lock().generation > gen, "one write for the end");
+        assert_eq!(s.stats().1, 2);
+        assert_eq!(
+            s.redeem_refresh(&rt_a, &a).unwrap_err(),
+            RefreshError::Invalid
+        );
+        assert!(s.redeem_refresh(&rt_b, &b).unwrap().kept, "B's is intact");
+        assert!(!s.redeem_refresh(&rt_s, &sealed).unwrap().kept);
     }
 }

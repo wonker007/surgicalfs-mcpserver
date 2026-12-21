@@ -110,6 +110,7 @@ body {
 }
 .dir-chip button:hover { color: var(--danger); }
 .dir-warning { color: var(--warn); font-size: 13px; margin-top: 8px; }
+.dir-note { color: var(--text-muted); font-size: 13px; margin-top: 8px; }
 
 /* Profile cards */
 .profiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
@@ -273,7 +274,7 @@ body {
     <div class="subtitle">Configuration generator</div>
   </div>
   <div class="header-right">
-    <span class="version-badge">v0.7.1</span>
+    <span class="version-badge">v0.7.3</span>
     <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode" id="themeBtn">&#9790;</button>
   </div>
 </div>
@@ -295,6 +296,7 @@ body {
   <div class="dir-error" id="dirError"></div>
   <div class="dir-chips" id="dirChips"></div>
   <div class="dir-warning" id="dirWarning">At least one directory is required</div>
+  <p class="dir-note">The dashboard (Settings, &ldquo;Folders the tools can reach&rdquo;) can change these folders too. The list saved there is kept beside the config file, in a file named after it (<code>surgicalfs.toml.folders.json</code> for <code>surgicalfs.toml</code>), and takes the place of this list for every start with that config file until you choose &ldquo;Back to the config file&rdquo; in the dashboard. That is refused while this config file could not start the server. A change made there applies at the next restart.</p>
 </div>
 
 <!-- Section 2: Profile quick-start -->
@@ -518,7 +520,7 @@ body {
 
 <!-- Footer -->
 <div class="footer">
-  <span>SurgicalFS v0.7.1</span>
+  <span>SurgicalFS v0.7.3</span>
   <a href="https://github.com/wonker007/surgicalfs-mcpserver" target="_blank">GitHub</a>
   <span>MIT License</span>
 </div>
@@ -990,9 +992,11 @@ ${bin} --config ${configPath}
 #    a custom MCP connector (or server) with the URL:
 #      https://mcp.example.com/mcp
 #
-# 3. Open the dashboard on this computer (never expose it): type or paste
-#      http://127.0.0.1:9787/dashboard
-#    into the address bar (links from other web pages are refused).
+# 3. Link a browser to the dashboard, once (only a linked browser can use it):
+#      ${bin} --dashboard-link --config ${configPath}
+#    It prints the dashboard's address and a key. Open that address on this
+#    computer (never expose it): type or paste it into the address bar (links
+#    from other web pages are refused), then paste the key into the page.
 #    Access tab: finish sign-in setup, then approve your app under Requests
 #    and add yourself with an invite link.
 #

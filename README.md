@@ -5,7 +5,7 @@ conversation. SurgicalFS speaks the [Model Context Protocol](https://modelcontex
 (MCP), so any MCP app — desktop assistants, code editors, command-line agents, web-based
 AI apps — can use it to read, search, edit and inspect files on your computer.
 
-**Version 0.7.1** · **50 tools** · single Rust binary · developed and tested on
+**Version 0.7.3** · **50 tools** · single Rust binary · developed and tested on
 Windows; also builds and passes its tests on Linux; not yet built on macOS · MIT
 licence
 
@@ -65,8 +65,10 @@ cost on your setup.
 - [Configuration](#configuration)
 - [File size limits](#file-size-limits)
 - [Remote access](#remote-access)
+- [Connecting AI services](#connecting-ai-services)
 - [The dashboard](#the-dashboard)
 - [Security model](#security-model)
+- [Upgrading from 0.7.1](#upgrading-from-071) (this also covers 0.7.2 and 0.7.3)
 - [Upgrading from 0.7.0](#upgrading-from-070)
 - [Upgrading from 0.6](#upgrading-from-06)
 - [Development](#development)
@@ -155,6 +157,7 @@ and connect over the internet — see [Remote access](#remote-access).
 | `--bind <address:port>` | HTTP address for `/mcp` (default `127.0.0.1:8787`). Overrides `[server] bind`. |
 | `--idle-timeout-secs <n>` | stdio only: exit after *n* idle seconds (default 0 = never). For old gateway setups. |
 | `--log-level <level>` | `error`, `warn`, `info` (default), `debug`, `trace`. `RUST_LOG` overrides it. |
+| `--dashboard-link` | Print the dashboard's address and the key that links a browser to it, each on a line of its own, then end. Starts no server. Use it with the same `--config` (or folders) as the server. See [Linking a browser](#linking-a-browser). |
 | `<folder> ...` | Allowed folders, when there is no configuration file. |
 
 ---
@@ -164,6 +167,15 @@ and connect over the internet — see [Remote access](#remote-access).
 50 tools in 11 categories. Every tool checks the path against your allowed folders
 before it touches the disk. Tools marked ✎ change files and are switched off by
 `--read-only`.
+
+Every tool says whether it only reads. Clients that ask you to confirm a call before a
+tool changes something use this, and skip the confirmation for tools that only read.
+`create_directory` and `file_append` also say that they only add, and never replace or
+remove anything.
+
+The server takes a number, a yes/no value or a list also when a client sends it in
+another form: `3.0` or `"3"` for 3, `"true"` for true, a list written as JSON text. A
+text parameter is never changed: a file whose content is `123` is written as `123`.
 
 ### inspect (4)
 
@@ -197,7 +209,7 @@ before it touches the disk. Tools marked ✎ change files and are switched off b
 | Tool | What it returns |
 |------|-----------------|
 | `json_query` | Only the nodes matching a JSONPath expression (RFC 9535). |
-| `json_mutate` ✎ | Set, delete, insert or append at JSONPath locations. Returns the results, not the document. |
+| `json_mutate` ✎ | Set, delete, insert or append at JSONPath locations. `set`, `insert` and `append` need a `value` (send `null` to write null). Returns the results, not the document. |
 
 ### csv (4)
 
@@ -352,7 +364,7 @@ warning. [`surgicalfs.toml.example`](surgicalfs.toml.example) explains every key
 
 | Section · key | Default | Meaning |
 |---------------|---------|---------|
-| `[security] allowed_directories` | — (required) | Folders the server may use. |
+| `[security] allowed_directories` | — (required) | Folders the server may use. The dashboard can change this list. A list saved there takes the place of this one until you go back to it (see [Choosing the folders in the dashboard](#choosing-the-folders-in-the-dashboard)). |
 | `[security] follow_symlinks` | `false` | Follow symbolic links. Links that lead outside the allowed folders are refused either way. |
 | `[security] read_only` | `false` | Switch off tools that change files (same as `--read-only`). |
 | `[security] max_file_size` | `5242880` (5 MiB) | Largest file a tool opens. See [File size limits](#file-size-limits). |
@@ -376,9 +388,10 @@ warning. [`surgicalfs.toml.example`](surgicalfs.toml.example) explains every key
 | `[runtime] idle_timeout_secs` | `0` | stdio only: exit when idle this long (0 = never). |
 | `[server] transport` | `"stdio"` | `stdio` or `http`. |
 | `[server] bind` | `"127.0.0.1:8787"` | HTTP address for `/mcp`. |
-| `[server] control_bind` | `"127.0.0.1:9787"` | Dashboard address. Must be a loopback address with a port. |
+| `[server] control_bind` | `"127.0.0.1:9787"` | Dashboard address. Must be a loopback address with a port. A name (`localhost:9787`) is bound at the first address it gives, and at no other: if that address is taken the server stops and says which. Write the address as numbers if you need a particular one. |
 | `[server] auth_token` | `""` | Bearer token for apps that can send a header. |
 | `[server] oauth_mode` | `"off"` | `off`, `auto_approve` or `full`. See [Sign-in](#sign-in-modes). |
+| `[server] allowed_origins` | none | Websites that may send requests to `/mcp` from a web browser, for a server with no access token and no sign-in. One exact origin per entry, such as `"https://app.example.com"`. See [Security model](#security-model). |
 | `[server] max_concurrent_requests` | `10` | Tool calls that may run at once; more get an "at capacity" error. |
 | `[server] request_timeout_secs` | `120` | Reserved; not used yet. |
 | `[logging] log_dir` | `""` | Folder for daily JSON log files (empty = console only). |
@@ -610,6 +623,9 @@ such as `com.example.app:/callback`; browser and system schemes are always refus
 Removing an app cuts off its sessions at once. Approvals apply immediately, without a
 restart.
 
+An AI service that asks for a client ID and a client secret in its own settings does not
+register itself. See [Connecting AI services](#connecting-ai-services).
+
 ### Allowing people
 
 Nobody can sign in until you allow them. Two ways:
@@ -667,36 +683,348 @@ shuts down gracefully: open requests finish, then the process exits.
 
 ---
 
+## Connecting AI services
+
+A web-based AI service connects over the internet. It needs two things from your server:
+
+- An HTTPS address that ends in `/mcp`, for example `https://mcp.example.com/mcp` (see
+  [Run over HTTP](#run-over-http)).
+- Sign-in. Choose "Sign-in required" and allow the people who may use it (see
+  [Sign-in modes](#sign-in-modes) and [Allowing people](#allowing-people)). Sign-in is
+  what protects the server.
+
+How you connect depends on how the service identifies itself.
+
+### A service that connects by itself
+
+Most services register themselves when you give them the server's address. Connect from
+the service. The first attempt is refused, and the service shows up on the dashboard's
+Access tab under **Requests**. Allow it and connect again, as described in
+[Approving AI apps](#approving-ai-apps). Nothing else is needed.
+
+### A service that asks for a client ID and a client secret
+
+Some services cannot register themselves. Their own settings ask the administrator to
+type a client ID and a client secret. For these, make the two values on the dashboard:
+
+1. On the dashboard's Access tab, in the **AI apps** card, press **Add an app with a
+   client ID and secret**. "Sign-in required" must be running, and the server must have
+   been started with a configuration file: without one it keeps its sign-in data in
+   memory only, and the app would be gone after the next restart. If a condition is not
+   met, the dashboard says so.
+2. Type a name (up to 40 characters) and the redirect address the service shows in its
+   settings. It must start with `https://`. The dashboard asks you to confirm the
+   address, as it does when you allow an app, and allows it in the same step.
+3. Copy the client ID and the client secret. **The secret is shown once.** The server
+   keeps only a one-way hash of it and cannot show it again. If it is lost, remove the
+   app under Connected apps and add it again.
+4. In the service's own settings, type:
+
+   | The service asks for | Type |
+   |----------------------|------|
+   | Server URL | `https://<your address>/mcp` |
+   | Authorization URL | `https://<your address>/authorize` |
+   | Token URL | `https://<your address>/token` |
+   | Client ID and client secret | the two values you copied |
+
+   If the service has a PKCE option, tick it. The service may send the secret in a header
+   or in the form; both work. Scopes can stay empty.
+5. Connect from the service. The person signs in with a provider and must be on the
+   allowed list, as for every app.
+
+An app added this way differs from a self-registered one in four ways:
+
+- **It is never pushed out.** A self-registered app is stored at its first sign-in, and
+  the least recently used one is pushed out when one person has 25 apps or the server
+  has 200. An app added by hand is stored at once, does not count toward those numbers
+  and is never pushed out. Its client ID and secret are typed into the service's
+  settings, and the service cannot register it again by itself. At most 20 apps can be
+  added by hand.
+- **It always has a secret**, and may send it either way: in an `Authorization: Basic`
+  header or in the form.
+- **It may sign in without PKCE.** If the service sends a PKCE challenge, it is checked
+  as for every app. If it sends none, the server accepts the request, because the app
+  proves itself with its secret when it exchanges the sign-in code. A self-registered
+  app without PKCE is still refused.
+- **Its refresh token does not change.** A refresh gives a new access token and the same
+  refresh token back, and its 30 days start again. Two refreshes at the same moment both
+  work.
+  - Why: some services ask for a fresh token often, and may start two sign-ins at once. A
+    refresh token that changed on every use would sign them out.
+  - Why it is safe: changing the token protects an app that has no secret. A stolen
+    refresh token of an app with a secret cannot be used without the secret.
+  - A refresh that is refused because the person or the redirect address is no longer
+    allowed ends that token. The person signs in again once they are allowed.
+
+Everything else is the same for both kinds. The person still signs in with a provider
+and must be on the allowed list, the consent page is shown (it says that the operator
+added the app in this server's dashboard, so that a person can tell it from another app
+that gave itself the same name), the redirect address is checked again every time a
+token is used, and access tokens last one hour. "Sign out everyone" and removing the
+app end its tokens at once. Removing the app does not take its redirect address off the
+allowed list; remove it under AI apps if nothing else uses it.
+
+### What the service must be able to reach
+
+- `/mcp` and `/token`: called by the service's own computers.
+- `/authorize`, and each provider's `/oauth/<id>/callback`: opened by the person's
+  browser.
+
+A firewall or an address allowlist in front of the server must let these through (see
+[Firewalls](#firewalls)). A service may not publish the addresses it calls from. Then an
+allowlist cannot name them, and sign-in is what protects the server.
+
+### In the service
+
+- **Read-only marks.** Every tool arrives marked as read-only or not. Some services ask
+  you to confirm each call to a tool that is not read-only, and do not ask for the tools
+  that only read. The tools marked ✎ in [Tools](#tools) change files.
+- **Tools may start switched off.** A service may show the tools of a new connection as
+  switched off until an administrator enables them. Enable the ones you want.
+- **Fewer enabled tools work better in some services.** Some services reach their tools
+  less reliably when many are enabled at once. The 14 tools of the `compat` category
+  repeat other tools under the reference server's names, except `read_media_file`, the
+  image viewer, which has no other name. To leave them out, list the other categories
+  under `[tools] enable` (the "Core + formats" profile in
+  [Tool categories](#tool-categories) is exactly that), or switch `compat` off on the
+  dashboard's Tools tab.
+
+### If it does not connect
+
+The server's access log shows every request the service makes: the method and path, the
+status, the `Origin` and `MCP-Protocol-Version` headers, and whether an `Authorization`
+header came with it (never its value). For each call it also shows the name of the call
+(`initialize`, `tools/list`, `tools/call`), and for `initialize` the protocol version and
+the client's name. Read it on the dashboard's Logs tab (file logging must be on; see
+`[logging] log_dir`) or on the console. A request that never shows up was stopped before
+it reached the server, usually by a firewall or a wrong address.
+
+---
+
 ## The dashboard
 
 In HTTP mode a second listener serves a dashboard at `http://127.0.0.1:9787/dashboard`
 (`[server] control_bind`). It is only reachable from your own computer and is never
-meant to go through a tunnel. **Type or paste that address into your browser's address
-bar** (or use a bookmark). A link on a web page — including this README viewed on a
-website — is refused on purpose. Six tabs:
+meant to go through a tunnel. Only a browser that you have linked can use it; the first
+time, link it as described below. **Type or paste the address into your browser's
+address bar** (or use a bookmark). A link on a web page — including this README viewed
+on a website — is refused on purpose. Six tabs:
 
 | Tab | What it is for |
 |-----|----------------|
 | **Overview** | Is the server healthy? Requests, errors, average response time, calls in progress and memory, with small trend lines; a response-time chart you can compare with today and the last 7 days; a live feed of tool calls (file names only, never contents); the connection path. |
-| **Access** | Who and what may connect: sign-in mode and public address, sign-in providers, **Requests** from AI apps waiting for approval, allowed AI apps and connected apps, people and invite links, the access token for header-based apps, firewall help, "Sign out everyone", and reset to the configuration file. A first-run guide walks through setting up sign-in. |
+| **Access** | Who and what may connect: sign-in mode and public address, sign-in providers, **Requests** from AI apps waiting for approval, allowed AI apps and connected apps, apps with a client ID and secret for services that ask for one, people and invite links, the access token for header-based apps, firewall help, "Sign out everyone", and reset to the configuration file. A first-run guide walks through setting up sign-in. |
 | **Tools** | Switch tools and categories on or off while the server runs (saved in `surgicalfs-state.json`). Read-only mode cannot be overridden here. |
 | **Usage** | Where the tokens go: the tool list versus tool results, and bytes and estimated tokens per tool and per folder. Today / 7 / 30-day history and downloads need file logging. |
 | **Logs** | Turn file logging (logs plus usage history) on or off — applies after a restart — and read or download log files. |
-| **Settings** | File size limits (live), dashboard refresh rate and feed length (saved in the browser), and server facts. |
+| **Settings** | The folders the tools can reach, chosen in a tree (applies at the next restart); file size limits (live); dashboard refresh rate and feed length (saved in the browser); this browser and the dashboard key ("Forget this browser", "Unlink all browsers"); and server facts. |
 
 Restart and Stop sit in the header. When a change needs a restart, a bar lists what is
 waiting and offers **Restart now**.
+
+### Linking a browser
+
+The dashboard page holds no secret. A browser is linked to it once, with the
+**dashboard key**: a random key the server makes at its first start over HTTP and keeps
+in `surgicalfs-dashboard.key`, next to the configuration file.
+
+1. On the computer that runs the server, run the program with `--dashboard-link` and
+   the same configuration as the server (a server that was started with folders and no
+   configuration file is asked with the same folders):
+
+   ```bash
+   surgicalfs-mcp --dashboard-link --config /path/to/surgicalfs.toml
+   ```
+
+   It prints these two lines (and a short hint on the error output) and ends:
+
+   ```text
+   Dashboard address: http://127.0.0.1:9787/dashboard
+   Key to paste: <the key>
+   ```
+
+   It starts no server and changes nothing. Run it as an account that can read the key
+   file (see [Who can read the dashboard key](#who-can-read-the-dashboard-key)). The
+   address is the one the server really listens on, written as numbers.
+2. Open that address in the browser you want to link, and paste the key (or everything
+   the command printed) into the box the page shows. The page turns the key into a
+   signing key that no page's script can read back out, keeps that in this browser's
+   storage for this address, and drops the text. From then on, opening the address is
+   enough. (The browser writes that storage into its profile folder, so a program that
+   runs as you and can read that folder can read the key; see "Known limitations".)
+
+The key is never part of an address (an address stays in the browser's history) and is
+never sent from the browser. To get the control token of a server start, the page asks the
+server for a one-time question (a *nonce*) and answers it with a **proof** that only the
+holder of the key can make. The server checks the proof and gives the token. The token is
+kept in memory only. After a restart the page asks again by itself, and nothing reloads.
+
+The page links a browser, and keeps and uses a key, **only at the server's own address**:
+the one the server prints, as numbers. Opened under another name (`localhost`), it shows
+that address and asks for no key, because a name can lead a browser to another program on
+this computer.
+
+A browser that is not linked shows one card: what the page is, the command that prints
+the address and the key, and a box to paste the key into. If the browser keeps a key that
+the server does not accept (the key was changed, or this is another server), the page
+says so and offers to forget it; it deletes nothing by itself. If the key is the one the
+command just printed, restart the server: its key file was changed while it ran, or it
+could not save its key, and its log says which.
+
+In **Settings → This browser and the dashboard key**:
+
+- **Forget this browser** removes the key from this browser. The card shows which key
+  this browser keeps (a short mark, for example `1a2b3c4d`, the same one a second tab
+  shows).
+- **Unlink all browsers** makes a new key **and a new control token**. Every browser is
+  unlinked, **this one too**: the answer carries neither the new key nor the new token,
+  and the page shows the link card again. To link a browser again, run
+  `--dashboard-link` and paste the new key. Every open page is cut off at once (its live
+  feed ends and its token no longer works).
+
+The key is a secret: keep it as private as a password. Browsers keep data per address, so
+a browser is linked for the address the server listens on; if you change `control_bind`
+(or the port), link it again. A browser that offers no cryptography on the address, or
+does not let pages keep data, still links, but only for as long as the tab is open: link
+it again each time (the card says so).
+
+### Choosing the folders in the dashboard
+
+**Settings → Folders the tools can reach** shows which folders the tools may use and lets
+you change them without editing the configuration file.
+
+- **Now** lists the folders this run uses and where the list came from: the
+  configuration file, the dashboard, or the command line. A folder that is not there
+  shows "not found".
+- **After the restart** is the list you are editing. It marks in words what the list adds
+  to the folders running now, and what it takes away.
+- The **tree** under them starts at your drives (or at `/`) and opens one level at a
+  time. Tick a folder to allow it and everything inside it.
+  - A folder inside a ticked one shows ticked and greyed, with the folder that allows it.
+  - A folder that cannot be allowed says why.
+  - A link is shown with where it leads. The server never opens a link or walks through
+    it. **Add the folder this leads to** adds the folder the link points at. It is offered
+    only for a link that the server follows on this computer. A link that leads to another
+    computer says so, and so does a link written in a form the server does not follow. For
+    both, add the folder by its own path.
+  - A folder in which a disk is mounted is an ordinary folder, shown and opened like any
+    other.
+  - The tree judges a path from its text and from the links in it. It refuses a path that
+    goes through a link at any part.
+  - A folder with more than 2,000 folders in it shows the first 2,000. A name that the
+    server had to clean (hidden characters) says so.
+- **Add a folder by its path** is for a folder the tree does not show, for example one on
+  another computer. When you press **Add**, the server looks at the path to find out what
+  it is. For a path on another computer it connects there, as its own account, at that
+  moment: before any warning is shown.
+- **Save** asks the server to check the list. It then shows the server's own answer before
+  anything is written: what is added and taken away, the full paths, and every warning.
+  **Discard changes** drops what you changed on this page.
+
+**A change applies when the server restarts.** The running folders never change while the
+server runs. The bar at the top says "allowed folders" and offers **Restart now**.
+
+**Where the list is kept.** The dashboard's list takes the place of the configuration
+file's list for as long as it exists. It holds for every start with that configuration
+file, over HTTP or over stdio (a server without a dashboard follows it too).
+
+- It lies in the folder that the configuration file's path was given in, next to the other
+  settings files. Its name is made from the configuration file's name:
+  `<configuration file name>.folders.json` (for `surgicalfs.toml`:
+  `surgicalfs.toml.folders.json`). A second configuration file in the same folder has a
+  list of its own.
+- The name is taken from the configuration file's real name, so another spelling of the
+  same path (another letter case, a closing dot, a short name) gives the same list.
+- It is not a secret. It is as protected as the folder it lies in: everyone who may create
+  files in that folder can set the allowed folders, as with the other settings files there.
+- The configuration file itself is never changed.
+
+**Back to the config file** removes the saved list. After the next restart the
+configuration file's list applies again. The server reads the configuration file as it is
+on disk at that moment. It **refuses to go back (and removes nothing) while it would not
+start from that file**: when the file cannot be read, lists no folder, or names a folder
+that cannot be found. The page shows the same: the button waits, with a sentence beside
+it. Correct the configuration file, or keep the dashboard's list.
+
+What the dashboard **refuses** to allow:
+
+- A folder that is, or holds (at any depth), the server's own program, its configuration
+  file or the folder of its settings files (the dashboard key, the sign-in files). A tool
+  could then replace the program or read the keys. When the configuration file is reached
+  through a link, both the folder the settings files really lie in (beside the link) and
+  the real file's own folder are protected. A folder beside them is allowed.
+- A path that does not exist, is not a folder, or is not a full path. A path that names a
+  device, a raw system path, or a volume that has no drive letter. A path with a `.` or
+  `..` part (write the path without them).
+- A link that leads to another computer. The path is walked part by part without following
+  anything: a link is read, and a link that stays on this computer is followed. A link
+  whose target is on another computer or on a network drive is refused with the target
+  shown, and nothing there is opened, as long as the server can look at every part of the
+  path. A part it cannot look at is refused too (a link it may not read could lead
+  anywhere). So is a link written in a form the server does not follow (a root with no
+  drive letter, say). If you mean the folder a refused link leads to, add it by its own
+  path.
+- More than 100 folders, or a path longer than 4,096 bytes.
+
+A folder that lies inside another folder of the list is left out, because it adds nothing.
+
+The confirm step **warns** about the following and still lets you save:
+
+- the top of a drive (the tools will reach the whole drive);
+- a folder on another computer, also on a network drive (the server connected there as its
+  own account to look at it);
+- a path that went through a link (the warning shows the text you gave and the real folder
+  it leads to);
+- a folder of the operating system or of installed programs (a tool that can write there
+  can change what the computer runs);
+- a user's whole profile folder, or a folder inside its settings (settings, saved sign-ins
+  and keys are kept there);
+- an empty list (the tools will reach nothing).
+
+**Save** writes only what the check answered. If a folder changed after you looked at the
+list (for example a link was put in its place), nothing is saved: the list is checked again
+and shown again.
+
+**At each start** the server looks at the saved folders again:
+
+- A folder that is gone, is no longer a folder, or now leads somewhere else (a link was put
+  in its place) is left out, with a warning in the log and a mark in the dashboard. The
+  server starts with the rest, also with none. Then every path is refused.
+- If the saved list itself cannot be read (damaged, written by another version, or not an
+  ordinary file), the server starts with **no folder at all** and says so in its log and at
+  the top of the card. It does not fall back to the configuration file's list, which may be
+  wider than the one you chose. The way out: save the list again, or go back to the
+  configuration file, or delete the file (the log names it), and restart. Over stdio there
+  is no dashboard, so there deleting the file is the way out; or start the server over HTTP
+  and save the list there.
+- A list written by hand that names a folder holding the server's own program,
+  configuration file or settings files still starts. The log has one warning line for each
+  such folder, and the "Now" list marks it.
+- A server started with its folders on the command line (no configuration file) shows them
+  and cannot change them here.
+
+Anyone who can use the dashboard can see folder names anywhere on this computer and widen
+what the tools reach. That is why only a linked browser can open it. Read-only mode does
+not change any of this: it is about what the tools may do.
 
 ### How the dashboard is protected
 
 - It listens on a loopback address only. `control_bind` must be `127.x.x.x:<port>`,
   `[::1]:<port>` or `localhost:<port>` with a port from 1 to 65535; anything else stops the
-  server at startup with a message naming the key. After binding, the server checks
-  again that the address it actually got is a loopback address.
-- The page that carries the token is only served when you opened it yourself: a typed
-  or pasted address, a bookmark, a link opened by another program, or the dashboard
-  reloading itself. A link or script on another web page gets a short refusal page
-  without the token ("The dashboard does not open from links on other pages…").
+  server at startup with a message naming the key. A name is bound at the first address
+  it gives and at no other (`--dashboard-link` prints that same address). After binding,
+  the server checks again that the address it actually got is a loopback address.
+- Only a linked browser can use it. The page and its two files hold no secret. The
+  dashboard key never travels. The page's script asks `POST /session` for a one-time
+  question (a nonce) and answers it with a proof made with the key. Only then does it get
+  the control token of this start. A wrong proof, and any other request, gets the same
+  short refusal. The server logs refusals at most once a minute, never with a key, a proof
+  or a nonce. `POST /session` answers only a request addressed to the server's own numeric
+  address.
+- The page is only served when you opened it yourself: a typed or pasted address, a
+  bookmark, a link opened by another program, or the dashboard reloading itself. A link
+  or script on another web page gets a short refusal page ("The dashboard does not open
+  from links on other pages…").
 - It answers only requests addressed to its own name — `127.0.0.1`, `localhost`,
   `[::1]` or the configured address, on its own port — and refuses changes sent from
   other websites. This stops a web page from reaching it by pointing its own domain at
@@ -706,11 +1034,14 @@ waiting and offers **Restart now**.
   plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, and
   `Cache-Control: no-store`. The page's script also refuses to run inside a frame.
-- Every API call needs a per-start random token plus the header `X-SurgicalFS-Ctl: 1`.
-  The token changes at each start. It is written to `surgicalfs-ctl.token` next to the
-  configuration file, and the dashboard page carries it in
-  `<meta name="sfs-ctl-token">`, which is how your browser gets it. The page never
-  stores it in the browser.
+- Every API call needs a random token, made for each start, plus the header
+  `X-SurgicalFS-Ctl: 1`. The token changes at each start, and again at "Unlink all
+  browsers". It is written to `surgicalfs-ctl.token` next to the configuration file, for
+  scripts that run as the server's own account. A linked browser gets it at
+  `POST /session`. The page keeps it in memory only and never stores it in the browser.
+  What the browser keeps is the signing key made from the dashboard key. No page's script
+  can read that back, but the browser's profile folder holds it all the same (see "Known
+  limitations").
 - Approving an app always goes through a confirmation that shows where sign-in results
   will be sent.
 - For the first second after the dashboard appears — opened, reloaded, or brought
@@ -719,22 +1050,60 @@ waiting and offers **Restart now**.
   afterwards works normally. Another page therefore cannot time a double-click so that
   the second click lands on a dashboard control.
 
-The page itself needs no login. **Any program or user account on the same computer
-that can open a connection to 127.0.0.1 can therefore use the dashboard** — see
-[Known limitations](#known-limitations).
+What this does not stop: a program that can read the dashboard key file can use the
+dashboard, and a program that holds the dashboard's address while the server is down can
+show its own page there — see [Known limitations](#known-limitations).
+
+### Who can read the dashboard key
+
+`surgicalfs-dashboard.key` is a private file like the other secret files (see
+[Files the server keeps](#files-the-server-keeps-next-to-the-configuration)): on Windows
+the account the server runs as, SYSTEM and the Administrators; elsewhere mode `0600`.
+
+On Windows one more account may **read** it: the owner of the folder that holds the
+configuration file, as Windows records it. That account gets read access only when it is
+an account or a group that is not a built-in one, and not the server's own.
+
+Whoever owns that folder can already replace the configuration, so the key gives them
+nothing they did not have. This matters when the server runs as a Windows service
+(LocalSystem): the person who owns the configuration's folder can then run
+`--dashboard-link` without administrator rights.
+
+When the owner cannot be found out, is a built-in account or group, or cannot be added to
+the file's permissions (an account that no longer exists, or a domain account while the
+domain cannot be reached), only the server's account and the Administrators can read the
+file. The server's log says so at the start that makes the key. An administrator can
+always read it.
+
+Elsewhere, run `--dashboard-link` as the account the server runs as, or with `sudo`.
 
 ### Control API
 
 Scripts can use the same API as the dashboard. Every route except the three dashboard
-files — the live feed `/events` included — needs `Authorization: Bearer <token>` and
-`X-SurgicalFS-Ctl: 1`. Read the token from `surgicalfs-ctl.token`, or, if your script
-runs under a different account from the server (for example, the server runs as a
-Windows service), from the `content` of `<meta name="sfs-ctl-token">` in
-`GET /dashboard`.
+files and `/session` — the live feed `/events` included — needs
+`Authorization: Bearer <token>` and `X-SurgicalFS-Ctl: 1`. A script that runs as the
+server's own account can read the token from `surgicalfs-ctl.token`. A script that runs
+under another account (for example, the server runs as a Windows service) reads the
+dashboard key from `surgicalfs-dashboard.key`, if that account may read it, and proves
+it at `POST /session` (the key itself is never sent). The script asks for a nonce (a
+one-time question, good for 60 seconds) and answers it with a proof: HMAC-SHA256 over the
+line `surgicalfs dashboard session v1`, a line feed and the nonce, keyed with the key's
+text, written as 64 lower-case hex digits.
+
+```powershell
+$ctl   = "http://127.0.0.1:9787"
+$key   = (Get-Content "<config folder>\surgicalfs-dashboard.key" -Raw).Trim()
+$nonce = (Invoke-RestMethod -Method Post "$ctl/session" -ContentType 'application/json' -Body '{"begin":true}').nonce
+$hmac  = New-Object System.Security.Cryptography.HMACSHA256 (,[Text.Encoding]::UTF8.GetBytes($key))
+$proof = -join ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("surgicalfs dashboard session v1`n$nonce")) | ForEach-Object { $_.ToString('x2') })
+$tok   = (Invoke-RestMethod -Method Post "$ctl/session" -ContentType 'application/json' -Body (@{ nonce = $nonce; proof = $proof } | ConvertTo-Json)).token
+```
 
 | Route | Method | Purpose |
 |-------|--------|---------|
-| `/dashboard`, `/dashboard.css`, `/dashboard.js` | GET | The dashboard (no authentication; `/dashboard` itself is refused when another web page opened it). |
+| `/dashboard`, `/dashboard.css`, `/dashboard.js` | GET | The dashboard (no authentication, no secret; `/dashboard` itself is refused when another web page opened it). |
+| `/session` | POST | No bearer; only at the server's own numeric address (another name gets `403` with that address). `{"begin": true}` → `{"nonce": "…"}` (good for 60 seconds). `{"nonce": "…", "proof": "<64 hex digits>"}` → `{"token": "<control token of this start>"}`. A nonce that is not this start's, is malformed or is over its time gets `400` and `This step is out of date. Begin again.`; a wrong proof, a body with a `key` field and every other body get `401` and `The dashboard key was not accepted.` The key itself is accepted nowhere. A change sent from another website is refused like every change. |
+| `/admin/dashboard-key` | POST | `{"action": "new"}` ("Unlink all browsers"): saves a new dashboard key, makes a new control token and writes it to `surgicalfs-ctl.token`, then answers `{"action": "new"}` and nothing else: neither the key nor the token is in the answer (the key leaves its file only through `--dashboard-link`; a script of the server's own account reads the token file). The request is checked again once it has taken its turn: of two sent at once with the same token, one is carried out and the other gets `401`. The old key and the old token are refused from then on, and open `/events` streams end. |
 | `/health` | GET | Status, version, uptime, memory, handles. |
 | `/ready` | GET | Configuration summary, folder reachability, log and analytics folders. |
 | `/metrics` | GET | Request counters, response-time buckets, process figures. |
@@ -744,11 +1113,58 @@ Windows service), from the `content` of `<meta name="sfs-ctl-token">` in
 | `/admin/auth` | GET, POST | Access-token status, including `restart_required`; `generate` (returns the new token once), `set` (does not echo it), `clear`. Changes apply after a restart. |
 | `/admin/logging` | GET, POST | File logging status; `enable`, `disable` (apply after a restart). |
 | `/admin/limits` | GET, POST | File size limits; `set`, `reset` (live). |
-| `/admin/oauth` | GET, POST | Sign-in settings, apps, people, invites and connected apps; actions such as `set_mode`, `put_provider`, `allow_app`, `clear_app_requests`, `create_invite`, `add_person`, `revoke_all`, `reset`. The app request list reports `apps_hidden`. Secrets are never returned. |
+| `/admin/folders` | GET, POST | The allowed folders. `GET` shows what runs now and what a restart would run. `POST` checks a list, saves it, or removes the dashboard's list (`check`, `save`, `config`). A change applies at the next restart. Details below the table. |
+| `/admin/folders/list?path=<full path>` | GET | The folders directly inside one folder (names only, never files; at most 2,000), or, without `path`, the drives (or `/`). Details below the table. |
+| `/admin/oauth` | GET, POST | Sign-in settings, apps, people, invites and connected apps; actions such as `set_mode`, `put_provider`, `allow_app`, `add_app_by_hand`, `clear_app_requests`, `create_invite`, `add_person`, `revoke_all`, `reset`. The app request list reports `apps_hidden`, and each connected app (`clients`) has `manual`, true when it was added by hand. Secrets are never returned, except the client secret of a new app, once, in the answer to `add_app_by_hand` (`added_app`), which needs "Sign-in required" running and a server started with a configuration file. |
 | `/analytics` | GET | Usage totals for this run, today, 7 and 30 days. |
 | `/analytics/export?range=today\|week\|month\|all` | GET | Raw usage history (JSON lines). |
 | `/logs` | GET | Log file list and the end of the newest file. |
 | `/logs/download?file=surgicalfs.log.YYYY-MM-DD` | GET | One log file (the date must be plain digits). |
+
+**`GET /admin/folders`** answers with these fields:
+
+- `source` (`config`, `dashboard` or `command line`), `can_change` and `why_not`.
+- `running`: the folders this run uses, each with `found` and `holds`. `holds` is `null`,
+  or `program`, `config` or `settings` when the folder is or holds one of the server's own
+  places.
+- `left_out`: the saved entries the start left out, each with its `reason`: `not found`,
+  `not a folder`, `not a full path`, `leads somewhere else now` or `cannot be looked at`.
+- `config`: the configuration file's own list as read at the start. `config_now`: the
+  configuration file as it is on disk now (`readable`, `problem`, and each folder with
+  `found`; `null` for folders given on the command line).
+- `saved`: the dashboard's list, or `null`. Also `saved_unreadable`, `started_unreadable`
+  and `restart_required`.
+- `max_entries`, `separator`, `ignore_case`, and `protected`: the places that cannot be
+  allowed (the program, the configuration file, and the folder of the settings files;
+  two entries when the configuration file is reached through a link).
+
+**`POST /admin/folders`** takes one of three actions:
+
+- `{"action": "check", "folders": [...]}` saves nothing. It answers the list as it would
+  be saved (`folders`: real paths, an entry inside another dropped), `dropped`, `warnings`
+  (`drive`, `share`, `link` with `from`, `system`, `profile`) and `empty`.
+- `{"action": "save", "folders": [...]}` checks the same way. It writes
+  `<configuration file name>.folders.json` only when the check gives back exactly the
+  entries it was sent. It answers as `GET` does.
+- `{"action": "config"}` removes that file ("Back to the config file").
+
+A refused list is `400` with the first entry and its reason. `save` and `config` are `409`
+while the folders came from the command line (and when there is no configuration file to
+keep the list beside). `save` is also `409` when the folders are not as they were checked.
+`config` is also `409` while the configuration file could not start the server (its reason
+is in the answer). A change applies at the next restart.
+
+**`GET /admin/folders/list?path=<full path>`**:
+
+- A link is listed with `target` (where it leads, as text: it is read, never opened),
+  `leaves` (it leads to another computer or a network drive) and `can_add` (the server
+  follows it on this computer, so the folder it leads to can be added from here; `false`
+  for every folder that is no link). A folder in which a disk is mounted is listed as a
+  folder (`link` is false).
+- A path on another computer or a network drive, a device or a raw system path, a
+  relative path, one with a `.` or `..` part, one with a colon in a part (Windows) and one
+  that goes through a link at any part get `400` before anything is opened.
+- At most two listings run at once; a third gets `429`.
 
 Example — switch off the editing tools:
 
@@ -763,23 +1179,42 @@ curl -X POST http://127.0.0.1:9787/admin/tools \
 
 | File | Holds | Secret? |
 |------|-------|---------|
-| `surgicalfs-ctl.token` | The dashboard token for this run | Yes |
+| `surgicalfs-ctl.token` | The control token for this run (scripts that run as the server's own account); written again by "Unlink all browsers" | Yes |
+| `surgicalfs-dashboard.key` | The dashboard key a browser is linked with; made at the first start over HTTP, kept across restarts, replaced by "Unlink all browsers" | Yes |
 | `surgicalfs-auth.token` | The access token set from the dashboard (overrides `auth_token`) | Yes |
 | `surgicalfs-oauth.json` | Sign-in settings from the dashboard, including provider client secrets (overrides `oauth_mode` and `[oauth]`) | Yes |
 | `surgicalfs-oauth-store.json` | Token signing key, connected apps, refresh tokens (stored only as hashes) | Yes |
 | `surgicalfs-state.json` | Which tools are switched on | No |
 | `surgicalfs-limits.json` | File size limits from the dashboard | No |
+| `<configuration file name>.folders.json` (for `surgicalfs.toml`: `surgicalfs.toml.folders.json`) | The allowed folders saved from the dashboard. While it exists it takes the place of that configuration file's list, for every start with it, over HTTP or stdio (applies at a restart). See [Choosing the folders in the dashboard](#choosing-the-folders-in-the-dashboard) | No |
 | `surgicalfs-logging.json` | File logging on/off from the dashboard | No |
 
-Files that hold secrets are private from the first byte: on Windows only the account
-the server runs as (Modify), SYSTEM and Administrators (Full) can open them, with no
-inherited permissions; elsewhere they have mode `0600`. If the permissions cannot be
-set, nothing is written. (A failure to write `surgicalfs-ctl.token` at startup is
-logged and the server keeps running; the dashboard still works.) A secret file written
-by an older version keeps its old permissions until it is next rewritten. Keep all of
-these files out of version control.
+Files that hold secrets are private from the first byte:
 
-Without a configuration file they go to a private per-user folder:
+- On Windows only the account the server runs as (Modify), SYSTEM and Administrators
+  (Full) can open them, with no inherited permissions. Elsewhere they have mode `0600`.
+- The dashboard key file may also be read by the owner of its folder (see
+  [Who can read the dashboard key](#who-can-read-the-dashboard-key)).
+- If the permissions cannot be set, nothing is written.
+- A secret file written by an older version keeps its old permissions until it is next
+  rewritten.
+- Keep all of these files out of version control.
+
+When a file of the dashboard cannot be written or read:
+
+- `surgicalfs-ctl.token` cannot be written at start-up: this is logged and the server
+  keeps running. The dashboard still works.
+- The dashboard key cannot be saved: this is logged too, and the server keeps running.
+  But no browser can be linked until the key can be saved.
+- A key file that was read and holds no key is replaced by a new key at the start. Every
+  browser must then be linked again.
+- A key file that cannot be read at all (tried again a few times within a second) is left
+  as it is. That start uses a key held in memory, which nobody can read, so no browser can
+  be linked until the file can be read. The server then reads the file again whenever a
+  browser's proof is refused (at most once every five seconds), and takes the key it
+  holds as soon as it can be read. The log says so.
+
+Without a configuration file, the settings files go to a private per-user folder:
 `%LOCALAPPDATA%\surgicalfs` on Windows, `$XDG_STATE_HOME/surgicalfs` or
 `$HOME/.local/state/surgicalfs` elsewhere (mode `0700`). The sign-in token store is then
 kept in memory only, so a restart signs apps out. If no folder can be determined, no
@@ -839,9 +1274,13 @@ from the internet. This is what it defends against and what it assumes.
   still allowed, so removing any of them takes effect immediately.
 - Sign-in uses PKCE on both legs, a browser-bound cookie, and single-use codes. The
   consent page needs a deliberate tick and click, cannot be framed, and names the app
-  and the account.
+  and the account. The one exception to PKCE is an app you added with a client ID and
+  secret: it may send no PKCE, because it proves itself with its secret when it
+  exchanges the code (see [Connecting AI services](#connecting-ai-services)).
 - Access tokens are signed and last one hour. Refresh tokens last 30 days, are stored
   only as hashes, change on every use, and a reused old one revokes the whole chain.
+  The exception is again an app you added with a client ID and secret: its refresh
+  token stays the same, because a stolen one is useless without the app's secret.
   "Sign out everyone" ends every session at once.
 - An invite pins one exact account (provider, issuer and the account's permanent id).
   An email entry needs a provider-verified address from a provider with a fixed issuer.
@@ -851,15 +1290,82 @@ from the internet. This is what it defends against and what it assumes.
   provider's token endpoint over TLS (as OpenID Connect allows); its signature is not
   checked separately.
 
-**The dashboard**: loopback only, own-address and origin checks, no framing, only
-served to a navigation you made yourself, per-start token plus a custom header; see [How the dashboard is protected](#how-the-dashboard-is-protected).
-The live feed never shows file contents, search patterns or replacement text.
+**A server with no access token and no sign-in**
+
+Such a server asks nobody who is calling. A web page you open in a browser on the same
+computer can send it tool calls without asking you, to write or delete a file for one.
+A browser says which site a page is from in an `Origin` header on every request a page
+sends; a program that is not a browser sends none. So this server refuses requests from
+web pages it does not know:
+
+- A request with no `Origin` header is served as before.
+- A request with an `Origin` header is served only when the origin is a page from this
+  computer (`http` or `https`, host `127.0.0.1`, `localhost` or `[::1]`, any port), the
+  server's own public address, or an entry of `[server] allowed_origins`. It must also
+  say that its body is JSON (`Content-Type: application/json`), so that a page from
+  this computer cannot send plain text that the server would read as JSON. Any other
+  request with an `Origin` header, an origin of `null` included, gets `403` with the
+  words `Origin not allowed.` Nothing of it is read or run.
+- A server that asks for an access token or for sign-in does not look at `Origin`. A
+  web page cannot know the token, and the check must not get in the way of an app that
+  sends an `Origin` of its own. "Open, no sign-in" (`auto_approve`) counts as asking
+  for nothing, because `/mcp` does not check its tokens.
+- An app whose origin is not an `http` or `https` address (a browser extension, the
+  built-in page of a desktop app) cannot be listed. To use an open server, such an app
+  needs an access token.
+
+This does not make an open server safe: any program that can reach it can still use it.
+Use sign-in or an access token.
+
+**The dashboard** has its own protections. It listens on this computer only, checks the
+address and origin of every request, cannot be shown inside another page, is served only
+to a navigation you made yourself, and is usable only from a browser that you linked with
+the dashboard key. Every call also needs a per-start token and a custom header. This
+matters because the dashboard can change which folders the tools reach (see
+[Choosing the folders in the dashboard](#choosing-the-folders-in-the-dashboard)). The
+full list of protections is in
+[How the dashboard is protected](#how-the-dashboard-is-protected). The live feed never
+shows file contents, search patterns or replacement text.
 
 ### Known limitations
 
-- **The dashboard trusts everything on its own computer.** Any program or user account
-  that can connect to 127.0.0.1 can open it and change sign-in settings. Do not run the
-  server on a shared computer, or next to containers or sandboxes you do not trust.
+- **The dashboard trusts whoever holds the dashboard key.**
+  - A program that can read `surgicalfs-dashboard.key` (see
+    [Who can read the dashboard key](#who-can-read-the-dashboard-key)) can use the
+    dashboard and change sign-in settings. So can a program that runs as the server's own
+    account (it can read `surgicalfs-ctl.token`).
+  - A web page's script cannot read the key out of a linked browser's storage. But the
+    browser writes that storage into its profile folder, so a program that runs as you
+    and can read that folder can read the key from it.
+  - On a usual install, every program that runs under your account can read the key,
+    from its file or from the browser's profile folder.
+  - "Unlink all browsers" ends every session at once: a new key and a new control token.
+  - Do not run the server on a shared computer, or next to containers or sandboxes you
+    do not trust.
+- **The key passes through the clipboard when you paste it.** Windows' clipboard
+  history, and its sync when that is on, keep what was copied. After linking a browser,
+  clear it: press Win+V and choose "Clear all".
+- **A program that holds the dashboard's address while the server is down can show its
+  own page there.**
+  - If you open the dashboard at that moment (a restart takes a few seconds), you see that
+    program's page.
+  - It cannot read the key a linked browser keeps, because no page can read it back out of
+    the browser, and a proof it is given opens nothing at the real server.
+  - But it can show a false page and ask you to paste the key into it. While its page
+    stays open, it can use this browser's link once the real server is back.
+  - Nothing but an address that only the server can hold would close that, and on Windows
+    a port cannot be reserved for one account.
+  - So open the dashboard by typing its address as printed (numbers), and paste the key
+    only into a page you opened that way.
+- **Settings files are as protected as the folder they lie in.** Everyone who may create
+  files in the configuration file's folder can set the server's settings, as with the
+  other settings files there. That includes the allowed folders: the dashboard's list of
+  folders sets the boundary of what the tools reach. The server does not check who owns a
+  settings file when it starts. Keep that folder to the account that runs the server.
+- **A folder reached through another system's view of the disk is not recognised as one
+  of the server's own places.** On Windows, a folder seen through WSL (`\\wsl$\...`) that is
+  the server's program, configuration file or settings folder is not found by the check
+  that refuses them. Do not allow such a path.
 - **No rate limiting.** Floods of requests are not throttled; use your tunnel's or
   proxy's rate limits.
 - **The Requests list can be kept full by strangers.** A flood of fake connection
@@ -869,7 +1375,7 @@ The live feed never shows file contents, search patterns or replacement text.
 - **Email entries are not tied to one account.** If the provider later gives that
   address to another account, that account gets in. Invites pin the exact account.
 - **Microsoft and GitHub sign-in** have only been tested against simulated providers.
-- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.1 builds
+- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.3 builds
   without warnings and its test suite passes. It has not yet been run as a
   long-running server there. **macOS** has not been built or tested at all.
 - **No hard memory cap for the PDF helper on Linux and macOS** yet — only the
@@ -885,9 +1391,88 @@ The live feed never shows file contents, search patterns or replacement text.
 - **Restarts forget in-progress sign-ins:** unused invites, and apps that registered
   but never finished connecting (they register again).
 - **`auto_approve` is not authentication**, and a server with `oauth_mode = "off"` and
-  no `auth_token` is open to anyone who can reach it.
+  no `auth_token` is open to anyone who can reach it. From 0.7.3 on, such a server refuses
+  web pages of other sites (see [Security model](#security-model)); a program that can
+  reach it is still served.
 
 ---
+
+## Upgrading from 0.7.1
+
+The upgrade sections run from the newest to the oldest. If you have a version older than
+0.7.1, read your own section first and then every section above it, ending with this one.
+
+**0.7.2 was never published on its own. Its changes are part of 0.7.3.** So if you have
+0.7.1 (the last version published before 0.7.3), you get both sets of changes at once.
+This section has three parts: how to update, what came with 0.7.2, and what came with
+0.7.3. If you built 0.7.2 yourself, you need the first and the last part.
+
+### How to update
+
+1. **Replace the program and restart it.** Your settings and saved files are kept: apps,
+   people and tokens stay, and the files 0.7.1 wrote load as they are. If an app starts
+   the server for you (stdio), that is all: restart the app. The dashboard and the key
+   below exist only when the server runs over HTTP.
+2. **The first restart of a server that runs over HTTP.** Until it restarts, the running
+   server is still 0.7.1. It puts its control token into its dashboard page, and 0.7.3
+   does not. So for this one restart, use the old way: press **Restart** in the header of
+   the dashboard that is open, or, in a script, take the token from that page as before.
+   (If you stop the server and start the new program yourself, you need none of this.)
+   After the update a script gets the token another way: see
+   [Control API](#control-api).
+3. **Link your browser.** At its first start the new server makes the dashboard key. Run
+   `surgicalfs-mcp --dashboard-link --config <your configuration file>`, open the address
+   it prints, and paste the key it prints into the page. See
+   [Linking a browser](#linking-a-browser). Do this once for every browser you use for
+   the dashboard.
+
+### What came with 0.7.2
+
+1. **Clients may need to refresh their copy of the tool list.** Every tool now says
+   whether it only reads, and every parameter has one plain type. A client that kept
+   the old list may need to be disconnected and connected again, or told to refresh its
+   tools. A client that asked you to confirm every call may now stop asking for the
+   tools that only read; tools that change files still ask.
+2. **Numbers, yes/no values and lists** sent in another form are accepted: `3.0` or
+   `"3"` for 3, `"true"` for true, a list written as JSON text.
+3. **`json_mutate`:** `set`, `insert` and `append` need a `value`. Before, a missing one
+   wrote `null`. To write `null`, send `"value": null`.
+4. **A server with no access token and no sign-in refuses web pages of other sites.**
+   Programs are not affected. If you use such a server from a web page of your own, list
+   that page's origin under `[server] allowed_origins` (see
+   [Security model](#security-model)).
+5. **The server's answers follow the MCP specification more closely.** It answers
+   `ping`, answers a notification or a reply from the client with `202` and no body,
+   and names itself `surgicalfs-mcp` (before, it gave the name of its library). A
+   request with no `id` is a notification and runs no tool; 0.7.1 ran it.
+6. **New: apps with a client ID and secret**, for AI services that ask for them in
+   their own settings. See [Connecting AI services](#connecting-ai-services).
+
+### What came with 0.7.3
+
+1. **The dashboard asks you to link your browser, once.** In 0.7.1 any program on the
+   computer could open the dashboard and use it. Now only a linked browser can. See step
+   3 above.
+2. **Open the dashboard at its numeric address** (`http://127.0.0.1:9787/dashboard`
+   with the default settings). Under `localhost` the page only shows that address.
+3. **A script that took the control token out of the dashboard page no longer works:**
+   the page holds no token. A script proves the dashboard key at `POST /session`, or
+   reads `surgicalfs-ctl.token` if it runs as the server's own account. See
+   [Control API](#control-api).
+4. **One new file** next to the configuration file: `surgicalfs-dashboard.key`. Keep it
+   as private as a password. See
+   [Who can read the dashboard key](#who-can-read-the-dashboard-key).
+5. **`control_bind` with a name** (`localhost:<port>`): the server listens on the first
+   address the name gives and stops with a message if that address is taken. Before,
+   it moved on to the name's next address.
+6. **The allowed folders can be chosen in the dashboard**, in Settings, as a tree with
+   check boxes. A list saved there takes the place of `allowed_directories` in the
+   configuration file until you choose **Back to the config file**. It applies at the next
+   restart, over HTTP or over stdio. Nothing changes until you save a list: with no saved
+   list the configuration file's list is used as before. One new file next to the
+   configuration file, named after it (`surgicalfs.toml.folders.json`), is not a secret
+   and is as protected as its folder. See
+   [Choosing the folders in the dashboard](#choosing-the-folders-in-the-dashboard).
 
 ## Upgrading from 0.7.0
 
@@ -988,9 +1573,9 @@ Most changes take effect on their own. Check these:
 16. **Secret files are private to the account the server runs as.** If the server runs
     as a Windows service (for example as LocalSystem), only SYSTEM and Administrators
     can read `surgicalfs-ctl.token` once 0.7 rewrites it — a script running under your
-    own account must take the token from the dashboard page
-    (`<meta name="sfs-ctl-token">`) instead. Files written by 0.6 keep their old
-    permissions until they are next rewritten.
+    own account must get the token another way: since 0.7.3 by proving the dashboard
+    key at `POST /session` (see [Control API](#control-api)). Files written by 0.6
+    keep their old permissions until they are next rewritten.
 17. **PDFs are read by a helper process.** Replies are unchanged, each PDF call takes
     about 30–50 ms longer, one call returns at most 4 MiB of text, and PDFs larger than
     64 MiB are now refused even if `max_pdf_file_size` allows more.
@@ -1002,7 +1587,7 @@ Most changes take effect on their own. Check these:
 ```bash
 cargo build              # debug build
 cargo build --release    # optimised, stripped release build
-cargo test               # the test suite (1013 tests on Windows, 989 on Linux)
+cargo test               # the test suite (1243 tests on Windows, 1212 on Linux)
 cargo clippy --all-targets   # lint; zero warnings expected
 cargo fmt                # format
 ```
@@ -1021,6 +1606,7 @@ src/
 ├── handler.rs           stateless JSON-RPC-over-HTTP handler and access log
 ├── pathguard.rs         allowed folders, links, per-type size limits
 ├── control.rs           dashboard and control API
+├── folders.rs           the allowed folders as the dashboard keeps and checks them
 ├── shared.rs            state shared by the MCP server and the dashboard
 ├── state.rs             state files next to the configuration
 ├── analytics.rs         usage counting and history
@@ -1048,6 +1634,8 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 | Version | Changes |
 |---------|---------|
+| **0.7.3** | **A safer dashboard, and the folders chosen in it. Contains everything of 0.7.2.** Only a browser you have linked, once, with a key can use the dashboard: the page holds no secret and the key is never sent (`--dashboard-link` prints it; "Unlink all browsers" ends every link). The folders the tools can reach are chosen in Settings, in a tree with check boxes: the server checks the list and the confirm step shows its answer, a folder that holds the server's own program, its configuration file or its settings files cannot be allowed, and a change applies at the next restart. See [Upgrading from 0.7.1](#upgrading-from-071). |
+| 0.7.2 | **Never published on its own: its changes are in 0.7.3.** Works with more AI services. An app can be added in the dashboard with a client ID and secret, for AI services that ask for them in their own settings: it is never pushed out, may sign in without PKCE and keeps its refresh token. Protocol answers follow the MCP specification (`ping`, `202` for notifications, the protocol version named in `initialize`, the server's own name, `offline_access` in the discovery page), every tool is marked read-only or not, and the tool list uses one plain type per parameter. A server with no access token and no sign-in refuses requests from web pages of other sites. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | **0.7.1** | **Security release: please upgrade from 0.7.0.** Closes ways to create files or folders outside the allowed folders (a path spelling on Windows, `create_directory`, a link at a temporary file's name), search text reaching ripgrep as an option, and network paths or `.git` pointers being opened before they were refused. Text tools no longer read or overwrite binary files and name the right tool instead. Search limits. A rewritten file keeps its permissions on Linux and macOS. See [Upgrading from 0.7.0](#upgrading-from-070). |
 | 0.7.0 | **Images, slide decks, any sign-in provider, any AI app.** `read_media_file` returns real images with size and crop control (1024 px default). New `pptx_info`, `pptx_extract`, `pptx_image` with ranges, phrase filter and self-paging output. Per-type size limits for images and decks (live on the dashboard). Bounded time and memory for every file parser; PDFs parsed only in a contained helper process; a zip guard for Office files; a shared work-memory budget in two lanes; `.xls`/`.ods` off by default; spreadsheets read in one streaming pass with real Excel coordinates; the spreadsheet, PowerPoint, Word and PDF tools open each file once. Sign-in rebuilt: generic OpenID Connect and GitHub providers (presets for Google, Microsoft, GitHub), no built-in list of AI apps — apps are approved on the dashboard, people are added by invite link or email, live access lists, stateless app registration, tokens bound to the approved app. Dashboard rebuilt with six tabs and an Access area; own-address and origin checks, no framing, strict response headers, only opens from a navigation you made, ignores presses made in the first second after it appears; `control_bind` must be loopback; secret files private to the server's account. Also ships the work done after 0.6.0: a separate PDF size limit, live size limits, more robust PDF extraction, the data-plane access log and the first sign-in modes. Several rounds of independent security review. 50 tools. |
 | 0.6.0 | Dashboard and usage analytics: per-tool and per-folder token tracking, usage history, response-time chart, trend lines, log viewer, access-token management, logging toggle, restart and stop. 47 tools. |
@@ -1063,8 +1651,6 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 ## Roadmap
 
-- **Dashboard: link each browser once** — so the dashboard no longer trusts every
-  program on the computer.
 - **Rate limiting** for the public endpoints.
 - **Client ID metadata documents** — the newer MCP way for apps to identify themselves
   without registering.

@@ -86,30 +86,23 @@ pub fn json_mutate(
         let op = op_def["op"].as_str().unwrap_or("unknown");
         let query = op_def["query"].as_str().unwrap_or("$");
 
-        let result = match op {
-            "set" => {
-                let value = op_def
-                    .get("value")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                apply_set(&mut json_value, query, value)
-            }
-            "delete" => apply_delete(&mut json_value, query),
-            "insert" => {
-                let value = op_def
-                    .get("value")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
+        // `set`, `insert` and `append` need a `value`. A `value` that is left out is
+        // a mistake (the tool list names it only in the parameter's description, so
+        // a client that sends only the fields it can see leaves it out), and writing
+        // `null` for it would report success for something nobody asked for. A
+        // `value` that is given as `null` is a value and is written.
+        let value = op_def.get("value").cloned();
+        let result = match (op, value) {
+            ("set", Some(value)) => apply_set(&mut json_value, query, value),
+            ("delete", _) => apply_delete(&mut json_value, query),
+            ("insert", Some(value)) => {
                 let index = op_def["index"].as_u64().map(|i| i as usize);
                 apply_array_insert(&mut json_value, query, value, index)
             }
-            "append" => {
-                let value = op_def
-                    .get("value")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                apply_array_append(&mut json_value, query, value)
-            }
+            ("append", Some(value)) => apply_array_append(&mut json_value, query, value),
+            ("set" | "insert" | "append", None) => Err(format!(
+                "value is required for {op} (to write null, send \"value\": null)."
+            )),
             _ => Err(format!("Unknown operation: {}", op)),
         };
 
@@ -426,6 +419,116 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(parsed["items"].as_array().unwrap().len(), 3);
 
+        fs::remove_file(&path).ok();
+    }
+
+    /// `set`, `insert` and `append` need a `value`. Without the key the operation is
+    /// refused and nothing is changed; a `value` that is given as `null` still
+    /// writes `null`.
+    #[test]
+    fn a_missing_value_is_refused_and_null_is_still_a_value() {
+        let guard = test_guard();
+        let path = std::env::temp_dir().join(format!(
+            "surgicalfs_json_value_required_{}.json",
+            std::process::id()
+        ));
+        // Already in the form the tool writes, so that "unchanged" is byte for byte.
+        let original =
+            serde_json::to_string_pretty(&json!({"a": 1, "list": [1, 2], "o": {"k": "v"}}))
+                .unwrap();
+        for (op, query) in [
+            ("set", "$.a"),
+            ("set", "$.o.k"),
+            ("insert", "$.list"),
+            ("append", "$.list"),
+        ] {
+            fs::write(&path, &original).unwrap();
+            // The first operation is refused; the second, a good one, still applies.
+            let ops = vec![
+                json!({"op": op, "query": query}),
+                json!({"op": "set", "query": "$.o.k", "value": "w"}),
+            ];
+            let result = json_mutate(&guard, &path.to_string_lossy(), ops).unwrap();
+            assert_eq!(result["operations_applied"], 1, "{op} {query}");
+            assert_eq!(result["mutations"][0]["success"], false, "{op} {query}");
+            let words = result["mutations"][0]["error"].as_str().unwrap();
+            assert!(words.contains("value is required"), "{op} {query}: {words}");
+            assert!(words.contains(op), "{op} {query}: {words}");
+            assert_eq!(result["mutations"][1]["success"], true);
+            let after: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                after,
+                json!({"a": 1, "list": [1, 2], "o": {"k": "w"}}),
+                "{op} {query}"
+            );
+
+            // Alone: nothing applied, and the file is as it was, byte for byte.
+            fs::write(&path, &original).unwrap();
+            let result = json_mutate(
+                &guard,
+                &path.to_string_lossy(),
+                vec![json!({"op": op, "query": query})],
+            )
+            .unwrap();
+            assert_eq!(result["operations_applied"], 0, "{op} {query}");
+            assert_eq!(result["mutations"][0]["success"], false);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original, "{op} {query}");
+        }
+
+        // Without a query, a `set` would replace the whole document: refused too.
+        fs::write(&path, &original).unwrap();
+        let result =
+            json_mutate(&guard, &path.to_string_lossy(), vec![json!({"op": "set"})]).unwrap();
+        assert_eq!(result["operations_applied"], 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        // `null` given as the value is a value.
+        let cases = [
+            (
+                json!({"op": "set", "query": "$.a", "value": null}),
+                json!({"a": null, "list": [1, 2], "o": {"k": "v"}}),
+            ),
+            (
+                json!({"op": "insert", "query": "$.list", "value": null, "index": 1}),
+                json!({"a": 1, "list": [1, null, 2], "o": {"k": "v"}}),
+            ),
+            (
+                json!({"op": "append", "query": "$.list", "value": null}),
+                json!({"a": 1, "list": [1, 2, null], "o": {"k": "v"}}),
+            ),
+            // The other values are written as given, a falsy one included.
+            (
+                json!({"op": "set", "query": "$.a", "value": false}),
+                json!({"a": false, "list": [1, 2], "o": {"k": "v"}}),
+            ),
+            (
+                json!({"op": "set", "query": "$.a", "value": 0}),
+                json!({"a": 0, "list": [1, 2], "o": {"k": "v"}}),
+            ),
+            (
+                json!({"op": "set", "query": "$.a", "value": ""}),
+                json!({"a": "", "list": [1, 2], "o": {"k": "v"}}),
+            ),
+        ];
+        for (op, expected) in cases {
+            fs::write(&path, &original).unwrap();
+            let result = json_mutate(&guard, &path.to_string_lossy(), vec![op.clone()]).unwrap();
+            assert_eq!(result["operations_applied"], 1, "{op}");
+            assert_eq!(result["mutations"][0]["success"], true, "{op}");
+            let after: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(after, expected, "{op}");
+        }
+        // `delete` has no value and still works.
+        fs::write(&path, &original).unwrap();
+        let result = json_mutate(
+            &guard,
+            &path.to_string_lossy(),
+            vec![json!({"op": "delete", "query": "$.a"})],
+        )
+        .unwrap();
+        assert_eq!(result["operations_applied"], 1);
         fs::remove_file(&path).ok();
     }
 

@@ -3,7 +3,6 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="sfs-ctl-token" content="__SURGICALFS_CTL_TOKEN__">
 <link rel="icon" href="data:,">
 <title>SurgicalFS — Control panel</title>
 <link rel="stylesheet" href="/dashboard.css">
@@ -16,18 +15,18 @@
       <span class="brand-name">SurgicalFS</span>
       <span class="brand-sub">Control panel</span>
     </div>
-    <div class="top-status" id="topStatus" aria-live="polite">
+    <div class="top-status" id="topStatus" aria-live="polite" hidden>
       <span class="dot" id="statusDot"></span>
       <span id="statusText">Connecting…</span>
       <span class="top-meta" id="topMeta"></span>
     </div>
-    <div class="top-actions">
+    <div class="top-actions" id="topActions" hidden>
       <button type="button" class="icon-btn" id="themeBtn" aria-label="Switch theme" title="Switch theme"><svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg><svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
       <button type="button" class="btn" id="btnRestart" title="Restart the server (the service manager starts it again)">Restart</button>
       <button type="button" class="btn danger" id="btnStop" title="Stop the server (you will need to start it manually)">Stop</button>
     </div>
   </div>
-  <nav class="wrap tabs" role="tablist" aria-label="Sections" id="tabs">
+  <nav class="wrap tabs" role="tablist" aria-label="Sections" id="tabs" hidden>
     <button type="button" role="tab" class="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview">Overview</button>
     <button type="button" role="tab" class="tab" id="tab-access" data-tab="access" aria-controls="panel-access">Access<span class="badge" id="accessBadge" hidden></span></button>
     <button type="button" role="tab" class="tab" id="tab-tools" data-tab="tools" aria-controls="panel-tools">Tools</button>
@@ -37,11 +36,12 @@
   </nav>
 </header>
 
-<div class="wrap banners">
-  <!-- Stale token: polls answer 401 (the server rebooted and minted a new control token) -->
+<div class="wrap banners" id="banners" hidden>
+  <!-- Stale token: a 401 that a new exchange of the dashboard key did not mend
+       (the server restarted and could not be reached, or the key was changed) -->
   <div class="bar bar-warn" id="staleToken" hidden>
-    <span class="bar-text"><b>The server restarted.</b> Reload this page to reconnect.</span>
-    <button type="button" class="btn primary" id="btnReload">Reload</button>
+    <span class="bar-text" id="staleText"><b>The server restarted.</b> This page could not reconnect by itself yet.</span>
+    <button type="button" class="btn primary" id="btnReload">Try again</button>
   </div>
   <!-- Recovery: after Stop, or after 3 consecutive poll failures -->
   <div class="bar bar-bad recovery" id="recoveryPanel" hidden>
@@ -51,7 +51,7 @@
         <p>To start it again, open PowerShell as Administrator and run
           <code>sc.exe start SurgicalFS-MCP</code> (or <code>net start SurgicalFS-MCP</code>).
           To check the service: <code>sc.exe query SurgicalFS-MCP</code>.</p>
-        <p>When it is running again, reload this page — the control token changes on every start.</p>
+        <p>When it is running again, this page reconnects by itself.</p>
         <p class="muted" id="recoveryLog"></p>
       </div>
     </details>
@@ -63,7 +63,59 @@
   </div>
 </div>
 
-<main class="wrap">
+<!-- ═════════════ A browser that is not linked sees only this ═════════════ -->
+<main class="wrap" id="linkView" hidden>
+  <section class="panel">
+    <div class="card link-card">
+      <div>
+        <h2>Link this browser to the dashboard</h2>
+        <p class="card-sub">This is the control panel of the SurgicalFS server on this computer. Only a browser that has been linked can use it. You link a browser once, with the dashboard key.</p>
+      </div>
+      <div class="notice notice-warn" id="linkWhy" hidden></div>
+      <div class="field-block">
+        <span class="field-label">1. Get the key</span>
+        <p class="help">In a terminal on this computer (PowerShell on Windows), run this command as the account that owns the server's config folder, as the account the server runs as, or as an administrator:</p>
+        <div class="copy-row"><code class="mono" id="linkCommand">__SURGICALFS_LINK_COMMAND__</code><button type="button" class="btn sm" id="linkCommandCopy">Copy</button></div>
+        <p class="help">It prints the dashboard's address and, on a line of its own, the key.</p>
+      </div>
+      <div class="field-block" id="linkBox">
+        <label class="field-label" for="linkInput">2. Paste the key here</label>
+        <div class="input-row">
+          <input type="text" id="linkInput" class="input mono" placeholder="The key, or everything the command printed" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button type="button" class="btn primary" id="linkSubmit">Link this browser</button>
+        </div>
+        <div class="result" id="linkResult" aria-live="polite"></div>
+        <div class="row-actions" id="linkForgetRow" hidden>
+          <button type="button" class="btn" id="linkForget">Forget it</button>
+          <span class="help">Removes the key this browser keeps that was just refused. A key that another tab stored since is never removed; it is used instead. Nothing else changes.</span>
+        </div>
+      </div>
+      <p class="help">This browser then keeps the key in its own storage for this address, so you link it once. A page cannot read the key out of that storage, and neither can a false page at this address. But the browser writes it into its profile folder on this computer, so a program that runs as you and can read that folder can read it. The key is a secret: keep it as private as a password. It is never sent anywhere: the page only proves that it holds it. On a computer you share, do not link a browser that others use.</p>
+    </div>
+  </section>
+</main>
+
+<!-- ═════════════ A page opened at another address of this computer ═════════════ -->
+<main class="wrap" id="addressView" hidden>
+  <section class="panel">
+    <div class="card link-card">
+      <div>
+        <h2>Open the dashboard at its own address</h2>
+        <p class="card-sub">The dashboard links a browser, and keeps its key, for one address only: the one the server really listens on. This page was opened at another address, so it asks for no key and sends nothing. (A name such as <code>localhost</code> can lead a browser to another program on this computer.)</p>
+      </div>
+      <div class="field-block">
+        <span class="field-label">Its address</span>
+        <div class="copy-row"><a class="mono" id="ownLink" rel="noopener noreferrer"></a><button type="button" class="btn sm" id="ownCopy">Copy</button></div>
+        <p class="help">If the link does not open (a link from another address is refused on purpose), copy the address and paste it into the address bar.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- The server's own address, put in by the server as text. -->
+<span id="ownAddress" hidden>__SURGICALFS_OWN_ADDRESS__</span>
+
+<main class="wrap" id="appMain" hidden>
 
   <!-- ═════════════ Overview ═════════════ -->
   <section class="panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0" hidden>
@@ -289,7 +341,10 @@
           <h2>AI apps</h2>
           <p class="card-sub">Apps allowed to connect. Changes apply immediately.</p>
         </div>
-        <button type="button" class="link-btn" id="appAddToggle">Add manually</button>
+        <div class="card-tools">
+          <button type="button" class="link-btn" id="appAddToggle">Add manually</button>
+          <button type="button" class="link-btn" id="appHandToggle">Add an app with a client ID and secret</button>
+        </div>
       </div>
       <ul class="rows" id="appList"></ul>
       <form class="subform inline-form" id="appAddForm" hidden novalidate>
@@ -304,6 +359,28 @@
         </div>
         <div class="result" id="appAddResult" aria-live="polite"></div>
       </form>
+      <form class="subform inline-form" id="appHandForm" hidden novalidate>
+        <h3>Add an app with a client ID and secret</h3>
+        <p class="help">Only for an AI service that asks for a client ID and a client secret in its own settings. Most AI apps do not: they connect by themselves and show up under Requests. This server makes the ID and the secret; you type them into the AI service. Needs “Sign-in required” to be running.</p>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">Name</span>
+            <input id="appHandName" class="input" maxlength="40" autocomplete="off" placeholder="e.g. Work assistant">
+            <span class="help">Shown on this page and on the page where you allow the app.</span>
+          </label>
+          <label class="field field-wide">
+            <span class="field-label">Redirect address</span>
+            <input id="appHandUri" class="input mono" spellcheck="false" autocomplete="off" placeholder="https://service.example.com/oauth/callback">
+            <span class="help">The redirect or callback URL the AI service shows in its settings. It must start with https://. It is added to the allowed apps above at the same time.</span>
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary">Create client ID and secret</button>
+          <button type="button" class="btn" id="appHandCancel">Cancel</button>
+        </div>
+        <div class="result" id="appHandResult" aria-live="polite"></div>
+      </form>
+      <div class="callout app-secret" id="appHandReveal" hidden></div>
       <label class="switch-row">
         <input type="checkbox" role="switch" id="loopbackSwitch">
         <span class="switch" aria-hidden="true"></span>
@@ -521,6 +598,58 @@
 
   <!-- ═════════════ Settings ═════════════ -->
   <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="0" hidden>
+    <div class="card" id="foldersCard">
+      <div class="card-head">
+        <div>
+          <h2>Folders the tools can reach</h2>
+          <p class="card-sub">The tools can read and change files only inside these folders, and inside the folders within them. A change you save here applies when the server restarts.</p>
+        </div>
+      </div>
+      <div id="foldersBanners"></div>
+      <div class="folders-body" id="foldersBody" hidden>
+        <div class="folder-lists">
+          <section class="folder-list" aria-labelledby="foldersNowTitle">
+            <h3 id="foldersNowTitle">Now</h3>
+            <p class="help" id="foldersNowSource"></p>
+            <ul class="folder-items" id="foldersNow"></ul>
+          </section>
+          <section class="folder-list" id="foldersAfterBox" aria-labelledby="foldersAfterTitle">
+            <h3 id="foldersAfterTitle">After the restart</h3>
+            <p class="help" id="foldersAfterNote"></p>
+            <ul class="folder-items" id="foldersAfter"></ul>
+          </section>
+        </div>
+        <div class="folders-editor" id="foldersEditor">
+          <div class="field-block">
+            <div class="tree-head">
+              <span class="field-label" id="foldersTreeTitle">Choose folders</span>
+              <button type="button" class="link-btn" id="foldersRefresh">Refresh the tree</button>
+            </div>
+            <p class="help">Open a folder to see the folders inside it. Tick a folder to let the tools reach it and everything inside it. A folder that holds the server’s own program, its config file or its settings files cannot be allowed.</p>
+            <div class="tree-box">
+              <ul class="tree" id="foldersTree" aria-labelledby="foldersTreeTitle"></ul>
+            </div>
+          </div>
+          <div class="field-block">
+            <label class="field-label" for="foldersAddInput">Add a folder by its path</label>
+            <p class="help">For a folder the tree does not show, such as one on another computer (the server connects there, as its own account, when you press Add). Give the whole path, from the top of a drive (such as C:\) or from /.</p>
+            <div class="input-row">
+              <input type="text" class="input mono" id="foldersAddInput" autocomplete="off" spellcheck="false">
+              <button type="button" class="btn" id="foldersAdd">Add folder</button>
+            </div>
+            <div class="result" id="foldersAddResult" aria-live="polite"></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn primary" id="foldersSave">Save</button>
+            <button type="button" class="btn" id="foldersDiscard">Discard changes</button>
+            <button type="button" class="btn" id="foldersConfig" hidden>Back to the config file</button>
+          </div>
+          <p class="help" id="foldersConfigWhy" aria-live="polite" hidden></p>
+          <div class="result" id="foldersResult" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <div>
@@ -587,6 +716,29 @@
         </label>
       </div>
       <p class="help">Saved in this browser.</p>
+    </div>
+
+    <div class="card" id="keyCard">
+      <div>
+        <h2>This browser and the dashboard key</h2>
+        <p class="card-sub" id="keyState"></p>
+      </div>
+      <div class="danger-row">
+        <div>
+          <div class="row-title">Forget this browser</div>
+          <p class="help">Removes the dashboard key from this browser. To use the dashboard here again, link this browser again.</p>
+        </div>
+        <button type="button" class="btn" id="keyForget">Forget this browser</button>
+      </div>
+      <div class="danger-row">
+        <div>
+          <div class="row-title">Unlink all browsers</div>
+          <p class="help">Makes a new dashboard key and a new control token. Every browser is unlinked, this one too, and every open page stops working at once. To link a browser again, run the command and paste the new key.</p>
+        </div>
+        <button type="button" class="btn danger" id="keyNew">Unlink all browsers</button>
+      </div>
+      <div class="result" id="keyResult" aria-live="polite"></div>
+      <p class="help">To link another browser, run <code id="keyCommand"></code>, open the dashboard address it prints in that browser, and paste the key it prints.</p>
     </div>
 
     <div class="card">

@@ -168,6 +168,147 @@ pub struct ServerConfig {
     /// The `surgicalfs-oauth.json` sidecar (dashboard) overrides this at boot.
     #[serde(default = "default_oauth_mode")]
     pub oauth_mode: String,
+    /// Websites that may send requests to `/mcp` from a browser, for a server that
+    /// asks for no access token and no sign-in. Exact origins, each
+    /// `http://host[:port]` or `https://host[:port]` (the scheme's default port,
+    /// `:443` or `:80`, may be written or left out: it is the same origin). Default:
+    /// none. Without this key such a server still answers every program that sends
+    /// no `Origin` header, and every page from this computer (`127.0.0.1`,
+    /// `localhost`, `[::1]`) and from the public address the server started with
+    /// (the `[oauth] issuer`, or the address saved in the dashboard's settings,
+    /// which replaces it). A page that sends an `Origin` must also say that its body
+    /// is JSON. Ignored when the server asks for a token or a sign-in.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+/// A web origin as a browser writes it in the `Origin` header: `http` or `https`,
+/// `://`, a host, and an optional port. Nothing else: no path (not even a closing
+/// `/`), no query, no user name, no `*`. The scheme and the host are kept in lower
+/// case, so that two spellings of one origin are equal; the rest is compared as
+/// text and nothing is looked up or resolved (`localhost.example.com` is not
+/// `localhost`, and `127.0.0.1.example.com` is not `127.0.0.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// `http` or `https`.
+    pub scheme: String,
+    /// A name or an IPv4 address as written, or an IPv6 address in `[...]`.
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl Origin {
+    /// `None` when `text` is not an origin of the form above. Never panics, on any
+    /// input.
+    pub fn parse(text: &str) -> Option<Origin> {
+        let (scheme, rest) = text.split_once("://")?;
+        let scheme = if scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else if scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            return None;
+        };
+        let (host, port) = if let Some(after) = rest.strip_prefix('[') {
+            // An IPv6 address, in brackets, then an optional port. Its text is kept
+            // as written (in lower case), never rewritten to another spelling of the
+            // same address: `[0:0:0:0:0:0:0:1]` is not `[::1]`.
+            let (inside, tail) = after.split_once(']')?;
+            inside.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = match tail {
+                "" => None,
+                t => Some(t.strip_prefix(':')?),
+            };
+            (format!("[{}]", inside.to_ascii_lowercase()), port)
+        } else {
+            let (host, port) = match rest.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (rest, None),
+            };
+            if !is_plain_host(host) {
+                return None;
+            }
+            (host.to_ascii_lowercase(), port)
+        };
+        let port = match port {
+            None => None,
+            Some(p) => Some(plain_port(p)?),
+        };
+        // A browser leaves the scheme's default port out of `Origin`
+        // (`https://app.example.com`, never `:443`), so an origin written with it
+        // would never match: the two spellings are one origin. Any other port, the
+        // other scheme's default included, is a port of its own.
+        let port = match (scheme, port) {
+            ("https", Some(443)) | ("http", Some(80)) => None,
+            (_, port) => port,
+        };
+        Some(Origin {
+            scheme: scheme.to_string(),
+            host,
+            port,
+        })
+    }
+
+    /// An origin on this computer: `http` or `https`, and exactly the host
+    /// `127.0.0.1`, `localhost` or `[::1]`, with any port or none.
+    pub fn is_loopback(&self) -> bool {
+        matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", self.scheme, self.host)?;
+        match self.port {
+            Some(p) => write!(f, ":{p}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A host name or an IPv4 address as written in a URL: 1 to 253 of letters, digits,
+/// `-`, `_` and `.`, with no empty part (so no leading, trailing or doubled `.`).
+fn is_plain_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
+/// A port as a browser writes it: 1 to 5 digits, no leading zero, 1 to 65535.
+fn plain_port(port: &str) -> Option<u16> {
+    if port.is_empty()
+        || port.len() > 5
+        || port.starts_with('0')
+        || !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// The plain refusal for a `[server] allowed_origins` entry that is no origin. The
+/// entry is shown escaped and cut, so that a strange value cannot break the line.
+fn allowed_origin_refusal(entry: &str) -> String {
+    let shown: String = entry.chars().take(100).collect();
+    format!(
+        "[server] allowed_origins: {shown:?} is not an origin. Write each entry as \
+         http://host or https://host, with :port when the website uses one (for example \
+         \"https://app.example.com\" or \"http://localhost:3000\"): no path, no query, \
+         no \"*\"."
+    )
+}
+
+/// `[server] allowed_origins`: every entry must be an origin (`Origin::parse`).
+pub fn validate_allowed_origins(entries: &[String]) -> Result<(), String> {
+    match entries.iter().find(|e| Origin::parse(e).is_none()) {
+        Some(bad) => Err(allowed_origin_refusal(bad)),
+        None => Ok(()),
+    }
 }
 
 /// Structured-logging settings (DOC-002 §6.2). Added in Stage 2 (ACT-DRAFT-C).
@@ -615,6 +756,7 @@ impl Default for ServerConfig {
             request_timeout_secs: default_request_timeout_secs(),
             max_concurrent_requests: default_max_concurrent_requests(),
             oauth_mode: default_oauth_mode(),
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -689,6 +831,7 @@ impl Config {
             );
         }
         validate_control_bind(&config.server.control_bind).map_err(anyhow::Error::msg)?;
+        validate_allowed_origins(&config.server.allowed_origins).map_err(anyhow::Error::msg)?;
         // Validate tool category names if specified
         if let Some(ref categories) = config.tools.enable {
             if categories.is_empty() {
@@ -1051,5 +1194,274 @@ chars_per_token = 3.5
         let lan: std::net::SocketAddr = "192.168.1.5:9787".parse().unwrap();
         let e = check_bound_control_addr(lan, "localhost:9787").unwrap_err();
         assert!(e.contains("must stay on this computer"), "{e}");
+    }
+
+    // ── 0.7.2: where a request comes from ──
+
+    /// What an origin is: `http` or `https`, a host, an optional port; nothing else.
+    #[test]
+    fn an_origin_is_a_scheme_a_host_and_maybe_a_port() {
+        // (text, what it is read as)
+        for (text, shown) in [
+            ("http://localhost", "http://localhost"),
+            ("https://localhost:8443", "https://localhost:8443"),
+            ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+            ("http://[::1]", "http://[::1]"),
+            ("http://[::1]:3000", "http://[::1]:3000"),
+            ("https://app.example.com", "https://app.example.com"),
+            (
+                "https://app.example.com:65535",
+                "https://app.example.com:65535",
+            ),
+            ("http://my_host-1.lan", "http://my_host-1.lan"),
+            // The scheme and the host are kept in lower case.
+            ("HTTP://LocalHost:3000", "http://localhost:3000"),
+            ("Https://App.Example.COM", "https://app.example.com"),
+            ("http://[::FFFF:1.2.3.4]", "http://[::ffff:1.2.3.4]"),
+        ] {
+            let origin = Origin::parse(text).unwrap_or_else(|| panic!("refused: {text}"));
+            assert_eq!(origin.to_string(), shown, "{text}");
+        }
+        for text in [
+            "",
+            "null",
+            "Null",
+            "*",
+            "localhost",
+            "localhost:3000",
+            "://localhost",
+            "//localhost",
+            "http://",
+            "http:///",
+            "http://:3000",
+            // A path, a query, a fragment, a closing slash, a user name.
+            "http://localhost/",
+            "http://localhost/x",
+            "http://localhost?x=1",
+            "http://localhost#x",
+            "http://user@localhost",
+            "http://user:pw@localhost",
+            "http://localhost\\x",
+            // Other schemes.
+            "ftp://localhost",
+            "ws://localhost",
+            "file://localhost",
+            "chrome-extension://abcdef",
+            "httpx://localhost",
+            "http//localhost",
+            // A wildcard.
+            "https://*.example.com",
+            "https://*",
+            // Ports.
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:00080",
+            "http://localhost:080",
+            "http://localhost:65536",
+            "http://localhost:99999",
+            "http://localhost:123456",
+            "http://localhost:80a",
+            "http://localhost:-1",
+            "http://localhost:80:80",
+            "http://[::1]:",
+            "http://[::1]x",
+            "http://[::1]/",
+            // Hosts that are not plain.
+            "http://.",
+            "http://.example.com",
+            "http://example.com.",
+            "http://localhost.",
+            "http://a..b",
+            "http://local host",
+            "http://localhost ",
+            " http://localhost",
+            "http://loc\talhost",
+            "http://localhost\n",
+            "http://lo\u{0}calhost",
+            "http://локалхост",
+            "http://localhost\u{200b}",
+            "http://%6c%6f%63%61%6c%68%6f%73%74",
+            // IPv6 that is not plain.
+            "http://[]",
+            "http://[::1",
+            "http://[localhost]",
+            "http://[::1%25eth0]",
+            "http://[::g]",
+            "http://[1:2:3]",
+        ] {
+            assert_eq!(Origin::parse(text), None, "accepted: {text:?}");
+        }
+        // 253 characters of host are the most.
+        let longest = format!("http://{}", "a".repeat(253));
+        assert!(Origin::parse(&longest).is_some());
+        assert!(Origin::parse(&format!("{longest}a")).is_none());
+        // Never a panic, whatever the input.
+        for text in [
+            "[",
+            "http://[",
+            "http://[]:",
+            "http://]",
+            "\u{10ffff}://x",
+            "http://:",
+        ] {
+            let _ = Origin::parse(text);
+        }
+    }
+
+    /// A browser leaves the scheme's default port out of `Origin`, so an origin
+    /// written with it is the same origin as the one written without it. Any other
+    /// port, also the other scheme's default, is a port of its own.
+    #[test]
+    fn a_default_port_is_left_out_of_an_origin() {
+        for (text, shown) in [
+            ("https://app.example.com:443", "https://app.example.com"),
+            ("http://app.example.com:80", "http://app.example.com"),
+            ("HTTPS://App.Example.com:443", "https://app.example.com"),
+            ("http://localhost:80", "http://localhost"),
+            ("https://127.0.0.1:443", "https://127.0.0.1"),
+            ("http://[::1]:80", "http://[::1]"),
+            ("https://[::1]:443", "https://[::1]"),
+            // Not the default of that scheme: a port of its own.
+            ("https://app.example.com:80", "https://app.example.com:80"),
+            ("http://app.example.com:443", "http://app.example.com:443"),
+            (
+                "https://app.example.com:8443",
+                "https://app.example.com:8443",
+            ),
+            ("http://app.example.com:8080", "http://app.example.com:8080"),
+            ("http://[::1]:443", "http://[::1]:443"),
+        ] {
+            let origin = Origin::parse(text).unwrap_or_else(|| panic!("refused: {text}"));
+            assert_eq!(origin.to_string(), shown, "{text}");
+        }
+        let with = Origin::parse("https://app.example.com:443").unwrap();
+        let without = Origin::parse("https://app.example.com").unwrap();
+        assert_eq!(with, without);
+        assert_ne!(
+            Origin::parse("https://app.example.com:80").unwrap(),
+            without
+        );
+        assert_ne!(
+            Origin::parse("http://app.example.com:443").unwrap(),
+            Origin::parse("http://app.example.com").unwrap()
+        );
+        // A bad port is still no origin, default or not.
+        for bad in [
+            "https://app.example.com:0443",
+            "https://app.example.com:00443",
+            "http://app.example.com:080",
+            "http://app.example.com:",
+            "https://app.example.com:44a",
+        ] {
+            assert_eq!(Origin::parse(bad), None, "{bad}");
+        }
+        // The loopback test does not depend on the port.
+        assert!(Origin::parse("http://localhost:80").unwrap().is_loopback());
+    }
+
+    /// Loopback means exactly three host names, over `http` or `https`, with any
+    /// port. A name that only starts like one is not.
+    #[test]
+    fn only_three_hosts_are_this_computer() {
+        for yes in [
+            "http://127.0.0.1",
+            "https://127.0.0.1",
+            "http://127.0.0.1:8787",
+            "http://localhost",
+            "https://localhost:8443",
+            "HTTP://LOCALHOST:3000",
+            "http://[::1]",
+            "https://[::1]:1",
+        ] {
+            assert!(Origin::parse(yes).unwrap().is_loopback(), "{yes}");
+        }
+        for no in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://xlocalhost",
+            "http://127.0.0.2",
+            "http://127.1",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "http://[0:0:0:0:0:0:0:1]",
+            "http://[::ffff:127.0.0.1]",
+            "https://evil.example",
+            "https://app.example.com",
+        ] {
+            assert!(!Origin::parse(no).unwrap().is_loopback(), "{no}");
+        }
+    }
+
+    #[test]
+    fn allowed_origins_default_to_none_and_parse() {
+        let c: Config = toml::from_str("[security]\nallowed_directories = ['C:/T']\n").unwrap();
+        assert!(c.server.allowed_origins.is_empty());
+        assert!(ServerConfig::default().allowed_origins.is_empty());
+        assert!(Config::from_directories(vec!["C:/T".into()])
+            .unwrap()
+            .server
+            .allowed_origins
+            .is_empty());
+        let c: Config = toml::from_str(
+            "[security]\nallowed_directories = ['C:/T']\n[server]\nallowed_origins = [\"https://app.example.com\", \"http://localhost:3000\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.server.allowed_origins,
+            ["https://app.example.com", "http://localhost:3000"]
+        );
+        // The shipped example documents the key, switched off.
+        let example = include_str!("../surgicalfs.toml.example");
+        assert!(example.contains("# allowed_origins = []"));
+    }
+
+    /// A bad entry stops the start, and the words name the entry and the key.
+    #[test]
+    fn a_bad_allowed_origins_entry_stops_the_load_naming_it() {
+        let dir = std::env::temp_dir().join(format!("sfs-cfg-origins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("surgicalfs.toml");
+        let write = |list: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[server]\nallowed_origins = {list}\n[security]\nallowed_directories = [\"C:/x\"]\n"
+                ),
+            )
+            .unwrap();
+        };
+        for bad in [
+            "https://app.example.com/",
+            "https://app.example.com/path",
+            "https://app.example.com?x=1",
+            "https://*.example.com",
+            "*",
+            "app.example.com",
+            "ftp://app.example.com",
+            "https://app.example.com:0",
+            "null",
+            "",
+        ] {
+            write(&format!("[\"https://ok.example.com\", {bad:?}]"));
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains("[server] allowed_origins"), "{bad}: {err}");
+            assert!(err.contains(&format!("{bad:?}")), "{bad}: {err}");
+            assert!(err.contains("no path, no query"), "{bad}: {err}");
+        }
+        // The good ones load, also none at all.
+        write("[\"https://app.example.com\", \"http://localhost:3000\", \"https://App.Example.com:8443\", \"http://[::1]:3000\"]");
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.server.allowed_origins.len(), 4);
+        write("[]");
+        assert!(Config::load(&path)
+            .unwrap()
+            .server
+            .allowed_origins
+            .is_empty());
+        // A very long strange entry is shown cut and escaped, on one line.
+        write(&format!("[{:?}]", format!("x\ny{}", "z".repeat(500))));
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(!err.contains('\n') && err.len() < 600, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
