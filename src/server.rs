@@ -431,6 +431,11 @@ struct DocxExtractParams {
 /// `{"type":["integer","null"]}`. The derived schema also carries
 /// `"format":"uint32","minimum":0`, which tool listings pay for on every
 /// conversation and no caller needs (the server rejects negatives itself).
+///
+/// It must stay "integer or null": the derive lists a parameter that has a schema
+/// function as required, and `present_schema` takes it out of `required` by that
+/// mark. A schema function for an optional parameter that gave one plain type
+/// would leave the parameter listed as required.
 fn opt_uint(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({ "type": ["integer", "null"] })
 }
@@ -1568,10 +1573,11 @@ const SCHEMA_MAPS: [&str; 4] = ["properties", "patternProperties", "$defs", "def
 const DATA_KEYWORDS: [&str; 5] = ["enum", "const", "default", "examples", "required"];
 
 /// Make one tool's input schema presentable, in place and through the whole
-/// schema: drop `DROPPED_KEYWORDS`, and turn a `type` that is one type and
-/// `"null"` into that one type (an optional parameter is one that is not in
-/// `required`; it may still be sent as `null`). Pure; the same result when it runs
-/// twice.
+/// schema: drop `DROPPED_KEYWORDS`; take every parameter whose type is "a type or
+/// `null`" out of its object's `required` list ([`not_required_when_it_may_be_null`],
+/// since 0.7.4); and turn a `type` that is one type and `"null"` into that one type.
+/// So an optional parameter is one that is not in `required`; it may still be sent
+/// as `null`. Pure; the same result when it runs twice.
 fn present_schema(node: &mut serde_json::Value) {
     use serde_json::Value;
     match node {
@@ -1582,6 +1588,7 @@ fn present_schema(node: &mut serde_json::Value) {
             if let Some(one) = single_type(map.get("type")) {
                 map.insert("type".to_string(), one);
             }
+            not_required_when_it_may_be_null(map);
             for (key, child) in map.iter_mut() {
                 let key = key.as_str();
                 if DATA_KEYWORDS.contains(&key) {
@@ -1598,6 +1605,47 @@ fn present_schema(node: &mut serde_json::Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(present_schema),
         _ => {}
+    }
+}
+
+/// A parameter whose announced type is "a type or `null`" is optional: its name is
+/// taken out of the `required` list of the object it stands in, and a list that is
+/// empty then is left out. Called before the parameters' own types are made plain.
+///
+/// Why it is needed: the derive lists a parameter that has a schema of its own
+/// (`schema_with`, such as `opt_uint`) as required, whatever its Rust type is. So
+/// the optional numbers of four tools (`max_dimension` and the four `crop_*` of
+/// `read_media_file` and `pptx_image`, the slide numbers of `pptx_info` and
+/// `pptx_extract`) were announced as required; and since 0.7.2, which announces one
+/// plain type, as required NUMBERS, so that a client which sends every required
+/// parameter had to invent a crop. Fixed in 0.7.4, here, for every tool at once.
+fn not_required_when_it_may_be_null(map: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(properties) = map.get("properties").and_then(|p| p.as_object()) else {
+        return;
+    };
+    let may_be_null: Vec<String> = properties
+        .iter()
+        .filter(|(_, schema)| {
+            schema
+                .get("type")
+                .and_then(|kind| kind.as_array())
+                .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("null")))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if may_be_null.is_empty() {
+        return;
+    }
+    let Some(required) = map.get_mut("required").and_then(|r| r.as_array_mut()) else {
+        return;
+    };
+    required.retain(|name| {
+        !name
+            .as_str()
+            .is_some_and(|n| may_be_null.iter().any(|m| m == n))
+    });
+    if required.is_empty() {
+        map.remove("required");
     }
 }
 
@@ -2361,6 +2409,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 0.7.4: a parameter that may be left out is never listed as required. The
+    /// derive lists a parameter with a schema of its own as required whatever its
+    /// Rust type is; the list as clients get it must not.
+    #[test]
+    fn a_parameter_that_may_be_null_is_not_required() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "max_dimension": {"type": ["integer", "null"]},
+                "crop_x": {"type": ["null", "integer"]},
+                "name": {"type": "string"},
+                "inner": {
+                    "type": "object",
+                    "properties": {"a": {"type": ["integer", "null"]}, "b": {"type": "string"}},
+                    "required": ["a", "b"]
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"only": {"type": ["string", "null"]}},
+                        "required": ["only"]
+                    }
+                }
+            },
+            "required": ["path", "max_dimension", "crop_x", "name"]
+        });
+        present_schema(&mut schema);
+        assert_eq!(schema["required"], json!(["path", "name"]));
+        assert_eq!(schema["properties"]["max_dimension"]["type"], "integer");
+        // At every depth; and a list that is empty then is left out.
+        assert_eq!(schema["properties"]["inner"]["required"], json!(["b"]));
+        assert!(schema["properties"]["rows"]["items"]
+            .get("required")
+            .is_none());
+        // A parameter of one plain type stays required, and an object without a
+        // `required` list gets none.
+        let mut plain = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "b": {"type": ["integer", "null"]}},
+        });
+        present_schema(&mut plain);
+        assert!(plain.get("required").is_none());
+        let mut kept = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"]
+        });
+        present_schema(&mut kept);
+        assert_eq!(kept["required"], json!(["a"]));
+        // Parameters that are NAMED like keywords are parameters: a plain one stays
+        // required, one that may be null does not.
+        let mut named = json!({
+            "type": "object",
+            "properties": {
+                "format": {"type": "string"},
+                "required": {"type": ["boolean", "null"]},
+                "properties": {"type": "string"}
+            },
+            "required": ["format", "required", "properties"]
+        });
+        present_schema(&mut named);
+        assert_eq!(named["required"], json!(["format", "properties"]));
+        assert_eq!(named["properties"]["required"]["type"], "boolean");
+        // A `required` that is no list, and a node with no `properties`, are left as
+        // they are.
+        let mut odd = json!({
+            "type": "object",
+            "properties": {"a": {"type": ["integer", "null"]}},
+            "required": "a"
+        });
+        present_schema(&mut odd);
+        assert_eq!(odd["required"], "a");
+        let mut bare = json!({"type": "object", "required": ["a"]});
+        present_schema(&mut bare);
+        assert_eq!(bare["required"], json!(["a"]));
+    }
+
+    /// 0.7.4, over the whole list: no tool lists as required a parameter that its
+    /// own schema, as the derive made it, says may be null. And the four tools that
+    /// had the fault list exactly what a call needs.
+    #[tokio::test]
+    async fn no_listed_tool_requires_a_parameter_that_may_be_left_out() {
+        let dir = temp_dir("listrequired");
+        let tools = listed(&server_for(&dir)).await;
+        let mut looked_at = 0;
+        for raw in SurgicalFsServer::tool_router().list_all() {
+            let name = raw.name.to_string();
+            let may_be_null: Vec<&String> = raw
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|properties| {
+                    properties
+                        .iter()
+                        .filter(|(_, schema)| {
+                            schema
+                                .get("type")
+                                .and_then(|kind| kind.as_array())
+                                .is_some_and(|kinds| kinds.iter().any(|k| k == "null"))
+                        })
+                        .map(|(parameter, _)| parameter)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shown = tools
+                .iter()
+                .find(|t| t["name"] == name.as_str())
+                .unwrap_or_else(|| panic!("{name} is not listed"));
+            let required: Vec<&str> = shown["inputSchema"]["required"]
+                .as_array()
+                .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for parameter in &may_be_null {
+                looked_at += 1;
+                assert!(
+                    !required.contains(&parameter.as_str()),
+                    "{name}: {parameter} may be left out and is listed as required"
+                );
+            }
+            // Whatever is listed as required is a parameter the tool has.
+            let has = shown["inputSchema"]["properties"].as_object();
+            for parameter in &required {
+                assert!(
+                    has.is_some_and(|h| h.contains_key(*parameter)),
+                    "{name}: {parameter}"
+                );
+            }
+        }
+        assert!(
+            looked_at > 50,
+            "the list has many optional parameters: {looked_at}"
+        );
+        let required_of = |tool: &str| -> serde_json::Value {
+            let shown = tools.iter().find(|t| t["name"] == tool).unwrap();
+            shown["inputSchema"]
+                .get("required")
+                .cloned()
+                .unwrap_or(json!([]))
+        };
+        assert_eq!(required_of("read_media_file"), json!(["path"]));
+        assert_eq!(required_of("pptx_image"), json!(["path", "name"]));
+        assert_eq!(required_of("pptx_info"), json!(["path"]));
+        assert_eq!(required_of("pptx_extract"), json!(["path"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The four parameters that had no type at all, and then no fields, announce the
     /// fields their tools read, each with one plain type. A value that may be any
     /// JSON value has no type, so it is left out of the fields and named in the
@@ -2661,7 +2857,8 @@ mod tests {
                     "mode": {"type": "string", "enum": ["format", "title"],
                              "default": {"title": "kept", "format": "kept"}}
                 },
-                "required": ["title", "format"]
+                // `format` may be null, so it is no longer required (0.7.4).
+                "required": ["title"]
             })
         );
         let once = schema.clone();

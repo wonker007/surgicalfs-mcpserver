@@ -5,7 +5,7 @@ conversation. SurgicalFS speaks the [Model Context Protocol](https://modelcontex
 (MCP), so any MCP app — desktop assistants, code editors, command-line agents, web-based
 AI apps — can use it to read, search, edit and inspect files on your computer.
 
-**Version 0.7.3** · **50 tools** · single Rust binary · developed and tested on
+**Version 0.7.4** · **50 tools** · single Rust binary · developed and tested on
 Windows; also builds and passes its tests on Linux; not yet built on macOS · MIT
 licence
 
@@ -68,6 +68,7 @@ cost on your setup.
 - [Connecting AI services](#connecting-ai-services)
 - [The dashboard](#the-dashboard)
 - [Security model](#security-model)
+- [Upgrading from 0.7.3](#upgrading-from-073)
 - [Upgrading from 0.7.1](#upgrading-from-071) (this also covers 0.7.2 and 0.7.3)
 - [Upgrading from 0.7.0](#upgrading-from-070)
 - [Upgrading from 0.6](#upgrading-from-06)
@@ -1375,7 +1376,7 @@ shows file contents, search patterns or replacement text.
 - **Email entries are not tied to one account.** If the provider later gives that
   address to another account, that account gets in. Invites pin the exact account.
 - **Microsoft and GitHub sign-in** have only been tested against simulated providers.
-- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.3 builds
+- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.4 builds
   without warnings and its test suite passes. It has not yet been run as a
   long-running server there. **macOS** has not been built or tested at all.
 - **No hard memory cap for the PDF helper on Linux and macOS** yet — only the
@@ -1397,10 +1398,27 @@ shows file contents, search patterns or replacement text.
 
 ---
 
+## Upgrading from 0.7.3
+
+Replace the program and restart it. Nothing in your settings or saved files changes,
+and a linked browser stays linked.
+
+What changes: the tool list no longer marks optional numbers as required. In 0.7.3
+and earlier it did so for four tools: the size and the four crop values of
+`read_media_file` and `pptx_image`, and the slide numbers of `pptx_info` and
+`pptx_extract`. Up to 0.7.1 a client could send "nothing" (`null`) for them. In 0.7.2
+and 0.7.3, where every parameter has one plain type, a client that fills in every
+parameter marked as required had to make up a crop to look at a picture. Now only the
+path (and, for `pptx_image`, the picture's name) is required for these tools.
+
+**A client that kept the old tool list may need to refresh it**: disconnect and
+connect it again, or tell it to reload its tools.
+
 ## Upgrading from 0.7.1
 
-The upgrade sections run from the newest to the oldest. If you have a version older than
-0.7.1, read your own section first and then every section above it, ending with this one.
+The upgrade sections run from the newest to the oldest. Read the section for the version
+you have, then every section above it, up to the top. From 0.7.1 that is this section and
+then the short [Upgrading from 0.7.3](#upgrading-from-073).
 
 **0.7.2 was never published on its own. Its changes are part of 0.7.3.** So if you have
 0.7.1 (the last version published before 0.7.3), you get both sets of changes at once.
@@ -1587,7 +1605,7 @@ Most changes take effect on their own. Check these:
 ```bash
 cargo build              # debug build
 cargo build --release    # optimised, stripped release build
-cargo test               # the test suite (1243 tests on Windows, 1212 on Linux)
+cargo test               # the test suite (1245 tests on Windows, 1214 on Linux)
 cargo clippy --all-targets   # lint; zero warnings expected
 cargo fmt                # format
 ```
@@ -1634,7 +1652,8 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 | Version | Changes |
 |---------|---------|
-| **0.7.3** | **A safer dashboard, and the folders chosen in it. Contains everything of 0.7.2.** Only a browser you have linked, once, with a key can use the dashboard: the page holds no secret and the key is never sent (`--dashboard-link` prints it; "Unlink all browsers" ends every link). The folders the tools can reach are chosen in Settings, in a tree with check boxes: the server checks the list and the confirm step shows its answer, a folder that holds the server's own program, its configuration file or its settings files cannot be allowed, and a change applies at the next restart. See [Upgrading from 0.7.1](#upgrading-from-071). |
+| **0.7.4** | **Optional numbers are no longer marked as required in the tool list.** Four tools were affected (`read_media_file`, `pptx_image`, `pptx_info`, `pptx_extract`): a client that sends every required parameter had to make up a crop or a slide range. See [Upgrading from 0.7.3](#upgrading-from-073). |
+| 0.7.3 | **A safer dashboard, and the folders chosen in it. Contains everything of 0.7.2.** Only a browser you have linked, once, with a key can use the dashboard: the page holds no secret and the key is never sent (`--dashboard-link` prints it; "Unlink all browsers" ends every link). The folders the tools can reach are chosen in Settings, in a tree with check boxes: the server checks the list and the confirm step shows its answer, a folder that holds the server's own program, its configuration file or its settings files cannot be allowed, and a change applies at the next restart. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | 0.7.2 | **Never published on its own: its changes are in 0.7.3.** Works with more AI services. An app can be added in the dashboard with a client ID and secret, for AI services that ask for them in their own settings: it is never pushed out, may sign in without PKCE and keeps its refresh token. Protocol answers follow the MCP specification (`ping`, `202` for notifications, the protocol version named in `initialize`, the server's own name, `offline_access` in the discovery page), every tool is marked read-only or not, and the tool list uses one plain type per parameter. A server with no access token and no sign-in refuses requests from web pages of other sites. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | **0.7.1** | **Security release: please upgrade from 0.7.0.** Closes ways to create files or folders outside the allowed folders (a path spelling on Windows, `create_directory`, a link at a temporary file's name), search text reaching ripgrep as an option, and network paths or `.git` pointers being opened before they were refused. Text tools no longer read or overwrite binary files and name the right tool instead. Search limits. A rewritten file keeps its permissions on Linux and macOS. See [Upgrading from 0.7.0](#upgrading-from-070). |
 | 0.7.0 | **Images, slide decks, any sign-in provider, any AI app.** `read_media_file` returns real images with size and crop control (1024 px default). New `pptx_info`, `pptx_extract`, `pptx_image` with ranges, phrase filter and self-paging output. Per-type size limits for images and decks (live on the dashboard). Bounded time and memory for every file parser; PDFs parsed only in a contained helper process; a zip guard for Office files; a shared work-memory budget in two lanes; `.xls`/`.ods` off by default; spreadsheets read in one streaming pass with real Excel coordinates; the spreadsheet, PowerPoint, Word and PDF tools open each file once. Sign-in rebuilt: generic OpenID Connect and GitHub providers (presets for Google, Microsoft, GitHub), no built-in list of AI apps — apps are approved on the dashboard, people are added by invite link or email, live access lists, stateless app registration, tokens bound to the approved app. Dashboard rebuilt with six tabs and an Access area; own-address and origin checks, no framing, strict response headers, only opens from a navigation you made, ignores presses made in the first second after it appears; `control_bind` must be loopback; secret files private to the server's account. Also ships the work done after 0.6.0: a separate PDF size limit, live size limits, more robust PDF extraction, the data-plane access log and the first sign-in modes. Several rounds of independent security review. 50 tools. |
