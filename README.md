@@ -5,7 +5,7 @@ conversation. SurgicalFS speaks the [Model Context Protocol](https://modelcontex
 (MCP), so any MCP app — desktop assistants, code editors, command-line agents, web-based
 AI apps — can use it to read, search, edit and inspect files on your computer.
 
-**Version 0.7.4** · **50 tools** · single Rust binary · developed and tested on
+**Version 0.7.5** · **50 tools** · single Rust binary · developed and tested on
 Windows; also builds and passes its tests on Linux; not yet built on macOS · MIT
 licence
 
@@ -66,8 +66,10 @@ cost on your setup.
 - [File size limits](#file-size-limits)
 - [Remote access](#remote-access)
 - [Connecting AI services](#connecting-ai-services)
+- [Connecting Claude and Gemini](#connecting-claude-and-gemini)
 - [The dashboard](#the-dashboard)
 - [Security model](#security-model)
+- [Upgrading from 0.7.4](#upgrading-from-074)
 - [Upgrading from 0.7.3](#upgrading-from-073)
 - [Upgrading from 0.7.1](#upgrading-from-071) (this also covers 0.7.2 and 0.7.3)
 - [Upgrading from 0.7.0](#upgrading-from-070)
@@ -146,7 +148,8 @@ Where that goes depends on the app. Some examples:
 
 Check your app's own MCP documentation for the current location. Web-based AI apps
 cannot start a program on your computer; for those, run SurgicalFS as an HTTP server
-and connect over the internet — see [Remote access](#remote-access).
+and connect over the internet — see [Remote access](#remote-access). The steps for
+Claude and for Gemini are in [Connecting Claude and Gemini](#connecting-claude-and-gemini).
 
 ### Command-line flags
 
@@ -696,6 +699,9 @@ A web-based AI service connects over the internet. It needs two things from your
 
 How you connect depends on how the service identifies itself.
 
+For Claude and for Gemini, the steps are written out in
+[Connecting Claude and Gemini](#connecting-claude-and-gemini).
+
 ### A service that connects by itself
 
 Most services register themselves when you give them the server's address. Connect from
@@ -799,6 +805,168 @@ header came with it (never its value). For each call it also shows the name of t
 the client's name. Read it on the dashboard's Logs tab (file logging must be on; see
 `[logging] log_dir`) or on the console. A request that never shows up was stopped before
 it reached the server, usually by a firewall or a wrong address.
+
+---
+
+## Connecting Claude and Gemini
+
+Step by step, for the two web-based AI services this server is in use with. Both were
+in use with version 0.7.5 on 2026-12-27. The services change their pages often: where a
+step differs from what you see, follow the service's own page, linked in each part. For
+any other service, see [Connecting AI services](#connecting-ai-services).
+
+| | Claude | Gemini |
+|---|--------|--------|
+| Who sets it up | each person; on Team and Enterprise plans an owner first | an administrator, in Google's admin console |
+| How the server knows the app | the app registers itself, and you allow it on the dashboard | a client ID and a secret that you make on the dashboard |
+| Redirect address | `https://claude.ai/api/mcp/auth_callback` | `https://vertexaisearch.cloud.google.com/oauth-redirect` |
+| Where the calls come from | addresses that Anthropic publishes | addresses that Google does not publish |
+
+### Before you connect either
+
+Both services call the server from their own computers, over the internet. The server's
+side is the same for both. In this order:
+
+1. **Build and configure.** Build the program and write a configuration file with the
+   folders the tools may reach ([Install](#install)).
+2. **Run it over HTTP**, on your own computer first ([Run over HTTP](#run-over-http)).
+3. **Link your browser to the dashboard** ([Linking a browser](#linking-a-browser)).
+4. **Switch sign-in on.** On the dashboard's Access tab, set the public address, add a
+   sign-in provider and choose "Sign-in required"; the first-run guide there walks
+   through it ([Sign-in modes](#sign-in-modes), [Sign-in providers](#sign-in-providers)).
+   Restart the server.
+5. **Only then make it public.** Put a tunnel or a reverse proxy in front, so that the
+   server has an `https://` address ([Run over HTTP](#run-over-http)). A server without
+   sign-in or a token is open to everyone who can reach it.
+6. **Allow yourself**, and anyone else who will connect
+   ([Allowing people](#allowing-people)).
+7. **Keep it running** as a service
+   ([Running as a Windows service](#running-as-a-windows-service)).
+
+Below, `https://mcp.example.com` stands for your server's public address.
+
+### Claude
+
+Claude registers itself with the server, so there is no client ID to make. Anthropic's
+page says that Anthropic's computers make the calls, not your device, in a browser, in
+the desktop app and in the mobile apps alike, and that they reach a server only on the
+standard HTTPS port, 443.
+
+1. In Claude, open **Customize**, then **Connectors**. Press **Add** and choose the
+   custom connector. On a Team or Enterprise plan an owner does this under Organization
+   settings, Connectors.
+2. Type the server's address, `https://mcp.example.com/mcp`, and continue. Check the
+   name. Where the form asks for a sign-in method, choose OAuth; where it asks how
+   Claude identifies itself, choose automatic registration. Add the connector.
+3. Press **Connect**. The first attempt is refused: Claude's redirect address is not
+   allowed yet.
+4. On the dashboard's Access tab, Claude is now under **Requests**. Press **Allow**. The
+   dialog shows the redirect address. At the time of writing it is
+   `https://claude.ai/api/mcp/auth_callback`. Check that the host is `claude.ai`, and
+   confirm ([Approving AI apps](#approving-ai-apps)).
+5. Connect again in Claude. Sign in at your provider, tick the box on the consent page
+   and press **Allow**.
+6. In a chat, press **+**, then **Connectors**, and switch the connector on.
+
+Anthropic publishes the addresses these calls come from
+([IP addresses](https://platform.claude.com/docs/en/api/ip-addresses)). A firewall in
+front of the server can therefore keep `/mcp`, `/token` and `/register` to those
+addresses, as long as people's browsers still reach the sign-in pages
+([Firewalls](#firewalls)).
+
+Anthropic's page:
+[Get started with custom connectors using remote MCP](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+
+The Claude desktop app and Claude Code can also start the server themselves, on the
+same computer, with no tunnel and no sign-in. That is the local connection of
+[Connect an MCP app](#connect-an-mcp-app).
+
+### Gemini
+
+This is Gemini as a company uses it: the app at `enterprise.gemini.google.com`, set up
+in Google's admin console at `gemini.admin.google.com`. An administrator adds the server
+once, and each person then connects.
+
+**Use version 0.7.5 or later.** Earlier versions refuse a sign-in whose `state` is
+longer than 512 characters, and Gemini's is reported to be longer
+([Upgrading from 0.7.4](#upgrading-from-074)).
+
+Gemini does not register itself. You make a client ID and a secret for it on the
+dashboard and type them into Google's form
+([A service that asks for a client ID and a client secret](#a-service-that-asks-for-a-client-id-and-a-client-secret)).
+
+1. **On the dashboard**, Access tab, **AI apps** card, press **Add an app with a client
+   ID and secret**. Type a name, and as the redirect address
+   `https://vertexaisearch.cloud.google.com/oauth-redirect`, which Google's page gives.
+   Check that the host in the dialog ends in `google.com`, and confirm. Copy the client
+   ID and the secret. The secret is shown once.
+2. **In Google's admin console**, open **Library**, then **Connectors**, and press
+   **Add MCP Server**. Fill in:
+
+   | Field | Value |
+   |-------|-------|
+   | Name | a name people will recognise; they search for it later |
+   | Server URL | `https://mcp.example.com/mcp` |
+   | Authentication | OAuth 2.0 |
+   | Client ID, Client secret | the two values from the dashboard |
+   | Authorization URL | `https://mcp.example.com/authorize` |
+   | Token URL | `https://mcp.example.com/token` |
+   | Scopes | empty |
+   | Enable PKCE Support | ticked |
+   | Use HTTP Basic Authentication | either way; it was left unticked |
+
+   Type the addresses without a `/` at the end.
+3. Press **Verify**. A window opens: sign in at your provider, tick the box on the
+   consent page and press **Allow**. When the form shows "Verified", press **Create**.
+   The connector's row then shows how many tools Gemini found.
+4. **Decide what Gemini may do without asking.** **Manage access** on the connector's
+   row sets a level for each tool. By Google's page, **Allow** runs the tool without
+   asking, **Ask** waits for the person's approval, and **Block** switches it off. (The
+   console also offered "Allow if safe", which that page does not explain.) When this
+   was tried, every tool started on Allow, the tools that change files included (✎ in
+   [Tools](#tools)), and a task wrote and deleted files without a prompt. Set those
+   tools to Ask if you want a say first.
+5. **Each person connects once.** In the Gemini app, open **Customize**, then
+   **Connectors**. A server added this way is listed under "Other", which shows only
+   its first few entries, so search for the name. Press **+**, then **Connect**, sign in
+   if asked, and press **Allow** on this server's consent page. The person must be on
+   this server's allowed list ([Allowing people](#allowing-people)).
+6. After that the connector is on for new tasks. The mobile app uses the same
+   connection: a task continued from a phone called the tools as well.
+
+Three cautions. The first two are from Google's page:
+
+- Under Manage access, **"Turn off connector" removes a server added this way from the
+  list for good.** It is not a switch. To use the server again, you add it again.
+- **Changing the server URL or an OAuth field after Verify resets the verification.**
+  Check the values before you press Verify.
+- **Google's pages give no list of the addresses these calls come from**, and a Google
+  codelab says that they come from a shared pool that changes. A firewall in front of
+  the server cannot allow them by address. Some firewalls can match Google's networks by
+  their AS numbers instead. That also lets in every customer of Google's cloud, so it
+  keeps out noise and nothing more. Sign-in is what protects the server
+  ([What the service must be able to reach](#what-the-service-must-be-able-to-reach)).
+
+Not tried: a picture (`read_media_file`) in Gemini, and a second person. One person,
+the administrator, connected.
+
+Google's pages:
+[Set up a custom MCP server connection](https://docs.cloud.google.com/gemini-enterprise/client/team/admin/custom-mcp-server)
+and, for the tool levels,
+[Connect Google apps and third-party data](https://docs.cloud.google.com/gemini-enterprise/client/team/admin/manage-connectors).
+
+### If something goes wrong
+
+- **Nothing arrives.** The server's access log shows every request that reached it
+  ([If it does not connect](#if-it-does-not-connect)). A request that is not there was
+  stopped in front of the server: by a firewall, by bot protection, or by a wrong
+  address.
+- **"Not on the allowed list" after the sign-in.** The account that signed in is not
+  allowed yet ([Allowing people](#allowing-people)).
+- **A failed call looks like a success.** In this version a tool that fails, for example
+  on a file that is not there, gives the reason in the text of its answer and does not
+  set the protocol's error mark. Gemini showed such a call as succeeded. See
+  [Known limitations](#known-limitations).
 
 ---
 
@@ -1376,7 +1544,7 @@ shows file contents, search patterns or replacement text.
 - **Email entries are not tied to one account.** If the provider later gives that
   address to another account, that account gets in. Invites pin the exact account.
 - **Microsoft and GitHub sign-in** have only been tested against simulated providers.
-- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.4 builds
+- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.5 builds
   without warnings and its test suite passes. It has not yet been run as a
   long-running server there. **macOS** has not been built or tested at all.
 - **No hard memory cap for the PDF helper on Linux and macOS** yet — only the
@@ -1389,6 +1557,16 @@ shows file contents, search patterns or replacement text.
 - **A running tool call cannot be cancelled.** Calls with a work deadline stop after 30
   seconds; others run to completion and hold one of the `max_concurrent_requests`
   slots meanwhile.
+- **A tool call that fails is not marked as failed.** The answer gives the reason in its
+  text (for example `FILE_NOT_FOUND`) and does not set the protocol's error mark, so an
+  AI app may show the call as succeeded.
+- **`directory_list` shows only the start of a large folder.** Its reply is cut at the
+  reply limit (`[response_budget] max_response_lines`, 200 lines by default), which is
+  about 28 entries. The cut reply has lost its count, is no longer valid JSON, and ends
+  with a note that points to `file_read_lines`, which cannot continue a listing. While
+  ignored entries are skipped (the default), it also lists one level more than `depth`
+  asks for. For a large folder use `directory_tree` with `depth` 1 or `list_directory`,
+  which write one short line per entry, or narrow the listing with `globs`.
 - **Restarts forget in-progress sign-ins:** unused invites, and apps that registered
   but never finished connecting (they register again).
 - **`auto_approve` is not authentication**, and a server with `oauth_mode = "off"` and
@@ -1397,6 +1575,22 @@ shows file contents, search patterns or replacement text.
   reach it is still served.
 
 ---
+
+## Upgrading from 0.7.4
+
+Replace the program and restart it. Nothing in your settings or saved files changes,
+and a linked browser stays linked.
+
+What changes: a sign-in may carry a longer `state`. An AI service that starts a sign-in
+sends a value named `state` and gets it back unchanged at the end. Up to 0.7.4 the
+server refused a `state` longer than 512 characters with the page "Invalid state
+parameter", before the sign-in began. Some AI services send several thousand
+characters. The limit is now 8,192 characters. The characters that are allowed are the
+same (printable ASCII).
+
+With it, the form behind **Continue** on the page a person sees when their account is
+not on the list may be up to 64 KiB, because it carries the sign-in with its `state`.
+App registration and the token endpoint keep their limit of 16 KiB.
 
 ## Upgrading from 0.7.3
 
@@ -1417,8 +1611,9 @@ connect it again, or tell it to reload its tools.
 ## Upgrading from 0.7.1
 
 The upgrade sections run from the newest to the oldest. Read the section for the version
-you have, then every section above it, up to the top. From 0.7.1 that is this section and
-then the short [Upgrading from 0.7.3](#upgrading-from-073).
+you have, then every section above it, up to the top. From 0.7.1 that is this section,
+then the short [Upgrading from 0.7.3](#upgrading-from-073) and
+[Upgrading from 0.7.4](#upgrading-from-074).
 
 **0.7.2 was never published on its own. Its changes are part of 0.7.3.** So if you have
 0.7.1 (the last version published before 0.7.3), you get both sets of changes at once.
@@ -1605,7 +1800,7 @@ Most changes take effect on their own. Check these:
 ```bash
 cargo build              # debug build
 cargo build --release    # optimised, stripped release build
-cargo test               # the test suite (1245 tests on Windows, 1214 on Linux)
+cargo test               # the test suite (1248 tests on Windows, 1217 on Linux)
 cargo clippy --all-targets   # lint; zero warnings expected
 cargo fmt                # format
 ```
@@ -1652,7 +1847,8 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 | Version | Changes |
 |---------|---------|
-| **0.7.4** | **Optional numbers are no longer marked as required in the tool list.** Four tools were affected (`read_media_file`, `pptx_image`, `pptx_info`, `pptx_extract`): a client that sends every required parameter had to make up a crop or a slide range. See [Upgrading from 0.7.3](#upgrading-from-073). |
+| **0.7.5** | **A sign-in may carry a longer `state`.** Some AI services send a `state` of several thousand characters when a sign-in starts. Up to 0.7.4 the server refused one longer than 512 characters with an error page, before the sign-in began. The limit is now 8,192 characters. See [Upgrading from 0.7.4](#upgrading-from-074). |
+| 0.7.4 | **Optional numbers are no longer marked as required in the tool list.** Four tools were affected (`read_media_file`, `pptx_image`, `pptx_info`, `pptx_extract`): a client that sends every required parameter had to make up a crop or a slide range. See [Upgrading from 0.7.3](#upgrading-from-073). |
 | 0.7.3 | **A safer dashboard, and the folders chosen in it. Contains everything of 0.7.2.** Only a browser you have linked, once, with a key can use the dashboard: the page holds no secret and the key is never sent (`--dashboard-link` prints it; "Unlink all browsers" ends every link). The folders the tools can reach are chosen in Settings, in a tree with check boxes: the server checks the list and the confirm step shows its answer, a folder that holds the server's own program, its configuration file or its settings files cannot be allowed, and a change applies at the next restart. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | 0.7.2 | **Never published on its own: its changes are in 0.7.3.** Works with more AI services. An app can be added in the dashboard with a client ID and secret, for AI services that ask for them in their own settings: it is never pushed out, may sign in without PKCE and keeps its refresh token. Protocol answers follow the MCP specification (`ping`, `202` for notifications, the protocol version named in `initialize`, the server's own name, `offline_access` in the discovery page), every tool is marked read-only or not, and the tool list uses one plain type per parameter. A server with no access token and no sign-in refuses requests from web pages of other sites. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | **0.7.1** | **Security release: please upgrade from 0.7.0.** Closes ways to create files or folders outside the allowed folders (a path spelling on Windows, `create_directory`, a link at a temporary file's name), search text reaching ripgrep as an option, and network paths or `.git` pointers being opened before they were refused. Text tools no longer read or overwrite binary files and name the right tool instead. Search limits. A rewritten file keeps its permissions on Linux and macOS. See [Upgrading from 0.7.0](#upgrading-from-070). |

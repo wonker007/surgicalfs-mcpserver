@@ -125,17 +125,27 @@ const TICKET_TTL_SECS: i64 = 600;
 const MAX_USED_TICKETS: usize = 1000;
 const TICKET_MAC_PREFIX: &str = "sfs-enrol.";
 /// Largest sealed ticket `open` accepts. Every ticket field is bounded
-/// (client id ≤ 1024, redirect URI ≤ 512, state ≤ 512 VSCHAR, issuer ≤ 512,
-/// subject ≤ 255, email ≤ 254, names ≤ 100 chars), so a real ticket always
-/// fits (asserted by `max_size_ticket_fits_the_open_limit`).
-const MAX_TICKET_LEN: usize = 8192;
+/// (client id ≤ 1024, redirect URI ≤ 512, state ≤ `MAX_STATE_LEN` VSCHAR,
+/// issuer ≤ 512, subject ≤ 255, email ≤ 254, names ≤ 100 chars), so a real
+/// ticket always fits (asserted by `max_size_ticket_fits_the_open_limit`).
+/// The size follows `state`: in the ticket's JSON a `"` or a `\` of it takes
+/// two bytes, and base64 adds a third to that. With the longest of everything
+/// a ticket is a little under 27,000 characters.
+const MAX_TICKET_LEN: usize = 32 * 1024;
+/// Largest form `POST /oauth/{provider}/callback` accepts. The denied page's
+/// Continue posts the sealed ticket back, so this follows `MAX_TICKET_LEN`.
+/// The other sign-in routes keep `MAX_BODY_BYTES`.
+const MAX_CALLBACK_FORM_BYTES: usize = 64 * 1024;
+const _: () = assert!(MAX_CALLBACK_FORM_BYTES >= MAX_TICKET_LEN + 1024);
 /// Invite cookie on https issuers / on loopback http issuers.
 const INVITE_COOKIE_HOST: &str = "__Host-sfs_invite";
 const INVITE_COOKIE_PLAIN: &str = "sfs_invite";
-/// RFC 6749 `state`: VSCHAR (%x20-7E), at most this many bytes.
-const MAX_STATE_LEN: usize = 512;
+/// RFC 6749 `state`: VSCHAR (%x20-7E), at most this many bytes. The
+/// specification sets no length: this is the server's own limit. It was 512
+/// up to 0.7.4; AI services send several thousand characters.
+const MAX_STATE_LEN: usize = 8192;
 
-/// `state` from the client: printable ASCII (VSCHAR), ≤ 512 bytes (N5).
+/// `state` from the client: printable ASCII (VSCHAR), ≤ `MAX_STATE_LEN` bytes (N5).
 fn state_ok(s: &str) -> bool {
     s.len() <= MAX_STATE_LEN && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
@@ -698,6 +708,21 @@ impl FullState {
 }
 
 pub fn router(st: Arc<FullState>) -> Router {
+    // Two groups of routes, each with its own body limit: a limit belongs to
+    // the routes that are in a router when `layer` is called, and `merge`
+    // keeps it.
+    let callback_routes: Router<Arc<FullState>> = Router::new()
+        // GET: the provider returns here → consent or denied page. POST: the
+        // consent decision, or an invite-code enrolment (same path, so no
+        // extra firewall exemption). The enrolment posts the sealed ticket,
+        // which is larger than the other routes' limit.
+        .route(
+            "/oauth/{provider}/callback",
+            get(callback).post(callback_post),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_CALLBACK_FORM_BYTES,
+        ));
     Router::new()
         .route("/.well-known/oauth-protected-resource", get(prm))
         .route("/.well-known/oauth-protected-resource/mcp", get(prm))
@@ -705,15 +730,9 @@ pub fn router(st: Arc<FullState>) -> Router {
         .route("/register", post(register))
         // GET: the three request shapes; POST: the invite claim ONLY (R2).
         .route("/authorize", get(authorize).post(authorize_post))
-        // GET: the provider returns here → consent or denied page. POST: the
-        // consent decision, or an invite-code enrolment (same path, so no
-        // extra firewall exemption).
-        .route(
-            "/oauth/{provider}/callback",
-            get(callback).post(callback_post),
-        )
         .route("/token", post(token))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(callback_routes)
         .with_state(st)
 }
 
@@ -941,12 +960,14 @@ async fn authorize(
         );
     }
     let state_param = param("state");
-    // N5: `state` must be VSCHAR and ≤ 512 bytes (it rides in the sealed
-    // enrolment ticket). Refused with a page — it is never echoed back.
+    // N5: `state` must be VSCHAR and ≤ `MAX_STATE_LEN` bytes (it rides in the
+    // sealed enrolment ticket). Refused with a page — it is never echoed back.
     if state_param.is_some_and(|s| !state_ok(s)) {
         return pages::error(
             StatusCode::BAD_REQUEST,
-            "Invalid state parameter (at most 512 printable ASCII characters).",
+            &format!(
+                "Invalid state parameter (at most {MAX_STATE_LEN} printable ASCII characters)."
+            ),
         );
     }
     let redirect_error = |error: &str, desc: &str| -> Response {
@@ -2423,6 +2444,11 @@ pub(crate) mod tests {
         )
     }
 
+    /// `authorize_uri` with the app's `state` set to `state`.
+    fn authorize_uri_state(client_id: &str, state: &str) -> String {
+        authorize_uri(client_id).replace("state=app-state", &format!("state={}", pe(state)))
+    }
+
     fn cookie_pair(h: &HeaderMap) -> String {
         h[header::SET_COOKIE]
             .to_str()
@@ -2440,7 +2466,12 @@ pub(crate) mod tests {
         idp: &MockIdp,
         client_id: &str,
     ) -> (String, String, String, String) {
-        let (st, h, body) = send(app, get_req(&authorize_uri(client_id), None)).await;
+        start_at(app, idp, &authorize_uri(client_id)).await
+    }
+
+    /// `start` with the `/authorize` address given.
+    async fn start_at(app: Router, idp: &MockIdp, uri: &str) -> (String, String, String, String) {
+        let (st, h, body) = send(app, get_req(uri, None)).await;
         assert_eq!(st, StatusCode::FOUND, "{body}");
         let loc = h[header::LOCATION].to_str().unwrap().to_string();
         assert!(loc.starts_with(&format!("{}/auth?", idp.base)), "{loc}");
@@ -2499,7 +2530,12 @@ pub(crate) mod tests {
     /// authorize → (mock) IdP → callback → consent page. Returns the consent
     /// id embedded in the page and the browser's binder cookie pair.
     async fn reach_consent(app: Router, idp: &MockIdp, client_id: &str) -> (String, String) {
-        let (txn, nonce, _, cookie) = start(app.clone(), idp, client_id).await;
+        reach_consent_at(app, idp, &authorize_uri(client_id)).await
+    }
+
+    /// `reach_consent` with the `/authorize` address given.
+    async fn reach_consent_at(app: Router, idp: &MockIdp, uri: &str) -> (String, String) {
+        let (txn, nonce, _, cookie) = start_at(app.clone(), idp, uri).await;
         *idp.claims.lock().unwrap() = good_claims(&idp.base, &nonce);
         let (s, h, body) = send(
             app,
@@ -3657,7 +3693,17 @@ pub(crate) mod tests {
         client_id: &str,
         sub: &str,
     ) -> (String, String, String) {
-        let (txn, nonce, _, cookie) = start(app.clone(), idp, client_id).await;
+        deny_to_ticket_at(app, idp, &authorize_uri(client_id), sub).await
+    }
+
+    /// `deny_to_ticket` with the `/authorize` address given.
+    async fn deny_to_ticket_at(
+        app: Router,
+        idp: &MockIdp,
+        uri: &str,
+        sub: &str,
+    ) -> (String, String, String) {
+        let (txn, nonce, _, cookie) = start_at(app.clone(), idp, uri).await;
         let mut c = good_claims(&idp.base, &nonce);
         c["sub"] = json!(sub);
         c["email"] = json!("stranger@example.com");
@@ -4454,7 +4500,7 @@ pub(crate) mod tests {
 
     /// `/authorize` dispatch is unambiguous: repeated parameters and mixed
     /// shapes are refused with a page (never a redirect); `state` must be
-    /// VSCHAR ≤ 512 (refused with a page, never echoed).
+    /// VSCHAR ≤ `MAX_STATE_LEN` (refused with a page, never echoed).
     #[tokio::test]
     async fn authorize_dispatch_and_state_rules() {
         let idp = mock_idp().await;
@@ -4495,13 +4541,19 @@ pub(crate) mod tests {
         for (what, state) in [
             ("non-ASCII", "%C3%A9"),
             ("control char", "a%01b"),
-            ("too long", &"a".repeat(513)),
+            ("too long", &"a".repeat(MAX_STATE_LEN + 1)),
         ] {
             let uri = normal.replace("state=app-state", &format!("state={state}"));
             let (s, h, body) = send(app.clone(), get_req(&uri, None)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{what}");
             assert!(h.get(header::LOCATION).is_none(), "{what}: never echoed");
             assert!(body.contains("Invalid state"), "{what}");
+            if what == "too long" {
+                assert!(
+                    body.contains(&MAX_STATE_LEN.to_string()),
+                    "the page names the limit: {body}"
+                );
+            }
         }
         let uri = normal.replace(
             "state=app-state",
@@ -4509,6 +4561,12 @@ pub(crate) mod tests {
         );
         let (s, _, _) = send(app.clone(), get_req(&uri, None)).await;
         assert_eq!(s, StatusCode::FOUND, "VSCHAR incl. space is fine");
+        let uri = normal.replace(
+            "state=app-state",
+            &format!("state={}", "a".repeat(MAX_STATE_LEN)),
+        );
+        let (s, _, _) = send(app.clone(), get_req(&uri, None)).await;
+        assert_eq!(s, StatusCode::FOUND, "exactly the limit is fine");
     }
 
     /// N5: the largest possible ticket fits the open limit.
@@ -4534,12 +4592,166 @@ pub(crate) mod tests {
         };
         assert!(state_ok(t.state.as_deref().unwrap()));
         let sealed = st.seal(&t);
+        // The longest ticket no longer fits the form limit of the other
+        // sign-in routes, which is why the callback route has its own.
+        assert!(
+            sealed.len() > MAX_BODY_BYTES,
+            "{} <= {MAX_BODY_BYTES}",
+            sealed.len()
+        );
+        assert!(
+            "ticket=".len() + sealed.len() <= MAX_CALLBACK_FORM_BYTES,
+            "{} > {MAX_CALLBACK_FORM_BYTES}",
+            sealed.len()
+        );
         assert!(
             sealed.len() <= MAX_TICKET_LEN,
             "{} > {MAX_TICKET_LEN}",
             sealed.len()
         );
         assert_eq!(st.open(&sealed), Some(t));
+    }
+
+    // ───────── 0.7.5: a long `state` ─────────
+
+    /// Some AI services send a `state` of several thousand characters. It is
+    /// carried through the whole sign-in and comes back unchanged, byte for
+    /// byte: 768 and 2,400 URL-safe characters, and the longest one allowed,
+    /// which runs through every printable ASCII character (so the encoding on
+    /// the way in and on the way out is tried).
+    #[tokio::test]
+    async fn a_long_state_comes_back_unchanged() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let url_safe: Vec<char> = ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain(['-', '_'])
+            .collect();
+        let of_url_safe =
+            |n: usize| -> String { (0..n).map(|i| url_safe[i % url_safe.len()]).collect() };
+        let every_printable: String = (0..MAX_STATE_LEN)
+            .map(|i| char::from(0x20 + (i % 95) as u8))
+            .collect();
+        assert!(every_printable.contains(' ') && every_printable.contains('~'));
+        for state in [of_url_safe(768), of_url_safe(2400), every_printable] {
+            let n = state.len();
+            assert!(state_ok(&state), "{n}");
+            let uri = authorize_uri_state(&client_id, &state);
+            let (consent_id, cookie) = reach_consent_at(app.clone(), &idp, &uri).await;
+            let (s, h, body) = send(
+                app.clone(),
+                consent_post("idp", &consent_id, "allow", Some(&cookie)),
+            )
+            .await;
+            assert_eq!(s, StatusCode::FOUND, "{n}: {body}");
+            let loc = h[header::LOCATION].to_str().unwrap();
+            assert!(loc.starts_with(&format!("{CB}?")), "{n}");
+            let code = qp(loc, "code").expect("a code");
+            assert_eq!(
+                qp(loc, "iss").map(|i| percent_decode(&i)).as_deref(),
+                Some(ISSUER)
+            );
+            let back = percent_decode(&qp(loc, "state").expect("a state"));
+            assert!(back == state, "a state of {n} characters came back changed");
+            let (s, _) = redeem(app.clone(), &code, &client_id).await;
+            assert_eq!(s, StatusCode::OK, "{n}");
+        }
+    }
+
+    /// The same through the denied page, with the worst `state` for the
+    /// sealed ticket (every character of it takes two bytes in the ticket's
+    /// JSON): connect → denied page → Continue without an invite → the invite
+    /// link in the same browser → Continue → consent → the `state` back.
+    /// The form that Continue posts is larger than the other sign-in routes
+    /// accept, which is why the callback route has its own limit.
+    #[tokio::test]
+    async fn a_long_state_survives_the_denied_page() {
+        let idp = mock_idp().await;
+        let st = state_with(&idp);
+        let app = router(st.clone());
+        let (client_id, _) = register_client(app.clone(), "none").await;
+        let state = format!("{}{}", "\"".repeat(100), "\\".repeat(MAX_STATE_LEN - 100));
+        assert_eq!(state.len(), MAX_STATE_LEN);
+        let uri = authorize_uri_state(&client_id, &state);
+        let (ticket, binder, _) = deny_to_ticket_at(app.clone(), &idp, &uri, "late-sub").await;
+        assert!(
+            ticket.len() > MAX_BODY_BYTES,
+            "{} <= {MAX_BODY_BYTES}",
+            ticket.len()
+        );
+        assert!(
+            ticket.len() <= MAX_TICKET_LEN,
+            "{} > {MAX_TICKET_LEN}",
+            ticket.len()
+        );
+        // Continue without an invite: the same page again, with the same ticket.
+        let (s, h, body) = send(app.clone(), continue_post("idp", &ticket, Some(&binder))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Continue without an invite");
+        assert!(h.get(header::LOCATION).is_none());
+        assert!(body.contains(NO_INVITE));
+        assert!(
+            body.contains(&format!("name=\"ticket\" value=\"{ticket}\"")),
+            "same ticket"
+        );
+        // The invite link in the same browser, then Continue: the consent page.
+        let inv = st.policy.create_invite("");
+        let (s, h, _) = open_invite(app.clone(), &inv.code, Some(&binder)).await;
+        assert_eq!(s, StatusCode::OK);
+        let browser = format!("{binder}; {}", invite_cookie(&h));
+        let (s, _, body) = send(app.clone(), continue_post("idp", &ticket, Some(&browser))).await;
+        assert_eq!(s, StatusCode::OK, "Continue with the invite");
+        assert!(body.contains("Allow this app"));
+        let (id, ck) = consent_from_page(&body, &binder);
+        let (s, h, _) = send(app.clone(), consent_post("idp", &id, "allow", Some(&ck))).await;
+        assert_eq!(s, StatusCode::FOUND);
+        let loc = h[header::LOCATION].to_str().unwrap();
+        let back = percent_decode(&qp(loc, "state").expect("a state"));
+        assert!(back == state, "the state came back changed");
+        let code = qp(loc, "code").expect("a code");
+        let (s, _) = redeem(app.clone(), &code, &client_id).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    /// The callback route takes the larger form that the sealed ticket needs;
+    /// every other sign-in route keeps `MAX_BODY_BYTES`. Neither limit reaches
+    /// the other group's routes.
+    #[tokio::test]
+    async fn each_group_of_routes_keeps_its_own_body_limit() {
+        let idp = mock_idp().await;
+        let app = router(state_with(&idp));
+        // A body of exactly `len` bytes that begins with `start`.
+        let padded = |start: &str, len: usize| format!("{start}{}", "x".repeat(len - start.len()));
+        // 1. A ticket form larger than the other routes' limit reaches the
+        //    callback route's handler: it is read and found to be no ticket.
+        let body = padded("ticket=", "ticket=".len() + MAX_BODY_BYTES + 1000);
+        let (s, _, page) = send(app.clone(), post_form("/oauth/idp/callback", &body, None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{page}");
+        assert!(page.contains("expired or is not valid any more"), "{page}");
+        // 2. One byte over the callback route's own limit is refused unread.
+        let body = padded("ticket=", MAX_CALLBACK_FORM_BYTES + 1);
+        let (s, _, _) = send(app.clone(), post_form("/oauth/idp/callback", &body, None)).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "callback");
+        // 3 to 5. The other routes keep their limit.
+        let body = padded("grant_type=authorization_code&code=", MAX_BODY_BYTES + 1);
+        let (s, _, _) = send(app.clone(), post_form("/token", &body, None)).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "/token");
+        let body = format!(
+            r#"{{"client_name":"{}"}}"#,
+            "x".repeat(MAX_BODY_BYTES + 1 - r#"{"client_name":""}"#.len())
+        );
+        assert_eq!(body.len(), MAX_BODY_BYTES + 1);
+        let req = Request::post("/register")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (s, _, _) = send(app.clone(), req).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "/register");
+        let body = padded("invite=", MAX_BODY_BYTES + 1);
+        let (s, _, _) = send(app.clone(), post_form("/authorize", &body, None)).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "/authorize");
     }
 
     /// N2 (port of sr2_unconfirmed_flood_evicts_inflight_client): there is no

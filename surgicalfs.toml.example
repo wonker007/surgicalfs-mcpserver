@@ -1,5 +1,5 @@
 # ============================================================================
-# SurgicalFS configuration (surgicalfs.toml) - version 0.7.4
+# SurgicalFS configuration (surgicalfs.toml) - version 0.7.5
 # ============================================================================
 # Where the server looks for its configuration, in this order:
 #   1. the path given with --config, e.g.
