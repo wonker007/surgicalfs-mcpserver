@@ -247,7 +247,7 @@ struct JsonMutateParams {
     #[schemars(description = "Path to JSON file")]
     path: String,
     #[schemars(
-        description = "Operations: [{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"JSONPath\", \"index\": n (insert only), \"value\": any JSON (set, insert, append)}]",
+        description = "[{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"$.items[0].name\" (\"$\" = whole document), \"index\": n (insert), \"value\": any JSON (not delete)}]",
         schema_with = "json_operations"
     )]
     operations: Vec<serde_json::Value>,
@@ -511,10 +511,10 @@ fn text_edits(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 /// `json_mutate`'s `operations`: `value` is any JSON value, so it is not listed
-/// here (see the parameter's description). `query` is announced as needed: the tool
-/// reads a missing one as `$`, and a `set` with no query would replace the whole
-/// document, which no caller means by leaving it out. (Only this list says so; what
-/// the tool accepts is the same.)
+/// here (see the parameter's description). `query` is announced as needed, and the
+/// tool holds to it: an operation whose `query` is left out, is no text or is blank
+/// is refused, because a `set` of it would replace the whole document. `$` alone
+/// means the whole document.
 fn json_operations(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "array",
@@ -2641,8 +2641,8 @@ mod tests {
                     "query": {"type": "string"},
                     "index": {"type": "integer"}
                 },
-                // `query` is announced as needed (the tool reads a missing one as
-                // `$`, and a `set` with none would replace the whole document).
+                // `query` is announced as needed, and the tool refuses an operation
+                // without one (a `set` would replace the whole document).
                 "required": ["op", "query"]
             })
         );
@@ -2650,7 +2650,7 @@ mod tests {
         let described = operations["description"].as_str().unwrap();
         assert_eq!(
             described,
-            "Operations: [{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"JSONPath\", \"index\": n (insert only), \"value\": any JSON (set, insert, append)}]"
+            "[{\"op\": \"set\"|\"delete\"|\"insert\"|\"append\", \"query\": \"$.items[0].name\" (\"$\" = whole document), \"index\": n (insert), \"value\": any JSON (not delete)}]"
         );
         assert!(described.contains("\"value\": any JSON"));
 
@@ -3127,6 +3127,52 @@ mod tests {
                 "edits": [{"oldText": "1"}]
             })
         );
+    }
+
+    /// The reply of a call with a refused operation, as a client gets it: the
+    /// words are the tool's, the call itself succeeds, and the file's values are
+    /// unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_json_operation_is_said_in_the_reply() {
+        let dir = temp_dir("jsonrefused");
+        let server = server_for(&dir);
+        let file = dir.join("doc.json");
+        let before = "{\n  \"price\": 3\n}";
+        std::fs::write(&file, before).unwrap();
+
+        let (dr, dw) = tokio::io::duplex(64);
+        let running = rmcp::service::serve_directly(server.clone(), (dr, dw), None);
+        let ctx = RequestContext::new(
+            rmcp::model::NumberOrString::Number(0),
+            running.peer().clone(),
+        );
+        let params: CallToolRequestParams = serde_json::from_value(json!({
+            "name": "json_mutate",
+            "arguments": {
+                "path": file.to_string_lossy(),
+                "operations": [
+                    {"op": "set", "value": 1},
+                    {"op": "set", "query": "$..price", "value": 0}
+                ]
+            }
+        }))
+        .unwrap();
+        let result = serde_json::to_value(server.call_tool(params, ctx).await.unwrap()).unwrap();
+        let reply: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["operations_applied"], 0, "{reply}");
+        assert_eq!(reply["mutations"][0]["query"], "");
+        assert_eq!(
+            reply["mutations"][0]["error"],
+            "query is required (use \"$\" to mean the whole document)."
+        );
+        assert_eq!(reply["mutations"][1]["success"], false);
+        assert_eq!(
+            reply["mutations"][1]["error"],
+            "This path is not supported: \"..\" (every level) is not read by this tool. Name each step, such as $.items[0].name."
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The argument check holds a call to the schemas that the tool list shows (the

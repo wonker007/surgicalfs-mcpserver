@@ -5,7 +5,7 @@ conversation. SurgicalFS speaks the [Model Context Protocol](https://modelcontex
 (MCP), so any MCP app — desktop assistants, code editors, command-line agents, web-based
 AI apps — can use it to read, search, edit and inspect files on your computer.
 
-**Version 0.7.5** · **50 tools** · single Rust binary · developed and tested on
+**Version 0.7.6** · **50 tools** · single Rust binary · developed and tested on
 Windows; also builds and passes its tests on Linux; not yet built on macOS · MIT
 licence
 
@@ -69,6 +69,7 @@ cost on your setup.
 - [Connecting Claude and Gemini](#connecting-claude-and-gemini)
 - [The dashboard](#the-dashboard)
 - [Security model](#security-model)
+- [Upgrading from 0.7.5](#upgrading-from-075)
 - [Upgrading from 0.7.4](#upgrading-from-074)
 - [Upgrading from 0.7.3](#upgrading-from-073)
 - [Upgrading from 0.7.1](#upgrading-from-071) (this also covers 0.7.2 and 0.7.3)
@@ -213,7 +214,7 @@ text parameter is never changed: a file whose content is `123` is written as `12
 | Tool | What it returns |
 |------|-----------------|
 | `json_query` | Only the nodes matching a JSONPath expression (RFC 9535). |
-| `json_mutate` ✎ | Set, delete, insert or append at JSONPath locations. `set`, `insert` and `append` need a `value` (send `null` to write null). Returns the results, not the document. |
+| `json_mutate` ✎ | Set, delete, insert or append at JSONPath locations. Every operation needs a `query`, a path such as `$.items[0].name` (`$` alone is the whole document; `..` is not read outside brackets, while `$['a..b']` names the key `a..b`). `set`, `insert` and `append` need a `value` (send `null` to write null). Returns the results, not the document. |
 
 ### csv (4)
 
@@ -1544,7 +1545,7 @@ shows file contents, search patterns or replacement text.
 - **Email entries are not tied to one account.** If the provider later gives that
   address to another account, that account gets in. Invites pin the exact account.
 - **Microsoft and GitHub sign-in** have only been tested against simulated providers.
-- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.5 builds
+- **Linux: tested, but not yet run as a service.** On Linux (x86-64) 0.7.6 builds
   without warnings and its test suite passes. It has not yet been run as a
   long-running server there. **macOS** has not been built or tested at all.
 - **No hard memory cap for the PDF helper on Linux and macOS** yet — only the
@@ -1575,6 +1576,27 @@ shows file contents, search patterns or replacement text.
   reach it is still served.
 
 ---
+
+## Upgrading from 0.7.5
+
+Replace the program and restart it. Nothing in your settings or saved files changes,
+and a linked browser stays linked.
+
+What changes: `json_mutate` no longer changes a place that nobody named.
+
+- **Every operation needs a `query`.** Up to 0.7.5, an operation with no `query`, or an
+  empty one, meant the whole document: a `set` replaced the whole file. It is now refused
+  with `query is required (use "$" to mean the whole document).` To mean the whole
+  document, send `"query": "$"`.
+- **A path with `..` is refused.** Up to 0.7.5, `$..price` was read as `$.price`, and it
+  changed or deleted the top-level `price`. Name each step, such as `$.items[0].price`.
+  Two dots inside brackets are part of a key: `$['a..b']` still names the key `a..b`.
+- **A path that is only `.` or `$.` is refused.** It meant the whole document. Use `$`.
+
+The reply marks a refused operation with `"success": false` and says why. The other
+operations of the same call are still applied. As before, the file is then written back
+in the tool's own layout (re-indented, keys sorted). That happens even when every
+operation was refused; the file's values are then unchanged.
 
 ## Upgrading from 0.7.4
 
@@ -1612,8 +1634,8 @@ connect it again, or tell it to reload its tools.
 
 The upgrade sections run from the newest to the oldest. Read the section for the version
 you have, then every section above it, up to the top. From 0.7.1 that is this section,
-then the short [Upgrading from 0.7.3](#upgrading-from-073) and
-[Upgrading from 0.7.4](#upgrading-from-074).
+then the short [Upgrading from 0.7.3](#upgrading-from-073),
+[Upgrading from 0.7.4](#upgrading-from-074) and [Upgrading from 0.7.5](#upgrading-from-075).
 
 **0.7.2 was never published on its own. Its changes are part of 0.7.3.** So if you have
 0.7.1 (the last version published before 0.7.3), you get both sets of changes at once.
@@ -1800,7 +1822,7 @@ Most changes take effect on their own. Check these:
 ```bash
 cargo build              # debug build
 cargo build --release    # optimised, stripped release build
-cargo test               # the test suite (1248 tests on Windows, 1217 on Linux)
+cargo test               # the test suite (1263 tests on Windows, 1232 on Linux)
 cargo clippy --all-targets   # lint; zero warnings expected
 cargo fmt                # format
 ```
@@ -1847,7 +1869,8 @@ Main dependencies: `rmcp` (MCP SDK), `tokio`, `axum`, `calamine` (spreadsheets),
 
 | Version | Changes |
 |---------|---------|
-| **0.7.5** | **A sign-in may carry a longer `state`.** Some AI services send a `state` of several thousand characters when a sign-in starts. Up to 0.7.4 the server refused one longer than 512 characters with an error page, before the sign-in began. The limit is now 8,192 characters. See [Upgrading from 0.7.4](#upgrading-from-074). |
+| **0.7.6** | **`json_mutate` refuses an operation with no `query`, and a path with `..`.** Up to 0.7.5 such a `set` replaced the whole file, and `$..price` changed the top-level `price`; both reported success. See [Upgrading from 0.7.5](#upgrading-from-075). |
+| 0.7.5 | **A sign-in may carry a longer `state`.** Some AI services send a `state` of several thousand characters when a sign-in starts. Up to 0.7.4 the server refused one longer than 512 characters with an error page, before the sign-in began. The limit is now 8,192 characters. See [Upgrading from 0.7.4](#upgrading-from-074). |
 | 0.7.4 | **Optional numbers are no longer marked as required in the tool list.** Four tools were affected (`read_media_file`, `pptx_image`, `pptx_info`, `pptx_extract`): a client that sends every required parameter had to make up a crop or a slide range. See [Upgrading from 0.7.3](#upgrading-from-073). |
 | 0.7.3 | **A safer dashboard, and the folders chosen in it. Contains everything of 0.7.2.** Only a browser you have linked, once, with a key can use the dashboard: the page holds no secret and the key is never sent (`--dashboard-link` prints it; "Unlink all browsers" ends every link). The folders the tools can reach are chosen in Settings, in a tree with check boxes: the server checks the list and the confirm step shows its answer, a folder that holds the server's own program, its configuration file or its settings files cannot be allowed, and a change applies at the next restart. See [Upgrading from 0.7.1](#upgrading-from-071). |
 | 0.7.2 | **Never published on its own: its changes are in 0.7.3.** Works with more AI services. An app can be added in the dashboard with a client ID and secret, for AI services that ask for them in their own settings: it is never pushed out, may sign in without PKCE and keeps its refresh token. Protocol answers follow the MCP specification (`ping`, `202` for notifications, the protocol version named in `initialize`, the server's own name, `offline_access` in the discovery page), every tool is marked read-only or not, and the tool list uses one plain type per parameter. A server with no access token and no sign-in refuses requests from web pages of other sites. See [Upgrading from 0.7.1](#upgrading-from-071). |
